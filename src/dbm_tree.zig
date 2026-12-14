@@ -298,8 +298,11 @@ fn SimpleCache(comptime T: type) type {
             return entry.value;
         }
 
-        fn isSaturated(self: *const Self) bool {
-            return self.map.count() >= self.capacity;
+        /// Over capacity, not counting `kept` pages that a trim has put back
+        /// because they are still referenced. Strictly greater, as C++
+        /// LRUCache::IsSaturated.
+        fn isSaturated(self: *const Self, kept: usize) bool {
+            return self.map.count() -| kept > self.capacity;
         }
 
         fn count(self: *const Self) usize {
@@ -808,29 +811,38 @@ const TreeDBMImpl = struct {
         return Status.init(.SUCCESS);
     }
 
+    /// Writes every dirty leaf page of one slot and evicts the slot, as C++
+    /// TreeDBMImpl::FlushLeafCacheOne. A page that is still referenced is
+    /// written and kept; with `empty` (close) the reference is also reported
+    /// as an error. A page whose write fails stays cached so its data is not
+    /// lost (C++ drops it). Every page is visited once: a kept page goes back
+    /// to the MRU end, behind the pages not yet visited.
+    ///
+    /// The caller holds self.mutex exclusively. That is what makes writing a
+    /// referenced page safe and what keeps reorganizeTree, which uses pages
+    /// after releasing them, from running concurrently.
     fn flushLeafCacheOne(self: *TreeDBMImpl, io: std.Io, empty: bool, slot_idx: usize) Status {
         const slot = &self.leaf_slots[slot_idx];
         slot.mutex.lockUncancelable(io);
         defer slot.mutex.unlock(io);
         var st = Status.init(.SUCCESS);
-        while (true) {
-            if (!empty and !slot.cache.isSaturated()) break;
-            if (slot.cache.count() == 0) break;
+        var remaining = slot.cache.count();
+        while (remaining > 0) : (remaining -= 1) {
             const node = slot.cache.removeLRU(self.allocator) orelse break;
-            if (node.ref_count.load(.acquire) > 0) {
-                // Still referenced — put back and stop trying.
-                slot.cache.add(node.id, node, self.allocator) catch {};
-                break;
-            }
+            var keep = node.ref_count.load(.acquire) > 0;
+            if (keep and empty) st.mergeFrom(Status.initMsg(.UNKNOWN_ERROR, "unexpected reference"));
             if (node.dirty) {
-                const save_st = self.saveLeafNodeImpl( io,node);
+                const save_st = self.saveLeafNodeImpl(io, node);
                 if (!save_st.isOk()) {
-                    st = save_st;
-                    slot.cache.add(node.id, node, self.allocator) catch {};
-                    break;
+                    st.mergeFrom(save_st);
+                    keep = true;
                 }
             }
-            node.deinit();
+            if (keep) {
+                slot.cache.add(node.id, node, self.allocator) catch st.mergeFrom(Status.init(.SYSTEM_ERROR));
+            } else {
+                node.deinit();
+            }
         }
         return st;
     }
@@ -838,9 +850,38 @@ const TreeDBMImpl = struct {
     fn flushLeafCacheAll(self: *TreeDBMImpl, io: std.Io, empty: bool) Status {
         var st = Status.init(.SUCCESS);
         for (0..NUM_PAGE_SLOTS) |i| {
-            st.mergeFrom(self.flushLeafCacheOne( io,empty, i));
+            st.mergeFrom(self.flushLeafCacheOne(io, empty, i));
         }
         return st;
+    }
+
+    /// Memory-pressure eviction of one leaf slot, as the leaf half of C++
+    /// TreeDBMImpl::AdjustCaches: while the slot is over capacity, write the
+    /// least recently used page if dirty and evict it; a referenced page is
+    /// put back unwritten. The caller holds self.mutex, at least shared.
+    fn trimLeafCacheOne(self: *TreeDBMImpl, io: std.Io, slot_idx: usize) Status {
+        const slot = &self.leaf_slots[slot_idx];
+        slot.mutex.lockUncancelable(io);
+        defer slot.mutex.unlock(io);
+        var kept: usize = 0;
+        var remaining = slot.cache.count();
+        while (remaining > 0 and slot.cache.isSaturated(kept)) : (remaining -= 1) {
+            const node = slot.cache.removeLRU(self.allocator) orelse break;
+            if (node.ref_count.load(.acquire) > 0) {
+                slot.cache.add(node.id, node, self.allocator) catch return Status.init(.SYSTEM_ERROR);
+                kept += 1;
+                continue;
+            }
+            if (node.dirty) {
+                const save_st = self.saveLeafNodeImpl(io, node);
+                if (!save_st.isOk()) {
+                    slot.cache.add(node.id, node, self.allocator) catch {};
+                    return save_st;
+                }
+            }
+            node.deinit();
+        }
+        return Status.init(.SUCCESS);
     }
 
     fn discardLeafCache(self: *TreeDBMImpl, io: std.Io) void {
@@ -928,32 +969,65 @@ const TreeDBMImpl = struct {
         return Status.init(.SUCCESS);
     }
 
-    fn flushInnerCacheAll(self: *TreeDBMImpl, io: std.Io, empty: bool) Status {
+    /// Inner-page counterpart of flushLeafCacheOne (C++ FlushInnerCacheOne).
+    fn flushInnerCacheOne(self: *TreeDBMImpl, io: std.Io, empty: bool, slot_idx: usize) Status {
+        const slot = &self.inner_slots[slot_idx];
+        slot.mutex.lockUncancelable(io);
+        defer slot.mutex.unlock(io);
         var st = Status.init(.SUCCESS);
-        for (&self.inner_slots, 0..) |_, i| {
-            const slot = &self.inner_slots[i];
-            slot.mutex.lockUncancelable(io);
-            defer slot.mutex.unlock(io);
-            if (!empty and !slot.cache.isSaturated()) continue;
-            while (true) {
-                if (slot.cache.count() == 0) break;
-                const node = slot.cache.removeLRU(self.allocator) orelse break;
-                if (node.ref_count.load(.acquire) > 0) {
-                    slot.cache.add(node.id, node, self.allocator) catch {};
-                    break;
+        var remaining = slot.cache.count();
+        while (remaining > 0) : (remaining -= 1) {
+            const node = slot.cache.removeLRU(self.allocator) orelse break;
+            var keep = node.ref_count.load(.acquire) > 0;
+            if (keep and empty) st.mergeFrom(Status.initMsg(.UNKNOWN_ERROR, "unexpected reference"));
+            if (node.dirty) {
+                const save_st = self.saveInnerNode(io, node);
+                if (!save_st.isOk()) {
+                    st.mergeFrom(save_st);
+                    keep = true;
                 }
-                if (node.dirty) {
-                    const save_st = self.saveInnerNode( io,node);
-                    if (!save_st.isOk()) {
-                        st = save_st;
-                        slot.cache.add(node.id, node, self.allocator) catch {};
-                        break;
-                    }
-                }
+            }
+            if (keep) {
+                slot.cache.add(node.id, node, self.allocator) catch st.mergeFrom(Status.init(.SYSTEM_ERROR));
+            } else {
                 node.deinit();
             }
         }
         return st;
+    }
+
+    fn flushInnerCacheAll(self: *TreeDBMImpl, io: std.Io, empty: bool) Status {
+        var st = Status.init(.SUCCESS);
+        for (0..NUM_PAGE_SLOTS) |i| {
+            st.mergeFrom(self.flushInnerCacheOne(io, empty, i));
+        }
+        return st;
+    }
+
+    /// Inner-page counterpart of trimLeafCacheOne.
+    fn trimInnerCacheOne(self: *TreeDBMImpl, io: std.Io, slot_idx: usize) Status {
+        const slot = &self.inner_slots[slot_idx];
+        slot.mutex.lockUncancelable(io);
+        defer slot.mutex.unlock(io);
+        var kept: usize = 0;
+        var remaining = slot.cache.count();
+        while (remaining > 0 and slot.cache.isSaturated(kept)) : (remaining -= 1) {
+            const node = slot.cache.removeLRU(self.allocator) orelse break;
+            if (node.ref_count.load(.acquire) > 0) {
+                slot.cache.add(node.id, node, self.allocator) catch return Status.init(.SYSTEM_ERROR);
+                kept += 1;
+                continue;
+            }
+            if (node.dirty) {
+                const save_st = self.saveInnerNode(io, node);
+                if (!save_st.isOk()) {
+                    slot.cache.add(node.id, node, self.allocator) catch {};
+                    return save_st;
+                }
+            }
+            node.deinit();
+        }
+        return Status.init(.SUCCESS);
     }
 
     fn discardInnerCache(self: *TreeDBMImpl, io: std.Io) void {
@@ -1422,6 +1496,11 @@ const TreeDBMImpl = struct {
         return st;
     }
 
+    /// Divides and merges the queued leaves. The caller holds self.mutex
+    /// exclusively: divideNodes and mergeNodes keep using inner pages after
+    /// releasing them, which is safe only because every path that evicts a
+    /// page (flush*CacheOne under the exclusive lock, trim*CacheOne under at
+    /// least the shared lock) is excluded while this runs.
     fn reorganizeTree(self: *TreeDBMImpl, io: std.Io) Status {
         if (self.reorg_ids.count() == 0) return Status.init(.SUCCESS);
         var st = Status.init(.SUCCESS);
@@ -1556,9 +1635,12 @@ const TreeDBMImpl = struct {
         const st = self.processLeaf(leaf, key, proc, writable);
         if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
         self.releaseLeafNode( io,leaf.id);
+        // Under the shared lock, as C++ Process: an eviction must not run
+        // while reorganizeTree holds the exclusive lock.
+        const adjust_st = self.adjustCaches(io);
         self.mutex.unlockShared(io);
-        self.adjustCaches(io);
-        return st;
+        if (!st.isOk()) return st;
+        return adjust_st;
     }
 
     fn processFirstImpl(self: *TreeDBMImpl, io: std.Io, proc: anytype, writable: bool) Status {
@@ -1657,15 +1739,16 @@ const TreeDBMImpl = struct {
         return Status.init(.SUCCESS);
     }
 
-    fn adjustCaches(self: *TreeDBMImpl, io: std.Io) void {
+    /// Every ADJUST_CACHES_INV_FREQ calls, trims the next leaf slot and inner
+    /// slot back to capacity, round robin (C++ TreeDBMImpl::AdjustCaches).
+    /// The caller holds self.mutex, at least shared.
+    fn adjustCaches(self: *TreeDBMImpl, io: std.Io) Status {
         const clock = self.proc_clock.fetchAdd(1, .acq_rel);
-        if (clock % ADJUST_CACHES_INV_FREQ != 0) return;
-        for (0..NUM_PAGE_SLOTS) |i| {
-            if (self.leaf_slots[i].cache.isSaturated()) {
-                _ = self.flushLeafCacheOne( io,false, i);
-                break;
-            }
-        }
+        if (clock % ADJUST_CACHES_INV_FREQ != 0) return Status.init(.SUCCESS);
+        const slot_idx: usize = (clock / ADJUST_CACHES_INV_FREQ) % NUM_PAGE_SLOTS;
+        const st = self.trimLeafCacheOne(io, slot_idx);
+        if (!st.isOk()) return st;
+        return self.trimInnerCacheOne(io, slot_idx);
     }
 
     // -----------------------------------------------------------------------
@@ -1707,27 +1790,83 @@ const TreeDBMImpl = struct {
         return self.saveMetadata();
     }
 
-    fn rebuildImpl(self: *TreeDBMImpl, io: std.Io) Status {
-        var st = self.flushLeafCacheAll( io,true);
-        st.mergeFrom(self.flushInnerCacheAll( io,true));
-        st.mergeFrom(self.saveMetadata());
-        st.mergeFrom(self.hash_dbm.rebuild(io));
-        return st;
+    fn checkWritable(self: *TreeDBMImpl) Status {
+        if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
+        if (!self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable database");
+        if (!self.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
+        return Status.init(.SUCCESS);
     }
 
+    /// Writes every cached page one slot at a time, taking the exclusive lock
+    /// per slot so other callers get in between slots — the first pass of
+    /// C++ Synchronize and Rebuild. Nothing here runs without the lock.
+    fn flushCachesBySlot(self: *TreeDBMImpl, io: std.Io) Status {
+        var i: usize = NUM_PAGE_SLOTS;
+        while (i > 0) {
+            i -= 1;
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            const st = self.flushLeafCacheOne(io, false, i);
+            if (!st.isOk()) return st;
+        }
+        i = NUM_PAGE_SLOTS;
+        while (i > 0) {
+            i -= 1;
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            const st = self.flushInnerCacheOne(io, false, i);
+            if (!st.isOk()) return st;
+        }
+        return Status.init(.SUCCESS);
+    }
+
+    /// C++ TreeDBMImpl::Rebuild, without its rebuild_mutex_: the tree is
+    /// written out under the lock, then the hash file is rebuilt.
+    fn rebuildImpl(self: *TreeDBMImpl, io: std.Io) Status {
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) return pre_st;
+            const reorg_st = self.reorganizeTree(io);
+            if (!reorg_st.isOk()) return reorg_st;
+        }
+        const pass_st = self.flushCachesBySlot(io);
+        if (!pass_st.isOk()) return pass_st;
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            var st = self.flushLeafCacheAll(io, false);
+            st.mergeFrom(self.flushInnerCacheAll(io, false));
+            st.mergeFrom(self.saveMetadata());
+            if (!st.isOk()) return st;
+        }
+        return self.hash_dbm.rebuild(io);
+    }
+
+    /// C++ TreeDBMImpl::Synchronize. On SUCCESS every page dirty when the
+    /// call began, and the tree metadata naming them, are in the file; with
+    /// `hard` the file is also synchronized to the device.
     fn synchronizeImpl(self: *TreeDBMImpl, io: std.Io, hard: bool) Status {
-        var st = self.flushLeafCacheAll( io,false);
-        st.mergeFrom(self.flushInnerCacheAll( io,false));
+        {
+            self.mutex.lockSharedUncancelable(io);
+            defer self.mutex.unlockShared(io);
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) return pre_st;
+        }
+        const pass_st = self.flushCachesBySlot(io);
+        if (!pass_st.isOk()) return pass_st;
         self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var st = Status.init(.SUCCESS);
         if (self.update_logger) |ul| {
             st.mergeFrom(ul.synchronize(hard));
         }
         st.mergeFrom(self.reorganizeTree(io));
-        self.mutex.unlock(io);
-        st.mergeFrom(self.flushLeafCacheAll( io,false));
-        st.mergeFrom(self.flushInnerCacheAll( io,false));
+        st.mergeFrom(self.flushLeafCacheAll(io, false));
+        st.mergeFrom(self.flushInnerCacheAll(io, false));
         st.mergeFrom(self.saveMetadata());
-        st.mergeFrom(self.hash_dbm.synchronize( io,hard));
+        st.mergeFrom(self.hash_dbm.synchronize(io, hard));
         return st;
     }
 
@@ -1781,16 +1920,17 @@ const TreeDBMImpl = struct {
         return self.loadMetadata();
     }
 
+    /// Everything under the exclusive lock, as C++ TreeDBMImpl::Close.
     fn closeImpl(self: *TreeDBMImpl, io: std.Io) Status {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         for (self.iterators.items) |it| it.dbm_impl = null;
         self.iterators.clearRetainingCapacity();
         var st = Status.init(.SUCCESS);
         if (self.writable) {
-            self.mutex.lockUncancelable(io);
             st.mergeFrom(self.reorganizeTree(io));
-            self.mutex.unlock(io);
-            st.mergeFrom(self.flushLeafCacheAll( io,true));
-            st.mergeFrom(self.flushInnerCacheAll( io,true));
+            st.mergeFrom(self.flushLeafCacheAll(io, true));
+            st.mergeFrom(self.flushInnerCacheAll(io, true));
             st.mergeFrom(self.saveMetadata());
         } else {
             self.discardLeafCache(io);
@@ -4215,5 +4355,250 @@ test "TreeDBM: Cursor.process holds the database lock while the processor runs" 
         var probe = Probe{ .lock = &db.impl.mutex };
         try testing.expect(cur.process(io, &probe, writable).isOk());
         try testing.expect(!probe.found_free);
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// synchronize / page cache regressions
+// ---------------------------------------------------------------------------
+
+/// Opens `path` read-only beside a writer that still holds it (hence no_lock)
+/// and checks that it holds exactly keys 0..n with generation `gen` values.
+fn expectSecondHandleSees(path: []const u8, n: usize, gen: u8) !void {
+    const io = std.testing.io;
+    const sf = try file_mod.StdFile.create(testing.allocator);
+    var r = try TreeDBM.init(sf.asFile(), testing.allocator);
+    defer r.deinit(io);
+    try testing.expect(r.open(io, path, false, .{ .no_lock = true }).isOk());
+    var kb: [16]u8 = undefined;
+    var vb: [48]u8 = undefined;
+    var val = ArrayList(u8).empty;
+    defer val.deinit(testing.allocator);
+    for (0..n) |i| {
+        try testing.expect(r.get(io, levelTwoKey(&kb, i), &val).isOk());
+        const v = std.fmt.bufPrint(&vb, "value-{c}-{d:06}-padding-padding", .{ gen, i }) catch unreachable;
+        try testing.expectEqualStrings(v, val.items);
+    }
+    try testing.expectEqual(@as(i64, @intCast(n)), r.countSimple());
+}
+
+fn writeGeneration(w: *TreeDBM, n: usize, gen: u8) !void {
+    var kb: [16]u8 = undefined;
+    var vb: [48]u8 = undefined;
+    for (0..n) |i| {
+        const v = std.fmt.bufPrint(&vb, "value-{c}-{d:06}-padding-padding", .{ gen, i }) catch unreachable;
+        try testing.expect(w.set(std.testing.io, levelTwoKey(&kb, i), v, true, null).isOk());
+    }
+}
+
+test "TreeDBM: synchronize makes writes readable by a second handle while the writer stays open" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ false, true }) |hard| {
+        var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try tmpDbPath(&tmp, &pb, if (hard) "sync-hard.tkt" else "sync-soft.tkt");
+        // Default page cache: no slot fills up, so a flush that only writes
+        // full slots writes nothing. Small pages spread the store over many
+        // leaves under inner pages.
+        var w = try openTestDB(path, .{ .max_page_size = 512 });
+        defer w.deinit(io);
+
+        // A fresh store: its root leaf has never been written.
+        try writeGeneration(&w, 1, 'a');
+        try testing.expect(w.synchronize(io, hard).isOk());
+        try expectSecondHandleSees(path, 1, 'a');
+
+        try writeGeneration(&w, 1000, 'a');
+        try testing.expect(w.impl.tree_level >= 1);
+        try testing.expect(w.synchronize(io, hard).isOk());
+        try expectSecondHandleSees(path, 1000, 'a');
+
+        // Pages the previous synchronize wrote, dirtied again.
+        try writeGeneration(&w, 1000, 'b');
+        try testing.expect(w.synchronize(io, hard).isOk());
+        try expectSecondHandleSees(path, 1000, 'b');
+    }
+}
+
+test "TreeDBM: synchronize writes a referenced page; close reports the reference" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "sync-ref.tkt");
+    {
+        var w = try openTestDB(path, .{});
+        defer w.deinit(io);
+        try writeGeneration(&w, 1, 'a');
+        // A reference that outlives every operation.
+        const root_id = w.impl.root_id;
+        const leaf = try w.impl.loadLeafNode(io, root_id, false);
+        try testing.expect(leaf.dirty);
+        // As C++ Synchronize: the referenced page is written and kept cached.
+        try testing.expect(w.synchronize(io, false).isOk());
+        try testing.expect(!leaf.dirty);
+        try expectSecondHandleSees(path, 1, 'a');
+        // As C++ Close: the page is written and the reference is an error.
+        try writeGeneration(&w, 1, 'b');
+        try testing.expectEqual(Code.UNKNOWN_ERROR, w.close(io).code);
+        w.impl.releaseLeafNode(io, root_id);
+    }
+    const sf = try file_mod.StdFile.create(testing.allocator);
+    var r = try TreeDBM.init(sf.asFile(), testing.allocator);
+    defer r.deinit(io);
+    try testing.expect(r.open(io, path, false, .{}).isOk());
+    var val = ArrayList(u8).empty;
+    defer val.deinit(testing.allocator);
+    try testing.expect(r.get(io, "key000000", &val).isOk());
+    try testing.expectEqualStrings("value-b-000000-padding-padding", val.items);
+}
+
+test "TreeDBM: synchronize writes nothing while another thread holds the database lock" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "sync-locked.tkt");
+    var w = try openTestDB(path, .{});
+    defer w.deinit(io);
+    try writeGeneration(&w, 1, 'a');
+    const root_id = w.impl.root_id;
+
+    // Stand in for reorganizeTree, which uses pages after releasing them and
+    // relies on no page being evicted while it holds the exclusive lock.
+    w.impl.mutex.lockUncancelable(io);
+    const Sync = struct {
+        fn run(db: *TreeDBM, started: *std.atomic.Value(bool), out: *Status) void {
+            started.store(true, .release);
+            out.* = db.synchronize(std.testing.io, false);
+        }
+    };
+    var started = std.atomic.Value(bool).init(false);
+    var sync_st = Status.init(.UNKNOWN_ERROR);
+    const thread = std.Thread.spawn(.{}, Sync.run, .{ &w, &started, &sync_st }) catch |err| {
+        w.impl.mutex.unlock(io);
+        return err;
+    };
+    // Give synchronize time to do whatever it can without the lock. If the
+    // thread is descheduled for the whole window this passes without having
+    // tested anything; it cannot fail spuriously.
+    while (!started.load(.acquire)) std.Thread.yield() catch {};
+    io.sleep(std.Io.Duration.fromMilliseconds(200), .awake) catch {};
+    var still_cached = false;
+    var still_dirty = false;
+    {
+        const slot = &w.impl.leaf_slots[TreeDBMImpl.leafSlotIndex(root_id)];
+        slot.mutex.lockUncancelable(io);
+        defer slot.mutex.unlock(io);
+        if (slot.cache.get(root_id, false)) |node| {
+            still_cached = true;
+            still_dirty = node.dirty;
+        }
+    }
+    w.impl.mutex.unlock(io);
+    thread.join();
+    try testing.expect(still_cached and still_dirty);
+    try testing.expect(sync_st.isOk());
+    try expectSecondHandleSees(path, 1, 'a');
+}
+
+test "TreeDBM: synchronize refuses a read-only database (C++ Synchronize)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "sync-ro.tkt");
+    {
+        var w = try openTestDB(path, .{});
+        defer w.deinit(io);
+        try writeGeneration(&w, 1, 'a');
+    }
+    const sf = try file_mod.StdFile.create(testing.allocator);
+    var r = try TreeDBM.init(sf.asFile(), testing.allocator);
+    defer r.deinit(io);
+    try testing.expect(r.open(io, path, false, .{}).isOk());
+    try testing.expectEqual(Code.PRECONDITION_ERROR, r.synchronize(io, false).code);
+}
+
+test "TreeDBM: a tiny page cache keeps a tree_level>=2 store intact" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // One page per slot: nearly every operation evicts leaf and inner pages.
+    try exerciseLevelTwoStore(try tmpDbPath(&tmp, &pb, "tiny-cache.tkt"), 5000, .{ .max_page_size = 512, .max_cached_pages = 8 });
+}
+
+// A smoke test for deadlocks and gross corruption under one writer and one
+// synchronizer thread. Whether it hits a given interleaving is luck: it also
+// passed against the unlocked synchronize of patch B, so it does not prove
+// the reorganise/flush race is gone.
+test "TreeDBM: one writer and one synchronizer, concurrently" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "concurrent.tkt"), .{ .max_page_size = 512, .max_branches = 8 });
+    defer db.deinit(io);
+    const num_keys = 1000;
+    const Shared = struct {
+        db: *TreeDBM,
+        done: std.atomic.Value(bool) = .init(false),
+        write_failures: std.atomic.Value(usize) = .init(0),
+        sync_failures: std.atomic.Value(usize) = .init(0),
+        model: [num_keys]?struct { len: usize, ch: u8 } = @splat(null),
+
+        fn writer(sh: *@This(), ops: usize) void {
+            var prng = std.Random.DefaultPrng.init(42);
+            const rnd = prng.random();
+            var kb: [16]u8 = undefined;
+            var vb: [160]u8 = undefined;
+            for (0..ops) |op| {
+                const ki = rnd.uintLessThan(usize, num_keys);
+                const k = levelTwoKey(&kb, ki);
+                if (rnd.uintLessThan(u8, 4) == 0) {
+                    const st = sh.db.remove(std.testing.io, k);
+                    if (!st.isOk() and st.code != .NOT_FOUND_ERROR) _ = sh.write_failures.fetchAdd(1, .monotonic);
+                    sh.model[ki] = null;
+                } else {
+                    const len = 10 + rnd.uintLessThan(usize, 150);
+                    const ch: u8 = 'a' + @as(u8, @intCast(op % 26));
+                    @memset(vb[0..len], ch);
+                    if (!sh.db.set(std.testing.io, k, vb[0..len], true, null).isOk()) _ = sh.write_failures.fetchAdd(1, .monotonic);
+                    sh.model[ki] = .{ .len = len, .ch = ch };
+                }
+            }
+            sh.done.store(true, .release);
+        }
+
+        fn synchronizer(sh: *@This()) void {
+            while (!sh.done.load(.acquire)) {
+                if (!sh.db.synchronize(std.testing.io, false).isOk()) _ = sh.sync_failures.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    const sh = try testing.allocator.create(Shared);
+    defer testing.allocator.destroy(sh);
+    sh.* = .{ .db = &db };
+    const tw = try std.Thread.spawn(.{}, Shared.writer, .{ sh, 2000 });
+    const ts = try std.Thread.spawn(.{}, Shared.synchronizer, .{sh});
+    tw.join();
+    ts.join();
+    try testing.expectEqual(@as(usize, 0), sh.write_failures.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), sh.sync_failures.load(.monotonic));
+    try testing.expect((try auditTree(&db)).isConsistent());
+    var kb: [16]u8 = undefined;
+    var val = ArrayList(u8).empty;
+    defer val.deinit(testing.allocator);
+    for (0..num_keys) |ki| {
+        const st = db.get(io, levelTwoKey(&kb, ki), &val);
+        if (sh.model[ki]) |m| {
+            try testing.expect(st.isOk());
+            try testing.expectEqual(m.len, val.items.len);
+            try testing.expectEqual(m.ch, val.items[0]);
+        } else {
+            try testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
+        }
     }
 }
