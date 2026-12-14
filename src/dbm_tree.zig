@@ -1498,10 +1498,18 @@ const TreeDBMImpl = struct {
                 }
             },
             .set => |new_val| {
+                // As in C++ ProcessImpl, only a change that can push the page
+                // past a threshold queues a reorganisation: an insert or a
+                // longer value may overflow it, a shorter value may underfill
+                // it, and a same-length overwrite does neither.
+                var grew = true;
+                var shrank = false;
                 if (exists) {
                     const rec = leaf.records.items[idx];
                     const old_sz: i32 = @intCast(rec.getSerializedSize());
                     const old_val_len: i64 = @intCast(rec.value.len);
+                    grew = new_val.len > rec.value.len;
+                    shrank = new_val.len < rec.value.len;
                     rec.modifyValue(new_val, self.allocator) catch return Status.init(.SYSTEM_ERROR);
                     leaf.page_size += @as(i32, @intCast(rec.getSerializedSize())) - old_sz;
                     _ = self.eff_data_size.fetchAdd(@as(i64, @intCast(rec.value.len)) - old_val_len, .acq_rel);
@@ -1517,7 +1525,7 @@ const TreeDBMImpl = struct {
                 }
                 leaf.dirty = true;
                 if (self.update_logger) |ul| _ = ul.writeSet(key, new_val);
-                if (self.checkLeafNodeToDivide(leaf) or self.checkLeafNodeToMerge(leaf)) {
+                if ((grew and self.checkLeafNodeToDivide(leaf)) or (shrank and self.checkLeafNodeToMerge(leaf))) {
                     const first_key = if (leaf.records.items.len > 0) leaf.records.items[0].key else key;
                     self.queueReorg(leaf.id, first_key);
                 }
@@ -4126,4 +4134,41 @@ test "TreeDBM: tree_level>=2 store survives overwrite and removal (small pages)"
     var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try exerciseLevelTwoStore(try tmpDbPath(&tmp, &pb, "level2-small.tkt"), 120, .{ .max_page_size = 512, .max_branches = 8 });
     try exerciseLevelTwoStore(try tmpDbPath(&tmp, &pb, "level2-512.tkt"), 5000, .{ .max_page_size = 512 });
+}
+
+
+test "TreeDBM: only a size change queues a reorganisation (C++ ProcessImpl)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // Small pages give many leaves from few records; the tuning does not
+    // change which writes queue a reorganisation.
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "reorg-queue.tkt"), .{ .max_page_size = 512 });
+    defer db.deinit(io);
+    const n: usize = 2000;
+    var kb: [16]u8 = undefined;
+    for (0..n) |i| try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-a-000000-padding-padding", true, null).isOk());
+    const after_insert = try auditTree(&db);
+
+    // A same-length overwrite changes no page size, so the layout must not
+    // move: no merge cascade folding neighbours into oversized leaves.
+    for (0..n) |i| try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-b-000000-padding-padding", true, null).isOk());
+    const after_overwrite = try auditTree(&db);
+    try testing.expect(after_overwrite.isConsistent());
+    try testing.expectEqual(after_insert.tree_leaves, after_overwrite.tree_leaves);
+    try testing.expectEqual(after_insert.max_leaf_page, after_overwrite.max_leaf_page);
+
+    // Shorter values underfill pages, which must still be merged.
+    for (0..n) |i| try testing.expect(db.set(io, levelTwoKey(&kb, i), "v", true, null).isOk());
+    try testing.expect(db.synchronize(io, false).isOk());
+    const after_shrink = try auditTree(&db);
+    try testing.expect(after_shrink.isConsistent());
+    try testing.expect(after_shrink.tree_leaves < after_overwrite.tree_leaves);
+    var val = ArrayList(u8).empty;
+    defer val.deinit(testing.allocator);
+    for (0..n) |i| {
+        try testing.expect(db.get(io, levelTwoKey(&kb, i), &val).isOk());
+        try testing.expectEqualStrings("v", val.items);
+    }
 }
