@@ -3234,14 +3234,25 @@ pub const TreeDBM = struct {
         }
 
         pub fn process(self: *Cursor, io: std.Io, proc: anytype, writable: bool) Status {
+            // Each lock is held in the branch that calls iterProcess: a defer
+            // inside an if-block runs when that block ends, not at return.
             if (writable) {
+                // Exclusive, where C++ takes the shared lock: processLeaf may
+                // queue a reorganisation, and reorg_ids is a plain map that is
+                // only safe to mutate under the exclusive lock.
                 self.dbm_impl.mutex.lockUncancelable(io);
                 defer self.dbm_impl.mutex.unlock(io);
-            } else {
-                self.dbm_impl.mutex.lockSharedUncancelable(io);
-                defer self.dbm_impl.mutex.unlockShared(io);
+                // As in C++ TreeDBMIteratorImpl::Process, run pending
+                // reorganisations before a write.
+                if (self.dbm_impl.reorg_ids.count() > 0) {
+                    const reorg_st = self.dbm_impl.reorganizeTree(io);
+                    if (!reorg_st.isOk()) return reorg_st;
+                }
+                return iterProcess(io, self.impl, proc, true);
             }
-            return iterProcess( io,self.impl, proc, writable);
+            self.dbm_impl.mutex.lockSharedUncancelable(io);
+            defer self.dbm_impl.mutex.unlockShared(io);
+            return iterProcess(io, self.impl, proc, false);
         }
     };
 
@@ -4170,5 +4181,39 @@ test "TreeDBM: only a size change queues a reorganisation (C++ ProcessImpl)" {
     for (0..n) |i| {
         try testing.expect(db.get(io, levelTwoKey(&kb, i), &val).isOk());
         try testing.expectEqualStrings("v", val.items);
+    }
+}
+
+
+test "TreeDBM: Cursor.process holds the database lock while the processor runs" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "cursor-lock.tkt"), .{});
+    defer db.deinit(io);
+    try testing.expect(db.set(io, "k", "v", true, null).isOk());
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try testing.expect(cur.first(io).isOk());
+    // A held lock, shared or exclusive, refuses tryLock.
+    const Probe = struct {
+        lock: *std.Io.RwLock,
+        found_free: bool = false,
+        pub fn processFull(p: *@This(), _: []const u8, _: []const u8) RecordAction {
+            if (p.lock.tryLock(std.testing.io)) {
+                p.found_free = true;
+                p.lock.unlock(std.testing.io);
+            }
+            return .noop;
+        }
+        pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+    };
+    for ([_]bool{ true, false }) |writable| {
+        var probe = Probe{ .lock = &db.impl.mutex };
+        try testing.expect(cur.process(io, &probe, writable).isOk());
+        try testing.expect(!probe.found_free);
     }
 }
