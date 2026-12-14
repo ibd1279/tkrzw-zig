@@ -1297,20 +1297,52 @@ const TreeDBMImpl = struct {
         try self.traceTree( io,node_key, &leaf_id_found, &hist, &hist_len);
         if (hist_len == 0) return Status.init(.SUCCESS);
 
-        const merge_with_prev = leaf.prev_id != 0 and leaf.id != self.first_id;
-        const sibling_id = if (merge_with_prev) leaf.prev_id else leaf.next_id;
-        if (sibling_id == 0) return Status.init(.SUCCESS);
+        // The merge partner is a sibling under the same parent inner node, as in
+        // C++ TreeDBMImpl::MergeNodes. The leaf chain is not a substitute: the
+        // chain predecessor of a parent's heir (leftmost child) belongs to
+        // another parent once tree_level >= 2, and merging into it leaves this
+        // parent's heir_id naming the removed page.
+        var prev_id: i64 = 0;
+        var next_id: i64 = 0;
+        {
+            const parent_id = hist[hist_len - 1];
+            const parent = self.loadInnerNode(io, parent_id, false) catch |err| return pageLoadErrorToStatus(err);
+            defer self.releaseInnerNode(io, parent_id);
+            if (parent.heir_id == leaf.id) {
+                if (parent.links.items.len > 0) next_id = parent.links.items[0].child;
+            } else {
+                for (parent.links.items, 0..) |lnk, i| {
+                    if (lnk.child != leaf.id) continue;
+                    prev_id = if (i == 0) parent.heir_id else parent.links.items[i - 1].child;
+                    if (i + 1 < parent.links.items.len) next_id = parent.links.items[i + 1].child;
+                    break;
+                }
+            }
+        }
+        if (prev_id == 0 and next_id == 0) return Status.init(.SUCCESS);
 
-        const sibling = self.loadLeafNode( io,sibling_id, false) catch return Status.init(.SUCCESS);
+        var prev_sib: ?*TreeLeafNode = null;
+        if (prev_id != 0) {
+            prev_sib = self.loadLeafNode(io, prev_id, false) catch |err| return pageLoadErrorToStatus(err);
+        }
+        defer if (prev_sib != null) self.releaseLeafNode(io, prev_id);
+        var next_sib: ?*TreeLeafNode = null;
+        if (next_id != 0) {
+            next_sib = self.loadLeafNode(io, next_id, false) catch |err| return pageLoadErrorToStatus(err);
+        }
+        defer if (next_sib != null) self.releaseLeafNode(io, next_id);
+
+        // Like C++, merge into the smaller neighbour, the previous one on a tie.
+        const merge_with_prev = prev_sib != null and
+            (next_sib == null or prev_sib.?.page_size <= next_sib.?.page_size);
+        const sibling_id = if (merge_with_prev) prev_id else next_id;
+        const sibling = if (merge_with_prev) prev_sib.? else next_sib.?;
 
         if (merge_with_prev) {
             // Append this leaf's records onto sibling (which precedes it).
             for (leaf.records.items) |rec| {
                 sibling.page_size += @intCast(rec.getSerializedSize());
-                sibling.records.append(self.allocator, rec) catch {
-                    self.releaseLeafNode( io,sibling_id);
-                    return Status.init(.SYSTEM_ERROR);
-                };
+                sibling.records.append(self.allocator, rec) catch return Status.init(.SYSTEM_ERROR);
             }
             leaf.records.items.len = 0;
             sibling.next_id = leaf.next_id;
@@ -1328,12 +1360,10 @@ const TreeDBMImpl = struct {
             var combined = ArrayList(*TreeRecord).empty;
             combined.appendSlice(self.allocator, leaf.records.items) catch {
                 combined.deinit(self.allocator);
-                self.releaseLeafNode( io,sibling_id);
                 return Status.init(.SYSTEM_ERROR);
             };
             combined.appendSlice(self.allocator, sibling.records.items) catch {
                 combined.deinit(self.allocator);
-                self.releaseLeafNode( io,sibling_id);
                 return Status.init(.SYSTEM_ERROR);
             };
             // Sibling now owns all records; clear leaf.records without freeing them.
@@ -1354,8 +1384,6 @@ const TreeDBMImpl = struct {
             }
             if (self.first_id == leaf.id) self.first_id = sibling_id;
         }
-
-        self.releaseLeafNode( io,sibling_id);
 
         // Redirect any iterators from the removed leaf.
         for (self.iterators.items) |it| {
@@ -3954,4 +3982,148 @@ test "TreeDBM: Zig-style iterator iterateFrom" {
 
     const third = try iter.next(std.testing.io);
     try testing.expect(third == null);
+}
+
+
+// ---------------------------------------------------------------------------
+// Tree structure and reorganisation regressions
+// ---------------------------------------------------------------------------
+
+fn tmpDbPath(tmp: *std.testing.TmpDir, buf: []u8, name: []const u8) ![]const u8 {
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try std.Io.Dir.realPathFile(tmp.dir, std.testing.io, ".", &dir_buf)];
+    return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name });
+}
+
+const TreeAudit = struct {
+    /// Heir or link children that do not load.
+    dangling: usize = 0,
+    /// Leaves reachable from the root.
+    tree_leaves: usize = 0,
+    /// Leaves on the first_id..next_id chain.
+    chain_leaves: usize = 0,
+    /// Chain leaves that the root does not reach.
+    chain_only: usize = 0,
+    /// Leaves whose records exceed max_page_size.
+    oversized: usize = 0,
+    max_leaf_page: i32 = 0,
+
+    fn isConsistent(a: TreeAudit) bool {
+        return a.dangling == 0 and a.chain_only == 0 and a.tree_leaves == a.chain_leaves;
+    }
+};
+
+/// Walks every inner page from the root and the leaf chain from first_id, and
+/// checks that they describe the same set of leaves.
+fn auditTree(db: *TreeDBM) !TreeAudit {
+    const impl = db.impl;
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var out = TreeAudit{};
+    var seen: AutoHashMap(i64, void) = .{};
+    defer seen.deinit(alloc);
+    var stack = ArrayList(i64).empty;
+    defer stack.deinit(alloc);
+    try stack.append(alloc, impl.root_id);
+    while (stack.pop()) |id| {
+        if (id >= INNER_NODE_ID_BASE) {
+            const inner = impl.loadInnerNode(io, id, false) catch {
+                out.dangling += 1;
+                continue;
+            };
+            defer impl.releaseInnerNode(io, id);
+            try stack.append(alloc, inner.heir_id);
+            for (inner.links.items) |lnk| try stack.append(alloc, lnk.child);
+        } else {
+            const leaf = impl.loadLeafNode(io, id, false) catch {
+                out.dangling += 1;
+                continue;
+            };
+            defer impl.releaseLeafNode(io, id);
+            out.tree_leaves += 1;
+            out.max_leaf_page = @max(out.max_leaf_page, leaf.page_size);
+            if (leaf.page_size > impl.max_page_size) out.oversized += 1;
+            try seen.put(alloc, id, {});
+        }
+    }
+    var id = impl.first_id;
+    while (id != 0 and out.chain_leaves <= out.tree_leaves) {
+        const leaf = impl.loadLeafNode(io, id, false) catch {
+            out.dangling += 1;
+            break;
+        };
+        const next = leaf.next_id;
+        impl.releaseLeafNode(io, id);
+        out.chain_leaves += 1;
+        if (!seen.contains(id)) out.chain_only += 1;
+        id = next;
+    }
+    return out;
+}
+
+fn levelTwoKey(buf: []u8, i: usize) []const u8 {
+    return std.fmt.bufPrint(buf, "key{d:06}", .{i}) catch unreachable;
+}
+
+fn expectLevelTwoContents(db: *TreeDBM, n: usize, value: []const u8) !void {
+    var kb: [16]u8 = undefined;
+    var val = ArrayList(u8).empty;
+    defer val.deinit(testing.allocator);
+    for (0..n) |i| {
+        const st = db.get(std.testing.io, levelTwoKey(&kb, i), &val);
+        if (i % 3 == 0) {
+            try testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
+        } else {
+            try testing.expect(st.isOk());
+            try testing.expectEqualStrings(value, val.items);
+        }
+    }
+}
+
+/// Inserts n records, overwrites each in key order with a same-length value,
+/// removes every third key, then checks the contents through the writing
+/// handle, the tree structure, and the contents again after close and reopen.
+/// No synchronize: this pins the reorganisation alone.
+fn exerciseLevelTwoStore(path: []const u8, n: usize, params: TuningParameters) !void {
+    const io = std.testing.io;
+    const va = "value-a-000000-padding-padding";
+    const vb = "value-b-000000-padding-padding";
+    var kb: [16]u8 = undefined;
+    {
+        var db = try openTestDB(path, params);
+        defer db.deinit(io);
+        for (0..n) |i| try testing.expect(db.set(io, levelTwoKey(&kb, i), va, true, null).isOk());
+        // Inner pages with an inner parent: a parent's heir has a chain
+        // predecessor under a different parent only from here on.
+        try testing.expect(db.impl.tree_level >= 2);
+        for (0..n) |i| try testing.expect(db.set(io, levelTwoKey(&kb, i), vb, true, null).isOk());
+        for (0..n) |i| {
+            if (i % 3 == 0) try testing.expect(db.remove(io, levelTwoKey(&kb, i)).isOk());
+        }
+        try expectLevelTwoContents(&db, n, vb);
+        try testing.expect((try auditTree(&db)).isConsistent());
+        try testing.expect(db.close(io).isOk());
+    }
+    const sf = try file_mod.StdFile.create(testing.allocator);
+    var reader = try TreeDBM.init(sf.asFile(), testing.allocator);
+    defer reader.deinit(io);
+    try testing.expect(reader.open(io, path, false, .{}).isOk());
+    try expectLevelTwoContents(&reader, n, vb);
+    try testing.expect((try auditTree(&reader)).isConsistent());
+}
+
+test "TreeDBM: tree_level>=2 store survives overwrite and removal (default tuning)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // 30 000 records of this shape reach tree_level 2 under default tuning.
+    try exerciseLevelTwoStore(try tmpDbPath(&tmp, &pb, "level2-default.tkt"), 30000, .{});
+}
+
+test "TreeDBM: tree_level>=2 store survives overwrite and removal (small pages)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try exerciseLevelTwoStore(try tmpDbPath(&tmp, &pb, "level2-small.tkt"), 120, .{ .max_page_size = 512, .max_branches = 8 });
+    try exerciseLevelTwoStore(try tmpDbPath(&tmp, &pb, "level2-512.tkt"), 5000, .{ .max_page_size = 512 });
 }
