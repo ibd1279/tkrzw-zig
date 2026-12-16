@@ -429,6 +429,69 @@ const TreeDBMIteratorImpl = struct {
 // TreeDBMImpl
 // ---------------------------------------------------------------------------
 
+/// Leaves waiting to be divided or merged, each with a key of that leaf to
+/// trace down to it. Guarded by its own spin lock: a writer inserts under the
+/// shared database lock, so several threads can insert at once. C++
+/// TreeDBMImpl::reorg_ids_ is an AtomicSet for the same reason.
+const ReorgQueue = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    map: AutoHashMap(i64, ArrayList(u8)) = .{},
+
+    const Entry = struct { id: i64, key: ArrayList(u8) };
+
+    fn lock(self: *ReorgQueue) void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+    fn unlock(self: *ReorgQueue) void {
+        self.mutex.unlock();
+    }
+
+    fn deinit(self: *ReorgQueue, allocator: Allocator) void {
+        var it = self.map.iterator();
+        while (it.next()) |entry| entry.value_ptr.deinit(allocator);
+        self.map.deinit(allocator);
+    }
+
+    fn count(self: *ReorgQueue) usize {
+        self.lock();
+        defer self.unlock();
+        return self.map.count();
+    }
+
+    /// Adds the leaf, unless it is queued already.
+    fn insert(self: *ReorgQueue, allocator: Allocator, leaf_id: i64, first_key: []const u8) !void {
+        var key_copy = ArrayList(u8).empty;
+        errdefer key_copy.deinit(allocator);
+        try key_copy.appendSlice(allocator, first_key);
+        self.lock();
+        defer self.unlock();
+        if (self.map.contains(leaf_id)) {
+            key_copy.deinit(allocator);
+            return;
+        }
+        beforeReorgQueueInsert(self);
+        try self.map.put(allocator, leaf_id, key_copy);
+    }
+
+    /// Removes and returns a queued leaf. The caller owns entry.key.
+    fn popFirst(self: *ReorgQueue) ?Entry {
+        self.lock();
+        defer self.unlock();
+        var it = self.map.iterator();
+        const entry = it.next() orelse return null;
+        const id = entry.key_ptr.*;
+        return .{ .id = id, .key = self.map.fetchRemove(id).?.value };
+    }
+
+    fn clear(self: *ReorgQueue, allocator: Allocator) void {
+        self.lock();
+        defer self.unlock();
+        var it = self.map.iterator();
+        while (it.next()) |entry| entry.value_ptr.deinit(allocator);
+        self.map.clearRetainingCapacity();
+    }
+};
+
 /// Test hook, null outside tests. Iterator moves call it with each leaf right
 /// before they read that leaf's records, so a test can check which locks are
 /// held at that point.
@@ -437,6 +500,17 @@ var leaf_read_hook: ?*const fn (leaf: *TreeLeafNode) void = null;
 fn beforeLeafRead(leaf: *TreeLeafNode) void {
     if (@import("builtin").is_test) {
         if (leaf_read_hook) |hook| hook(leaf);
+    }
+}
+
+/// Test hook, null outside tests. ReorgQueue.insert calls it right before it
+/// adds a leaf to the queue, so a test can check that the queue's own lock is
+/// held there.
+var reorg_insert_hook: ?*const fn (queue: *ReorgQueue) void = null;
+
+fn beforeReorgQueueInsert(queue: *ReorgQueue) void {
+    if (@import("builtin").is_test) {
+        if (reorg_insert_hook) |hook| hook(queue);
     }
 }
 
@@ -464,7 +538,7 @@ const TreeDBMImpl = struct {
     update_logger: ?*UpdateLogger,
     mini_opaque: ArrayList(u8),
     /// Leaf IDs queued for divide/merge; value = first key snapshot.
-    reorg_ids: AutoHashMap(i64, ArrayList(u8)),
+    reorg_ids: ReorgQueue,
     iterators: ArrayList(*TreeDBMIteratorImpl),
     leaf_slots: [NUM_PAGE_SLOTS]LeafSlot,
     inner_slots: [NUM_PAGE_SLOTS]InnerSlot,
@@ -1144,13 +1218,9 @@ const TreeDBMImpl = struct {
     // Reorg queue
     // -----------------------------------------------------------------------
 
+    /// Called with the database lock held, shared or exclusive.
     fn queueReorg(self: *TreeDBMImpl, leaf_id: i64, first_key: []const u8) void {
-        if (self.reorg_ids.contains(leaf_id)) return;
-        var key_copy = ArrayList(u8).empty;
-        key_copy.appendSlice(self.allocator, first_key) catch return;
-        self.reorg_ids.put(self.allocator, leaf_id, key_copy) catch {
-            key_copy.deinit(self.allocator);
-        };
+        self.reorg_ids.insert(self.allocator, leaf_id, first_key) catch {};
     }
 
     fn checkLeafNodeToDivide(self: *TreeDBMImpl, node: *const TreeLeafNode) bool {
@@ -1521,38 +1591,20 @@ const TreeDBMImpl = struct {
     fn reorganizeTree(self: *TreeDBMImpl, io: std.Io) Status {
         if (self.reorg_ids.count() == 0) return Status.init(.SUCCESS);
         var st = Status.init(.SUCCESS);
-
-        const Entry = struct { id: i64, key: ArrayList(u8) };
-        var to_process = ArrayList(Entry).empty;
-        defer {
-            for (to_process.items) |*e| e.key.deinit(self.allocator);
-            to_process.deinit(self.allocator);
-        }
-
-        var it = self.reorg_ids.iterator();
-        while (it.next()) |entry| {
-            to_process.append(self.allocator, .{
-                .id = entry.key_ptr.*,
-                .key = entry.value_ptr.*,
-            }) catch {
-                st = Status.init(.SYSTEM_ERROR);
-                break;
-            };
-        }
-        self.reorg_ids.clearRetainingCapacity();
-
-        for (to_process.items) |*entry| {
-            const leaf = self.loadLeafNode( io,entry.id, false) catch continue;
+        while (self.reorg_ids.popFirst()) |entry| {
+            var e = entry;
+            defer e.key.deinit(self.allocator);
+            const leaf = self.loadLeafNode( io,e.id, false) catch continue;
+            defer self.releaseLeafNode( io,e.id);
             if (self.checkLeafNodeToDivide(leaf)) {
-                const div_st = self.divideNodes( io,leaf, entry.key.items) catch |err|
+                const div_st = self.divideNodes( io,leaf, e.key.items) catch |err|
                     if (err == error.BrokenData) Status.init(.BROKEN_DATA_ERROR) else Status.init(.SYSTEM_ERROR);
                 st.mergeFrom(div_st);
             } else if (self.checkLeafNodeToMerge(leaf)) {
-                const merge_st = self.mergeNodes( io,leaf, entry.key.items) catch |err|
+                const merge_st = self.mergeNodes( io,leaf, e.key.items) catch |err|
                     if (err == error.BrokenData) Status.init(.BROKEN_DATA_ERROR) else Status.init(.SYSTEM_ERROR);
                 st.mergeFrom(merge_st);
             }
-            self.releaseLeafNode( io,entry.id);
         }
         return st;
     }
@@ -1680,6 +1732,7 @@ const TreeDBMImpl = struct {
             if (leaf.records.items.len > 0) {
                 found = true;
                 const rec = leaf.records.items[0];
+                const rec_key = rec.key;
                 const action = proc.processFull(rec.key, rec.value);
                 if (writable) {
                     switch (action) {
@@ -1688,9 +1741,14 @@ const TreeDBMImpl = struct {
                             leaf.page_size -= @intCast(rec.getSerializedSize());
                             _ = self.num_records.fetchSub(1, .acq_rel);
                             _ = self.eff_data_size.fetchSub(@intCast(rec.key.len + rec.value.len), .acq_rel);
-                            rec.deinit(self.allocator);
                             _ = leaf.records.orderedRemove(0);
                             leaf.dirty = true;
+                            if (self.checkLeafNodeToMerge(leaf)) {
+                                // The removed record's key still leads to this leaf.
+                                const first_key = if (leaf.records.items.len > 0) leaf.records.items[0].key else rec_key;
+                                self.queueReorg(leaf.id, first_key);
+                            }
+                            rec.deinit(self.allocator);
                         },
                         .set => |new_val| {
                             const old_sz: i32 = @intCast(rec.getSerializedSize());
@@ -1699,6 +1757,7 @@ const TreeDBMImpl = struct {
                             leaf.page_size += @as(i32, @intCast(rec.getSerializedSize())) - old_sz;
                             _ = self.eff_data_size.fetchAdd(@as(i64, @intCast(rec.value.len)) - old_val_len, .acq_rel);
                             leaf.dirty = true;
+                            if (self.checkLeafNodeToDivide(leaf)) self.queueReorg(leaf.id, rec.key);
                         },
                     }
                 }
@@ -1725,6 +1784,7 @@ const TreeDBMImpl = struct {
             var i: usize = 0;
             while (i < leaf.records.items.len) {
                 const rec = leaf.records.items[i];
+                const rec_key = rec.key;
                 const action = proc.processFull(rec.key, rec.value);
                 if (writable) {
                     switch (action) {
@@ -1733,9 +1793,14 @@ const TreeDBMImpl = struct {
                             leaf.page_size -= @intCast(rec.getSerializedSize());
                             _ = self.num_records.fetchSub(1, .acq_rel);
                             _ = self.eff_data_size.fetchSub(@intCast(rec.key.len + rec.value.len), .acq_rel);
-                            rec.deinit(self.allocator);
                             _ = leaf.records.orderedRemove(i);
                             leaf.dirty = true;
+                            if (self.checkLeafNodeToMerge(leaf)) {
+                                // The removed record's key still leads to this leaf.
+                                const first_key = if (leaf.records.items.len > 0) leaf.records.items[0].key else rec_key;
+                                self.queueReorg(leaf.id, first_key);
+                            }
+                            rec.deinit(self.allocator);
                         },
                         .set => |new_val| {
                             const old_sz: i32 = @intCast(rec.getSerializedSize());
@@ -1744,6 +1809,7 @@ const TreeDBMImpl = struct {
                             leaf.page_size += @as(i32, @intCast(rec.getSerializedSize())) - old_sz;
                             _ = self.eff_data_size.fetchAdd(@as(i64, @intCast(rec.value.len)) - old_val_len, .acq_rel);
                             leaf.dirty = true;
+                            if (self.checkLeafNodeToDivide(leaf)) self.queueReorg(leaf.id, rec.key);
                             i += 1;
                         },
                     }
@@ -1787,11 +1853,7 @@ const TreeDBMImpl = struct {
         }
         self.discardLeafCache(io);
         self.discardInnerCache(io);
-        {
-            var it = self.reorg_ids.iterator();
-            while (it.next()) |entry| entry.value_ptr.deinit(self.allocator);
-        }
-        self.reorg_ids.clearRetainingCapacity();
+        self.reorg_ids.clear(self.allocator);
         const st = self.hash_dbm.clear(io);
         if (!st.isOk()) return st;
         self.num_records.store(0, .release);
@@ -1975,8 +2037,6 @@ const TreeDBMImpl = struct {
         for (&self.leaf_slots) |*slot| slot.cache.deinit(self.allocator);
         for (&self.inner_slots) |*slot| slot.cache.deinit(self.allocator);
         {
-            var it = self.reorg_ids.iterator();
-            while (it.next()) |entry| entry.value_ptr.deinit(self.allocator);
         }
         self.reorg_ids.deinit(self.allocator);
         self.mini_opaque.deinit(self.allocator);
@@ -3490,17 +3550,17 @@ pub const TreeDBM = struct {
             // Each lock is held in the branch that calls iterProcess: a defer
             // inside an if-block runs when that block ends, not at return.
             if (writable) {
-                // Exclusive, where C++ takes the shared lock: processLeaf may
-                // queue a reorganisation, and reorg_ids is a plain map that is
-                // only safe to mutate under the exclusive lock.
-                self.dbm_impl.mutex.lockUncancelable(io);
-                defer self.dbm_impl.mutex.unlock(io);
-                // As in C++ TreeDBMIteratorImpl::Process, run pending
-                // reorganisations before a write.
+                // As in C++ TreeDBMIteratorImpl::Process: reorganisations queued
+                // by earlier writes run first, under the exclusive lock.
                 if (self.dbm_impl.reorg_ids.count() > 0) {
+                    self.dbm_impl.mutex.lockUncancelable(io);
                     const reorg_st = self.dbm_impl.reorganizeTree(io);
+                    self.dbm_impl.mutex.unlock(io);
                     if (!reorg_st.isOk()) return reorg_st;
                 }
+                // Shared, as C++: the reorganisation queue guards itself.
+                self.dbm_impl.mutex.lockSharedUncancelable(io);
+                defer self.dbm_impl.mutex.unlockShared(io);
                 return iterProcess(io, self.impl, proc, true);
             }
             self.dbm_impl.mutex.lockSharedUncancelable(io);
@@ -4847,6 +4907,140 @@ test "TreeDBM: a read-only scan keeps the leaf cache within its capacity" {
     // its last trim on top of its one page.
     try testing.expect((try auditTree(&db)).tree_leaves > 4 * NUM_PAGE_SLOTS);
     try testing.expect(cached <= 4 * NUM_PAGE_SLOTS);
+}
+
+test "TreeDBM: reorganisations are queued under the queue's own lock" {
+    // Writers queue reorganisations while they hold the database lock only
+    // shared, so several can insert at once; C++ keeps reorg_ids_ in an
+    // AtomicSet for that reason. A hook runs right before each insertion and
+    // tries the queue's lock: that must fail. Single-threaded, no waiting.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "queue-lock.tkt"), .{ .max_page_size = 512, .max_branches = 8 });
+    defer db.deinit(io);
+    const Probe = struct {
+        var inserts: usize = 0;
+        var unlocked: usize = 0;
+        fn check(queue: *ReorgQueue) void {
+            inserts += 1;
+            if (queue.mutex.tryLock()) {
+                unlocked += 1;
+                queue.mutex.unlock();
+            }
+        }
+    };
+    Probe.inserts = 0;
+    Probe.unlocked = 0;
+    reorg_insert_hook = &Probe.check;
+    defer reorg_insert_hook = null;
+    // Small pages: the writes divide leaves, and each division is queued.
+    var kb: [16]u8 = undefined;
+    for (0..200) |i| {
+        try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
+    }
+    try testing.expect(db.close(io).isOk());
+    try testing.expect(Probe.inserts > 0);
+    try testing.expectEqual(@as(usize, 0), Probe.unlocked);
+}
+
+test "TreeDBM: writers on disjoint key ranges queue reorganisations concurrently" {
+    // Stress test, kept alongside the deterministic test above: four threads
+    // write at once and every record must read back from a consistent tree.
+    // It passes on correct code every time; on code that inserts into the
+    // queue unguarded it fails only when two inserts overlap, which a Debug
+    // build's hash map checks then catch.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // Small pages, so each writer divides leaves as it goes.
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "concurrent-reorg.tkt"), .{ .max_page_size = 512, .max_branches = 8 });
+    defer db.deinit(io);
+    const num_threads = 4;
+    const keys_per_thread = 3000;
+    const Shared = struct {
+        db: *TreeDBM,
+        failures: std.atomic.Value(usize) = .init(0),
+
+        fn writer(sh: *@This(), range: usize) void {
+            var kb: [32]u8 = undefined;
+            var vb: [64]u8 = undefined;
+            for (0..keys_per_thread) |i| {
+                const k = std.fmt.bufPrint(&kb, "{d:0>2}-{d:0>6}", .{ range, i }) catch unreachable;
+                @memset(vb[0..40], @as(u8, 'a') + @as(u8, @intCast(range)));
+                const st = sh.db.set(std.testing.io, k, vb[0..40], true, null);
+                if (!st.isOk()) _ = sh.failures.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    var shared = Shared{ .db = &db };
+    var threads: [num_threads]std.Thread = undefined;
+    for (&threads, 0..) |*t, range| t.* = try std.Thread.spawn(.{}, Shared.writer, .{ &shared, range });
+    for (&threads) |*t| t.join();
+    try testing.expectEqual(@as(usize, 0), shared.failures.load(.acquire));
+    try testing.expect(db.synchronize(io, false).isOk());
+
+    var kb: [32]u8 = undefined;
+    var vb: [64]u8 = undefined;
+    for (0..num_threads) |range| {
+        @memset(vb[0..40], @as(u8, 'a') + @as(u8, @intCast(range)));
+        for (0..keys_per_thread) |i| {
+            const k = std.fmt.bufPrint(&kb, "{d:0>2}-{d:0>6}", .{ range, i }) catch unreachable;
+            var got: std.ArrayList(u8) = .empty;
+            defer got.deinit(std.testing.allocator);
+            try testing.expect(db.get(io, k, &got).isOk());
+            try testing.expectEqualSlices(u8, vb[0..40], got.items);
+        }
+    }
+    const audit = try auditTree(&db);
+    if (!audit.isConsistent()) std.debug.print("audit: {any}\n", .{audit});
+    try testing.expect(audit.isConsistent());
+    try testing.expectEqual(@as(i64, num_threads * keys_per_thread), db.countSimple());
+}
+
+test "TreeDBM: removals through processEach queue a reorganisation" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "each-reorg.tkt"), .{ .max_page_size = 512 });
+    defer db.deinit(io);
+    var kb: [16]u8 = undefined;
+    for (0..400) |i| {
+        try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
+    }
+    const leaves_before = (try auditTree(&db)).tree_leaves;
+
+    // Remove nine of every ten records.
+    const Remover = struct {
+        n: usize = 0,
+        removed: usize = 0,
+        fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+        fn processFull(self: *@This(), _: []const u8, _: []const u8) RecordAction {
+            self.n += 1;
+            if (self.n % 10 == 0) return .noop;
+            self.removed += 1;
+            return .remove;
+        }
+    };
+    var remover = Remover{};
+    try testing.expect(db.processEach(io, &remover, true).isOk());
+    try testing.expectEqual(@as(usize, 360), remover.removed);
+
+    // Queued leaves are reorganised by the next write.
+    for (0..3) |i| {
+        const k = std.fmt.bufPrint(&kb, "zz-{d}", .{i}) catch unreachable;
+        try testing.expect(db.set(io, k, "v", true, null).isOk());
+    }
+    const leaves_after = (try auditTree(&db)).tree_leaves;
+    if (leaves_after >= @divTrunc(leaves_before, 2)) std.debug.print("leaves before={d} after={d}\n", .{ leaves_before, leaves_after });
+    try testing.expect(leaves_after < @divTrunc(leaves_before, 2));
+    try testing.expect((try auditTree(&db)).isConsistent());
+    try testing.expectEqual(@as(i64, 43), db.countSimple());
 }
 
 test "TreeDBM: processFirst over emptied leaves releases each page once" {

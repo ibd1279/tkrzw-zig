@@ -92,6 +92,42 @@ const ReorgEntry = struct {
     key: []u8, // owned copy
 };
 
+/// Leaves waiting to be divided or merged. Guarded by its own spin lock: a
+/// writer appends under the shared database lock, so several threads can
+/// append at once, and processImpl reads the count before taking any lock.
+const ReorgQueue = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    nodes: std.ArrayListUnmanaged(ReorgEntry) = .empty,
+
+    fn lock(self: *ReorgQueue) void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+    fn unlock(self: *ReorgQueue) void {
+        self.mutex.unlock();
+    }
+    fn append(self: *ReorgQueue, allocator: std.mem.Allocator, entry: ReorgEntry) !void {
+        self.lock();
+        defer self.unlock();
+        try self.nodes.append(allocator, entry);
+    }
+    fn count(self: *ReorgQueue) usize {
+        self.lock();
+        defer self.unlock();
+        return self.nodes.items.len;
+    }
+    /// Removes and returns the oldest entry. The caller owns entry.key.
+    fn removeFirst(self: *ReorgQueue) ?ReorgEntry {
+        self.lock();
+        defer self.unlock();
+        if (self.nodes.items.len == 0) return null;
+        return self.nodes.orderedRemove(0);
+    }
+    fn deinit(self: *ReorgQueue, allocator: std.mem.Allocator) void {
+        for (self.nodes.items) |entry| allocator.free(entry.key);
+        self.nodes.deinit(allocator);
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Leaf status returned by processImplOnLeaf
 // ---------------------------------------------------------------------------
@@ -370,7 +406,7 @@ const BabyDBMImpl = struct {
     root: NodePtr,
     first_node: *BabyLeafNode,
     last_node: *BabyLeafNode,
-    reorg_nodes: std.ArrayListUnmanaged(ReorgEntry),
+    reorg_nodes: ReorgQueue,
     iterators: std.ArrayListUnmanaged(*BabyDBMIteratorImpl),
     mutex: std.Io.RwLock = .init,
     key_comparator: KeyComparator,
@@ -407,7 +443,7 @@ const BabyDBMImpl = struct {
             .root = .{ .leaf = root_leaf },
             .first_node = root_leaf,
             .last_node = root_leaf,
-            .reorg_nodes = .empty,
+            .reorg_nodes = .{},
             .iterators = .empty,
             .mutex = .init,
             .key_comparator = key_comparator,
@@ -481,9 +517,6 @@ const BabyDBMImpl = struct {
         self.releaseAllNodes();
 
         // Free reorg queue entries.
-        for (self.reorg_nodes.items) |entry| {
-            self.allocator.free(entry.key);
-        }
         self.reorg_nodes.deinit(self.allocator);
 
         // Free file path.
@@ -1128,8 +1161,7 @@ const BabyDBMImpl = struct {
         var done_nodes: std.ArrayListUnmanaged(*BabyLeafNode) = .empty;
         defer done_nodes.deinit(self.allocator);
 
-        while (self.reorg_nodes.items.len > 0) {
-            const entry = self.reorg_nodes.orderedRemove(0);
+        while (self.reorg_nodes.removeFirst()) |entry| {
             defer self.allocator.free(entry.key);
 
             // Skip if we've already processed this leaf.
@@ -1171,7 +1203,7 @@ const BabyDBMImpl = struct {
         // If writable and reorg queue not empty, reorganize under exclusive global lock first.
         // The exclusive lock prevents concurrent readers from observing torn tree structure
         // while reorganizeTree mutates root/first_node/last_node/leaf chain pointers.
-        if (writable and self.reorg_nodes.items.len > 0) {
+        if (writable and self.reorg_nodes.count() > 0) {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
             try self.reorganizeTree();
@@ -1257,7 +1289,7 @@ const BabyDBMImpl = struct {
     pub fn append(self: *BabyDBMImpl, io: std.Io, key: []const u8, value: []const u8, delim: []const u8) Status {
 
         // Drain reorg queue under exclusive global lock before taking the shared lock.
-        if (self.reorg_nodes.items.len > 0) {
+        if (self.reorg_nodes.count() > 0) {
             self.mutex.lockUncancelable(io);
             {
                 defer self.mutex.unlock(io);
@@ -1407,7 +1439,7 @@ const BabyDBMImpl = struct {
         }
 
         // Drain reorg queue under exclusive global lock before taking the shared lock (R-20).
-        if (self.reorg_nodes.items.len > 0) {
+        if (self.reorg_nodes.count() > 0) {
             self.mutex.lockUncancelable(io);
             {
                 defer self.mutex.unlock(io);
@@ -1929,7 +1961,7 @@ const BabyDBMImpl = struct {
         }
 
         // Process any reorg entries from import.
-        if (self.reorg_nodes.items.len > 0) {
+        if (self.reorg_nodes.count() > 0) {
             try self.reorganizeTree();
         }
 
@@ -2560,7 +2592,7 @@ fn iterProcess(
         dbm.mutex.lockUncancelable(io);
         defer dbm.mutex.unlock(io);
 
-        if (dbm.reorg_nodes.items.len > 0) {
+        if (dbm.reorg_nodes.count() > 0) {
             // Drain the reorg queue under exclusive lock.
             _ = dbm.reorganizeTree() catch {};
         }
