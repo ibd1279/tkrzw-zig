@@ -1705,6 +1705,9 @@ const TreeDBMImpl = struct {
             }
             if (found) return Status.init(.SUCCESS);
             node_id = leaf.next_id;
+            // Per leaf step, as C++ ProcessFirst.
+            const adjust_st = self.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
         }
         return Status.init(.NOT_FOUND_ERROR);
     }
@@ -1751,6 +1754,9 @@ const TreeDBMImpl = struct {
             if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
             const next = leaf.next_id;
             self.releaseLeafNode( io,node_id);
+            // Per leaf step, as C++ ProcessEach.
+            const adjust_st = self.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
             node_id = next;
         }
         // Signal end.
@@ -2017,6 +2023,10 @@ fn iterSetPositionFirst( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
             }
         }
         node_id = leaf.next_id;
+            // Per leaf step, as C++ TreeDBMIteratorImpl::SetPositionFirst,
+            // ::SetPositionLast, ::Next and ::Previous.
+            const adjust_st = impl.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
     return Status.init(.NOT_FOUND_ERROR);
@@ -2040,6 +2050,10 @@ fn iterSetPositionLast( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
             }
         }
         node_id = leaf.prev_id;
+            // Per leaf step, as C++ TreeDBMIteratorImpl::SetPositionFirst,
+            // ::SetPositionLast, ::Next and ::Previous.
+            const adjust_st = impl.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
     return Status.init(.NOT_FOUND_ERROR);
@@ -2070,6 +2084,10 @@ fn iterNext( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
             }
         }
         node_id = leaf.next_id;
+            // Per leaf step, as C++ TreeDBMIteratorImpl::SetPositionFirst,
+            // ::SetPositionLast, ::Next and ::Previous.
+            const adjust_st = impl.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
     return Status.init(.NOT_FOUND_ERROR);
@@ -2094,6 +2112,10 @@ fn iterPrevious( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
             }
         }
         node_id = leaf.prev_id;
+            // Per leaf step, as C++ TreeDBMIteratorImpl::SetPositionFirst,
+            // ::SetPositionLast, ::Next and ::Previous.
+            const adjust_st = impl.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
     return Status.init(.NOT_FOUND_ERROR);
@@ -2129,6 +2151,10 @@ fn iterJump( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8) !Status {
             }
         }
         node_id = next_leaf.next_id;
+            // Per leaf step, as C++ TreeDBMIteratorImpl::SetPositionFirst,
+            // ::SetPositionLast, ::Next and ::Previous.
+            const adjust_st = impl.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
     return Status.init(.NOT_FOUND_ERROR);
@@ -2180,6 +2206,10 @@ fn iterJumpLower( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
             }
         }
         node_id = prev_leaf.prev_id;
+            // Per leaf step, as C++ TreeDBMIteratorImpl::SetPositionFirst,
+            // ::SetPositionLast, ::Next and ::Previous.
+            const adjust_st = impl.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
     return Status.init(.NOT_FOUND_ERROR);
@@ -2220,6 +2250,10 @@ fn iterJumpUpper( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
             }
         }
         node_id = next_leaf.next_id;
+            // Per leaf step, as C++ TreeDBMIteratorImpl::SetPositionFirst,
+            // ::SetPositionLast, ::Next and ::Previous.
+            const adjust_st = impl.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
     return Status.init(.NOT_FOUND_ERROR);
@@ -4776,6 +4810,43 @@ test "TreeDBM: iterator moves read leaf records under the leaf lock" {
     for (reads) |r| try testing.expect(r > 0);
     const none: [7]usize = @splat(0);
     try testing.expectEqualSlices(usize, &none, &unlocked);
+}
+
+test "TreeDBM: a read-only scan keeps the leaf cache within its capacity" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // One page per slot, so a scan of the whole file must evict as it goes.
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "scan-cache.tkt"), .{ .max_page_size = 512, .max_cached_pages = 8 });
+    defer db.deinit(io);
+    var kb: [16]u8 = undefined;
+    for (0..20000) |i| {
+        try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
+    }
+    const impl = db.impl;
+    const Counter = struct {
+        n: usize = 0,
+        fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+        fn processFull(self: *@This(), _: []const u8, _: []const u8) RecordAction {
+            self.n += 1;
+            return .noop;
+        }
+    };
+    var counter = Counter{};
+    try testing.expect(db.processEach(io, &counter, false).isOk());
+    try testing.expectEqual(@as(usize, 20000), counter.n);
+
+    var cached: usize = 0;
+    for (&impl.leaf_slots) |*slot| cached += slot.cache.count();
+    // Every leaf of the file was loaded by the scan; a cache with one page per
+    // slot must not have kept them all. adjustCaches trims one slot every
+    // ADJUST_CACHES_INV_FREQ leaf steps, so a slot holds the pages it took since
+    // its last trim on top of its one page.
+    try testing.expect((try auditTree(&db)).tree_leaves > 4 * NUM_PAGE_SLOTS);
+    try testing.expect(cached <= 4 * NUM_PAGE_SLOTS);
 }
 
 test "TreeDBM: processFirst over emptied leaves releases each page once" {
