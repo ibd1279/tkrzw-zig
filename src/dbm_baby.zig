@@ -1012,6 +1012,8 @@ const BabyDBMImpl = struct {
                     // Promote heir as new root.
                     self.root = inner_node.heir;
                     self.tree_level -= 1;
+                    // The empty list still owns its buffer.
+                    inner_node.links.deinit(self.allocator);
                     self.allocator.destroy(inner_node);
                 }
                 break;
@@ -4647,4 +4649,27 @@ test "BabyDBM.ProcessorIncrement: the set value outlives the processor call" {
     try std.testing.expectEqual(@as(i64, 13), current);
     const full_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(full.set)));
     try std.testing.expectEqual(@as(i64, 13), full_stored);
+}
+
+test "BabyDBM: collapsing the root frees the old root's link buffer" {
+    const alloc = std.testing.allocator;
+    const std_file = try file_mod.StdFile.create(alloc);
+    var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
+    defer db.deinit(std.testing.io);
+
+    var key_buf: [8]u8 = undefined;
+    for (0..2000) |i| {
+        const key = try std.fmt.bufPrint(&key_buf, "{d:0>4}", .{i});
+        _ = db.set(std.testing.io, key, "v", true, null);
+    }
+    try std.testing.expectEqual(@as(i32, 2), db.impl.tree_level);
+
+    for (0..2000) |i| {
+        const key = try std.fmt.bufPrint(&key_buf, "{d:0>4}", .{i});
+        _ = db.remove(std.testing.io, key);
+    }
+    _ = db.set(std.testing.io, "x", "v", true, null);
+    // The set merges the last two leaves, which leaves the root with no
+    // links, so the root collapses into its heir.
+    try std.testing.expectEqual(@as(i32, 1), db.impl.tree_level);
 }
