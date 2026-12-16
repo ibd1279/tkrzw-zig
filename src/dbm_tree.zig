@@ -1866,6 +1866,11 @@ const TreeDBMImpl = struct {
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         self.mutex.lockSharedUncancelable(io);
         defer self.mutex.unlockShared(io);
+        // As C++: a writing call needs a writable, healthy database.
+        if (writable) {
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) return pre_st;
+        }
         var node_id = self.first_id;
         while (node_id != 0) {
             const leaf = self.loadLeafNode(io, node_id, true) catch |err| return pageLoadErrorToStatus(err);
@@ -1923,6 +1928,11 @@ const TreeDBMImpl = struct {
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         self.mutex.lockSharedUncancelable(io);
         defer self.mutex.unlockShared(io);
+        // As C++: a writing call needs a writable, healthy database.
+        if (writable) {
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) return pre_st;
+        }
         // Signal begin.
         _ = proc.processEmpty("");
         var node_id = self.first_id;
