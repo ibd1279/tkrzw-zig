@@ -514,6 +514,21 @@ fn beforeReorgQueueInsert(queue: *ReorgQueue) void {
     }
 }
 
+/// Test hook, null outside tests. releaseInnerNode calls it with every id it
+/// is given, so a test can check that only page ids are released.
+var inner_release_hook: ?*const fn (impl: *TreeDBMImpl, id: i64) void = null;
+
+/// Test hook, null outside tests. mergeNodes calls it after it merges an
+/// underfull inner page into a sibling under the same parent, with whether
+/// the sibling was the next one, so a test can check which merges ran.
+var inner_merge_hook: ?*const fn (with_next: bool) void = null;
+
+fn afterInnerMerge(with_next: bool) void {
+    if (@import("builtin").is_test) {
+        if (inner_merge_hook) |hook| hook(with_next);
+    }
+}
+
 const TreeDBMImpl = struct {
     allocator: Allocator,
     hash_dbm: *HashDBM,
@@ -1013,6 +1028,9 @@ const TreeDBMImpl = struct {
     }
 
     fn releaseInnerNode(self: *TreeDBMImpl, io: std.Io, id: i64) void {
+        if (@import("builtin").is_test) {
+            if (inner_release_hook) |hook| hook(self, id);
+        }
         const slot_idx = innerSlotIndex(id);
         const slot = &self.inner_slots[slot_idx];
         slot.mutex.lockUncancelable(io);
@@ -1554,31 +1572,147 @@ const TreeDBMImpl = struct {
         // Save leaf.id before removeLeafNode — that call frees the leaf via
         // node.deinit(), so any subsequent access to leaf.id is use-after-free.
         const removed_leaf_id = leaf.id;
+
+        // Drop the removed leaf's link from its parent, then walk up: an inner
+        // page with fewer than max_branches / 2 links is merged into its smaller
+        // sibling under the same parent, the previous one on a tie, and a root
+        // with no links collapses into its heir. As C++
+        // TreeDBMImpl::MergeNodes.
         var st = self.removeLeafNode( io,leaf);
         // Do not decrement num_leaf_nodes — it is a monotonic counter used for
         // ID allocation, matching C++ behaviour (num_leaf_nodes_++ in constructor).
 
-        // Remove separator from parent inner nodes.
-        var level = hist_len;
-        while (level > 0) {
-            level -= 1;
-            const parent_id = hist[level];
-            const parent = self.loadInnerNode( io,parent_id, false) catch break;
+        const half: usize = @intCast(@divTrunc(self.max_branches, 2));
+        var inner_level: usize = hist_len - 1;
+        var inner_id = hist[inner_level];
+        {
+            const parent = self.loadInnerNode( io,inner_id, false) catch |err| {
+                st.mergeFrom(pageLoadErrorToStatus(err));
+                return st;
+            };
+            defer self.releaseInnerNode( io,inner_id);
             if (merge_with_prev) {
                 self.joinPrevLinkInInnerNode(parent, removed_leaf_id);
             } else {
                 self.joinNextLinkInInnerNode(parent, removed_leaf_id, sibling_id);
             }
-            self.releaseInnerNode( io,parent_id);
-            if (parent.links.items.len >= @as(usize, @intCast(@divTrunc(self.max_branches, 2)))) break;
-            if (level == 0 and parent.links.items.len == 0) {
-                // Collapse root.
-                self.root_id = parent.heir_id;
-                self.tree_level -= 1;
-                st.mergeFrom(self.removeInnerNode( io,parent));
-                // Do not decrement num_inner_nodes — it is a monotonic ID counter.
+        }
+
+        while (true) {
+            const inner = self.loadInnerNode( io,inner_id, false) catch |err| {
+                st.mergeFrom(pageLoadErrorToStatus(err));
+                return st;
+            };
+            if (inner.links.items.len >= half) {
+                self.releaseInnerNode( io,inner_id);
                 break;
             }
+            if (inner_level == 0) {
+                // The root is not merged; it collapses when it has no links.
+                if (inner.links.items.len == 0) {
+                    self.root_id = inner.heir_id;
+                    self.tree_level -= 1;
+                    st.mergeFrom(self.removeInnerNode( io,inner));
+                    // Do not decrement num_inner_nodes — it is a monotonic ID counter.
+                }
+                self.releaseInnerNode( io,inner_id);
+                break;
+            }
+            const parent_id = hist[inner_level - 1];
+            const parent = self.loadInnerNode( io,parent_id, false) catch |err| {
+                self.releaseInnerNode( io,inner_id);
+                st.mergeFrom(pageLoadErrorToStatus(err));
+                return st;
+            };
+            defer self.releaseInnerNode( io,parent_id);
+
+            var iprev_id: i64 = 0;
+            var inext_id: i64 = 0;
+            var inner_key: []const u8 = "";
+            var next_key: []const u8 = "";
+            if (parent.heir_id == inner_id) {
+                if (parent.links.items.len > 0) {
+                    inext_id = parent.links.items[0].child;
+                    next_key = parent.links.items[0].key;
+                }
+            } else {
+                for (parent.links.items, 0..) |lnk, i| {
+                    if (lnk.child != inner_id) continue;
+                    iprev_id = if (i == 0) parent.heir_id else parent.links.items[i - 1].child;
+                    inner_key = lnk.key;
+                    if (i + 1 < parent.links.items.len) {
+                        inext_id = parent.links.items[i + 1].child;
+                        next_key = parent.links.items[i + 1].key;
+                    }
+                    break;
+                }
+            }
+            if (iprev_id == 0 and inext_id == 0) {
+                // An only child: nothing to merge with, so go up one level.
+                self.releaseInnerNode( io,inner_id);
+                inner_level -= 1;
+                inner_id = parent_id;
+                continue;
+            }
+            var prev_inner: ?*TreeInnerNode = null;
+            if (iprev_id != 0) {
+                prev_inner = self.loadInnerNode( io,iprev_id, false) catch |err| {
+                    self.releaseInnerNode( io,inner_id);
+                    st.mergeFrom(pageLoadErrorToStatus(err));
+                    return st;
+                };
+            }
+            var next_inner: ?*TreeInnerNode = null;
+            if (inext_id != 0) {
+                next_inner = self.loadInnerNode( io,inext_id, false) catch |err| {
+                    if (prev_inner) |prev| self.releaseInnerNode( io,prev.id);
+                    self.releaseInnerNode( io,inner_id);
+                    st.mergeFrom(pageLoadErrorToStatus(err));
+                    return st;
+                };
+            }
+
+            const merge_inner_with_prev = prev_inner != null and
+                (next_inner == null or prev_inner.?.links.items.len <= next_inner.?.links.items.len);
+            if (merge_inner_with_prev) {
+                const prev = prev_inner.?;
+                if (inner.heir_id > 0) {
+                    const lnk = TreeLink.create(inner_key, inner.heir_id, self.allocator) catch return Status.init(.SYSTEM_ERROR);
+                    prev.links.append(self.allocator, lnk) catch {
+                        lnk.deinit(self.allocator);
+                        return Status.init(.SYSTEM_ERROR);
+                    };
+                }
+                prev.links.appendSlice(self.allocator, inner.links.items) catch return Status.init(.SYSTEM_ERROR);
+                inner.links.items.len = 0;
+                prev.dirty = true;
+                self.joinPrevLinkInInnerNode(parent, inner_id);
+                st.mergeFrom(self.removeInnerNode( io,inner));
+                afterInnerMerge(false);
+            } else {
+                const nxt = next_inner.?;
+                if (nxt.heir_id > 0) {
+                    const lnk = TreeLink.create(next_key, nxt.heir_id, self.allocator) catch return Status.init(.SYSTEM_ERROR);
+                    inner.links.append(self.allocator, lnk) catch {
+                        lnk.deinit(self.allocator);
+                        return Status.init(.SYSTEM_ERROR);
+                    };
+                }
+                inner.links.appendSlice(self.allocator, nxt.links.items) catch return Status.init(.SYSTEM_ERROR);
+                nxt.links.items.len = 0;
+                inner.dirty = true;
+                self.joinPrevLinkInInnerNode(parent, nxt.id);
+                st.mergeFrom(self.removeInnerNode( io,nxt));
+                afterInnerMerge(true);
+            }
+            // By id: the merged-away page has been freed, so its fields
+            // cannot be read. Releasing a removed page's id is a no-op.
+            if (prev_inner != null) self.releaseInnerNode( io,iprev_id);
+            if (next_inner != null) self.releaseInnerNode( io,inext_id);
+            self.releaseInnerNode( io,inner_id);
+            // defer releases the parent at the end of this iteration.
+            inner_level -= 1;
+            inner_id = parent_id;
         }
         return st;
     }
@@ -5041,6 +5175,132 @@ test "TreeDBM: removals through processEach queue a reorganisation" {
     try testing.expect(leaves_after < @divTrunc(leaves_before, 2));
     try testing.expect((try auditTree(&db)).isConsistent());
     try testing.expectEqual(@as(i64, 43), db.countSimple());
+}
+
+test "TreeDBM: underfull inner pages are merged after removals" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const params: TuningParameters = .{ .max_page_size = 512, .max_branches = 8 };
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "inner-merge.tkt"), params);
+    defer db.deinit(io);
+    const n = 6000;
+    var kb: [16]u8 = undefined;
+    for (0..n) |i| {
+        try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
+    }
+    const level_full = db.impl.tree_level;
+    try testing.expect(level_full >= 3);
+
+    // Keep one key in twenty.
+    for (0..n) |i| {
+        if (i % 20 == 0) continue;
+        try testing.expect(db.remove(io, levelTwoKey(&kb, i)).isOk());
+    }
+    try testing.expect(db.synchronize(io, false).isOk());
+    try testing.expect((try auditTree(&db)).isConsistent());
+    try testing.expectEqual(@as(i64, n / 20), db.countSimple());
+
+    const impl = db.impl;
+    const half: usize = @intCast(@divTrunc(params.max_branches, 2));
+    // Walk the inner pages from the root.
+    var stack = ArrayList(i64).empty;
+    defer stack.deinit(std.testing.allocator);
+    try stack.append(std.testing.allocator, impl.root_id);
+    while (stack.pop()) |id| {
+        const node = try impl.loadInnerNode(io, id, false);
+        defer impl.releaseInnerNode(io, id);
+        if (node.links.items.len < half) {
+            // Allowed only for the root or for a page that is the only child
+            // of its parent.
+            if (id != impl.root_id) {
+                // Find its parent to prove it is an only child.
+                var is_only_child = false;
+                var ps = ArrayList(i64).empty;
+                defer ps.deinit(std.testing.allocator);
+                try ps.append(std.testing.allocator, impl.root_id);
+                while (ps.pop()) |pid| {
+                    const p = try impl.loadInnerNode(io, pid, false);
+                    defer impl.releaseInnerNode(io, pid);
+                    if (p.heir_id == id) {
+                        is_only_child = p.links.items.len == 0;
+                        break;
+                    }
+                    if (p.heir_id >= INNER_NODE_ID_BASE) try ps.append(std.testing.allocator, p.heir_id);
+                    for (p.links.items) |lnk| if (lnk.child >= INNER_NODE_ID_BASE) try ps.append(std.testing.allocator, lnk.child);
+                }
+                try testing.expect(is_only_child);
+            }
+        }
+        if (node.heir_id >= INNER_NODE_ID_BASE) try stack.append(std.testing.allocator, node.heir_id);
+        for (node.links.items) |lnk| if (lnk.child >= INNER_NODE_ID_BASE) try stack.append(std.testing.allocator, lnk.child);
+    }
+    // With 300 records left the tree is shallower than the full one.
+    try testing.expect(impl.tree_level < level_full);
+}
+
+test "TreeDBM: merging inner pages releases only page ids" {
+    // mergeNodes merges an underfull inner page into its previous sibling,
+    // or into its next one (always when it is its parent's heir), and the
+    // page merged away is freed. Every id handed to releaseInnerNode must
+    // still be an inner page id, since one read from a freed page is
+    // whatever the allocator left there, and every sibling that stays must
+    // be released, or close reports it as still referenced. Removing most
+    // keys of the middle third of the tree runs both kinds of merge, with
+    // pages on both sides.
+    const io = std.testing.io;
+    const Probe = struct {
+        var released: usize = 0;
+        var bad: usize = 0;
+        var first_bad: i64 = 0;
+        var merged_with_prev: usize = 0;
+        var merged_with_next: usize = 0;
+        fn release(impl: *TreeDBMImpl, id: i64) void {
+            released += 1;
+            const valid = id >= INNER_NODE_ID_BASE and id <= INNER_NODE_ID_BASE + impl.num_inner_nodes;
+            if (!valid) {
+                if (bad == 0) first_bad = id;
+                bad += 1;
+            }
+        }
+        fn merge(with_next: bool) void {
+            if (with_next) merged_with_next += 1 else merged_with_prev += 1;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const params: TuningParameters = .{ .max_page_size = 512, .max_branches = 8 };
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "inner-release.tkt"), params);
+    defer db.deinit(io);
+    const n = 6000;
+    var kb: [16]u8 = undefined;
+    for (0..n) |i| {
+        try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
+    }
+    try testing.expect(db.impl.tree_level >= 3);
+
+    inner_release_hook = &Probe.release;
+    inner_merge_hook = &Probe.merge;
+    var removed: i64 = 0;
+    for (n / 3..2 * n / 3) |i| {
+        if (i % 20 == 0) continue;
+        _ = db.remove(io, levelTwoKey(&kb, i));
+        removed += 1;
+    }
+    inner_release_hook = null;
+    inner_merge_hook = null;
+    std.debug.print("inner merges: {d} into the previous page, {d} into the next; {d} releases, {d} not a page id (first 0x{x})\n", .{
+        Probe.merged_with_prev, Probe.merged_with_next, Probe.released, Probe.bad, @as(u64, @bitCast(Probe.first_bad)),
+    });
+    // Precondition: both kinds of merge ran.
+    try testing.expect(Probe.merged_with_prev > 0);
+    try testing.expect(Probe.merged_with_next > 0);
+    try testing.expectEqual(@as(usize, 0), Probe.bad);
+    try testing.expect((try auditTree(&db)).isConsistent());
+    try testing.expectEqual(@as(i64, n) - removed, db.countSimple());
+    try testing.expect(db.close(io).isOk());
 }
 
 test "TreeDBM: processFirst over emptied leaves releases each page once" {
