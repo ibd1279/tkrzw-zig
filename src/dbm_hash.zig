@@ -2561,24 +2561,27 @@ pub const HashDBM = struct {
             self.allocator.destroy(self.impl);
         }
 
+        // Every cursor call holds the database lock shared, as C++
+        // HashDBMIteratorImpl does, so none runs while open, close, clear,
+        // synchronize or rebuild holds it exclusively.
         pub fn first(self: *Cursor, io: std.Io) Status {
-            // TODO: iterFirst/Jump/Next do file I/O without holding the DBM mutex.
-            // Deferred locking fix.
             const dbm = self.impl.dbm orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            dbm.mutex.lockSharedUncancelable(io);
+            defer dbm.mutex.unlockShared(io);
             return dbm.iterFirst(io, self.impl);
         }
 
         pub fn jump(self: *Cursor, io: std.Io, key: []const u8) Status {
-            // TODO: iterFirst/Jump/Next do file I/O without holding the DBM mutex.
-            // Deferred locking fix.
             const dbm = self.impl.dbm orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            dbm.mutex.lockSharedUncancelable(io);
+            defer dbm.mutex.unlockShared(io);
             return dbm.iterJump(io, self.impl, key);
         }
 
         pub fn next(self: *Cursor, io: std.Io) Status {
-            // TODO: iterFirst/Jump/Next do file I/O without holding the DBM mutex.
-            // Deferred locking fix.
             const dbm = self.impl.dbm orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            dbm.mutex.lockSharedUncancelable(io);
+            defer dbm.mutex.unlockShared(io);
             return dbm.iterNext(io, self.impl);
         }
 
@@ -2612,11 +2615,15 @@ pub const HashDBM = struct {
 
         pub fn process(self: *Cursor, io: std.Io, proc: anytype, writable: bool) Status {
             const dbm = self.impl.dbm orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            dbm.mutex.lockSharedUncancelable(io);
+            defer dbm.mutex.unlockShared(io);
             return dbm.iterProcess(io, self.impl, proc, writable);
         }
 
         pub fn get(self: *Cursor, io: std.Io, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
             const dbm = self.impl.dbm orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            dbm.mutex.lockSharedUncancelable(io);
+            defer dbm.mutex.unlockShared(io);
             return dbm.iterGet(io, self.impl, key_out, value_out);
         }
 
