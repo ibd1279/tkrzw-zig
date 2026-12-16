@@ -83,4 +83,29 @@ pub fn build(b: *std.Build) void {
     knn_test_mod.addImport("tkrzw_zig", mod);
     const knn_tests = b.addTest(.{ .root_module = knn_test_mod });
     test_step.dependOn(&b.addRunArtifact(knn_tests).step);
+
+    // Killed-writer durability: a writer process is spawned, killed after it
+    // synchronises, and the store is reopened and read back.
+    const kill_writer_mod = b.createModule(.{
+        .root_source_file = b.path("tests/kill_writer.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    kill_writer_mod.addImport("tkrzw_zig", mod);
+    const kill_writer = b.addExecutable(.{
+        .name = "kill-writer",
+        .root_module = kill_writer_mod,
+    });
+    const kill_writer_options = b.addOptions();
+    kill_writer_options.addOptionPath("writer_path", kill_writer.getEmittedBin());
+    const kill_writer_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/kill_writer_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    kill_writer_test_mod.addImport("tkrzw_zig", mod);
+    kill_writer_test_mod.addImport("kill_writer_options", kill_writer_options.createModule());
+    const kill_writer_tests = b.addTest(.{ .root_module = kill_writer_test_mod });
+    kill_writer_tests.step.dependOn(&kill_writer.step);
+    test_step.dependOn(&b.addRunArtifact(kill_writer_tests).step);
 }
