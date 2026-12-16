@@ -80,14 +80,21 @@ pub const RESTORE_NO_SHORTCUTS: i32 = 1 << 16;
 /// OR-able modifier: use hard sync during restore. Matches C++ RESTORE_WITH_HARDSYNC.
 pub const RESTORE_WITH_HARDSYNC: i32 = 1 << 17;
 
+/// As C++ SkipDBM::TuningParameters, a negative value (the default) leaves a
+/// setting unspecified. Opening a new file then uses DEFAULT_OFFSET_WIDTH,
+/// DEFAULT_STEP_UNIT, DEFAULT_MAX_LEVEL, DEFAULT_SORT_MEM_SIZE and
+/// DEFAULT_MAX_CACHED_RECORDS (an existing file keeps its own tuning), and
+/// a rebuild computes the offset width and maximum level from the records
+/// and uses the default step unit. Values given are clamped into range.
 pub const TuningParameters = struct {
-    offset_width: i32 = DEFAULT_OFFSET_WIDTH,
-    step_unit: i32 = DEFAULT_STEP_UNIT,
-    max_level: i32 = DEFAULT_MAX_LEVEL,
+    offset_width: i32 = -1,
+    step_unit: i32 = -1,
+    max_level: i32 = -1,
     restore_mode: i32 = 0,
-    sort_mem_size: i64 = DEFAULT_SORT_MEM_SIZE,
+    sort_mem_size: i64 = -1,
     insert_in_order: bool = false,
-    max_cached_records: i32 = DEFAULT_MAX_CACHED_RECORDS,
+    /// Unspecified when 0 or negative, as in C++.
+    max_cached_records: i32 = -1,
 };
 
 pub const ReducerType = *const fn (key: []const u8, values: []const []const u8, allocator: std.mem.Allocator) std.mem.Allocator.Error![][]const u8;
@@ -1691,6 +1698,28 @@ const SkipDBMImpl = struct {
 // SkipDBMImpl Helper Functions (Phases 7-9)
 // ---------------------------------------------------------------------------
 
+/// As C++ SkipDBMImpl::Open (tkrzw_dbm_skip.cc:219-238): each value that
+/// is specified is clamped into range and replaces the current one; an
+/// unspecified value keeps it.
+fn applyTuningParameters(impl: *SkipDBMImpl, params: TuningParameters) void {
+    if (params.offset_width >= 0) {
+        impl.offset_width = @intCast(std.math.clamp(params.offset_width, @as(i32, MIN_OFFSET_WIDTH), @as(i32, MAX_OFFSET_WIDTH)));
+    }
+    if (params.step_unit >= 0) {
+        impl.step_unit = @intCast(std.math.clamp(params.step_unit, @as(i32, MIN_STEP_UNIT), @as(i32, MAX_STEP_UNIT)));
+    }
+    if (params.max_level >= 0) {
+        impl.max_level = @intCast(std.math.clamp(params.max_level, @as(i32, MIN_MAX_LEVEL), @as(i32, MAX_MAX_LEVEL)));
+    }
+    if (params.sort_mem_size >= 0) {
+        impl.sort_mem_size = std.math.clamp(params.sort_mem_size, MIN_SORT_MEM_SIZE, MAX_SORT_MEM_SIZE);
+    }
+    impl.insert_in_order = params.insert_in_order;
+    if (params.max_cached_records > 0) {
+        impl.max_cached_records = std.math.clamp(params.max_cached_records, MIN_MAX_CACHED_RECORDS, MAX_MAX_CACHED_RECORDS);
+    }
+}
+
 fn openAdvancedImpl(impl: *SkipDBMImpl, io: std.Io, path: []const u8, writable: bool, options: OpenOptions, params: TuningParameters) Status {
     impl.mutex.lockUncancelable(io);
     defer impl.mutex.unlock(io);
@@ -1699,12 +1728,7 @@ fn openAdvancedImpl(impl: *SkipDBMImpl, io: std.Io, path: []const u8, writable: 
         return Status.initMsg(.PRECONDITION_ERROR, "already open");
     }
 
-    impl.offset_width = @intCast(std.math.clamp(params.offset_width, @as(i32, MIN_OFFSET_WIDTH), @as(i32, MAX_OFFSET_WIDTH)));
-    impl.step_unit = @intCast(std.math.clamp(params.step_unit, @as(i32, MIN_STEP_UNIT), @as(i32, MAX_STEP_UNIT)));
-    impl.max_level = @intCast(std.math.clamp(params.max_level, @as(i32, MIN_MAX_LEVEL), @as(i32, MAX_MAX_LEVEL)));
-    impl.sort_mem_size = std.math.clamp(params.sort_mem_size, MIN_SORT_MEM_SIZE, MAX_SORT_MEM_SIZE);
-    impl.max_cached_records = std.math.clamp(params.max_cached_records, MIN_MAX_CACHED_RECORDS, MAX_MAX_CACHED_RECORDS);
-    impl.insert_in_order = params.insert_in_order;
+    applyTuningParameters(impl, params);
 
     impl.path.clearRetainingCapacity();
     impl.path.appendSlice(impl.allocator, path) catch {
@@ -2838,12 +2862,14 @@ pub const SkipDBM = struct {
         impl.auto_restored = false;
         impl.mutex = .init;
 
-        impl.offset_width = @intCast(std.math.clamp(params.offset_width, @as(i32, MIN_OFFSET_WIDTH), @as(i32, MAX_OFFSET_WIDTH)));
-        impl.step_unit = @intCast(std.math.clamp(params.step_unit, @as(i32, MIN_STEP_UNIT), @as(i32, MAX_STEP_UNIT)));
-        impl.max_level = @intCast(std.math.clamp(params.max_level, @as(i32, MIN_MAX_LEVEL), @as(i32, MAX_MAX_LEVEL)));
-        impl.sort_mem_size = std.math.clamp(params.sort_mem_size, MIN_SORT_MEM_SIZE, MAX_SORT_MEM_SIZE);
-        impl.max_cached_records = std.math.clamp(params.max_cached_records, MIN_MAX_CACHED_RECORDS, MAX_MAX_CACHED_RECORDS);
-        impl.insert_in_order = params.insert_in_order;
+        // The C++ constructor starts from the defaults; init then applies
+        // what `params` specifies, as an open would.
+        impl.offset_width = DEFAULT_OFFSET_WIDTH;
+        impl.step_unit = DEFAULT_STEP_UNIT;
+        impl.max_level = DEFAULT_MAX_LEVEL;
+        impl.sort_mem_size = DEFAULT_SORT_MEM_SIZE;
+        impl.max_cached_records = DEFAULT_MAX_CACHED_RECORDS;
+        applyTuningParameters(impl, params);
 
         impl.num_records = 0;
         impl.eff_data_size = 0;
@@ -3237,9 +3263,10 @@ pub const SkipDBM = struct {
         return Status.init(.SUCCESS);
     }
 
+    /// As C++ Rebuild with default parameters: the step unit is the default,
+    /// the offset width and maximum level are computed from the records.
     pub fn rebuild(self: *SkipDBM, io: std.Io) Status {
-        const default_params = TuningParameters{};
-        return self.rebuildAdvanced( io,default_params, false, false);
+        return self.rebuildAdvanced(io, .{}, false, false);
     }
 
     pub fn rebuildAdvanced(self: *SkipDBM, io: std.Io, params: TuningParameters, skip_broken: bool, sync_hard: bool) Status {
@@ -3270,7 +3297,6 @@ pub const SkipDBM = struct {
             self.impl.offset_width = new_format.offset_width;
             self.impl.step_unit = new_format.step_unit;
             self.impl.max_level = new_format.max_level;
-            self.impl.sort_mem_size = params.sort_mem_size;
 
             // Rebuild = sync with no reducer (keeps all records, restructures)
             const rebuild_status = finishStorageImpl(self.impl, io, null, old_format);
@@ -4185,10 +4211,13 @@ test "SkipDBM Phase 1: Constants defined" {
 }
 
 test "SkipDBM Phase 1: TuningParameters defaults" {
+    // As C++: every numeric setting is unspecified (-1) by default.
     const tp = TuningParameters{};
-    try std.testing.expect(tp.offset_width == DEFAULT_OFFSET_WIDTH);
-    try std.testing.expect(tp.step_unit == DEFAULT_STEP_UNIT);
-    try std.testing.expect(tp.max_level == DEFAULT_MAX_LEVEL);
+    try std.testing.expect(tp.offset_width == -1);
+    try std.testing.expect(tp.step_unit == -1);
+    try std.testing.expect(tp.max_level == -1);
+    try std.testing.expect(tp.sort_mem_size == -1);
+    try std.testing.expect(tp.max_cached_records == -1);
     try std.testing.expect(!tp.insert_in_order);
 }
 
@@ -6243,4 +6272,80 @@ test "SkipDBM: rebuild resolves out-of-range tuning as C++ does" {
         try std.testing.expectEqual(@as(u8, @intCast(c[1])), db.impl.offset_width);
         try std.testing.expect(db.close(io).isOk());
     }
+}
+
+test "SkipDBM: unspecified tuning takes the defaults on open and is computed by rebuild" {
+    // Upstream C++ on the same steps: a new file opened with default
+    // parameters is 4/4/14 (offset_width/step_unit/max_level), with only
+    // step_unit 2 it is 4/2/14. With 200 records, RebuildAdvanced with
+    // default parameters gives 3/4/4, with only step_unit 2 3/2/8, with only
+    // offset_width 5 5/4/4; Rebuild() on a file tuned 5/2/12 gives 3/4/4.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const n = 200;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/defaults.tks", .{tmp_path});
+    defer alloc.free(path);
+    const Tuning = struct {
+        fn of(db: *const SkipDBM) [3]u8 {
+            return .{ db.impl.offset_width, db.impl.step_unit, db.impl.max_level };
+        }
+    };
+    var steps: [6][3]u8 = undefined;
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, .{}).isOk());
+        steps[0] = Tuning.of(&db);
+        try std.testing.expect(db.close(io).isOk());
+    }
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try fillRebuildFixture(&db, path, .{ .step_unit = 2 }, n);
+        steps[1] = Tuning.of(&db);
+        try std.testing.expect(db.rebuildAdvanced(io, .{}, false, false).isOk());
+        steps[2] = Tuning.of(&db);
+        try std.testing.expect(db.rebuildAdvanced(io, .{ .step_unit = 2 }, false, false).isOk());
+        steps[3] = Tuning.of(&db);
+        try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = 5 }, false, false).isOk());
+        steps[4] = Tuning.of(&db);
+        try std.testing.expectEqual(@as(usize, 0), try countWrongFixtureReads(&db, n));
+        try std.testing.expect(db.close(io).isOk());
+    }
+    var reopened: [3]u8 = undefined;
+    var re_count: i64 = 0;
+    var re_wrong: usize = 0;
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try fillRebuildFixture(&db, path, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, n);
+        try std.testing.expect(db.rebuild(io).isOk());
+        steps[5] = Tuning.of(&db);
+        try std.testing.expect(db.close(io).isOk());
+        const sf2 = try file_mod.StdFile.create(alloc);
+        var re = try SkipDBM.init(sf2.asFile(), alloc, .{});
+        defer re.deinit(io);
+        try std.testing.expect(re.openAdvanced(io, path, false, .{}, .{}).isOk());
+        reopened = Tuning.of(&re);
+        re_count = re.countSimple();
+        re_wrong = try countWrongFixtureReads(&re, n);
+        try std.testing.expect(re.close(io).isOk());
+    }
+    const want = [6][3]u8{ .{ 4, 4, 14 }, .{ 4, 2, 14 }, .{ 3, 4, 4 }, .{ 3, 2, 8 }, .{ 5, 4, 4 }, .{ 3, 4, 4 } };
+    const labels = [6][]const u8{ "open, defaults", "open, step_unit 2", "rebuildAdvanced, defaults", "rebuildAdvanced, step_unit 2", "rebuildAdvanced, offset_width 5", "rebuild() of 5/2/12" };
+    for (steps, want, labels) |got, w, label| {
+        std.debug.print("{s}: {d}/{d}/{d} (C++ {d}/{d}/{d})\n", .{ label, got[0], got[1], got[2], w[0], w[1], w[2] });
+    }
+    std.debug.print("reopened after rebuild(): {d}/{d}/{d}, count {d}, wrong reads {d}\n", .{ reopened[0], reopened[1], reopened[2], re_count, re_wrong });
+    for (steps, want) |got, w| try std.testing.expectEqualSlices(u8, &w, &got);
+    try std.testing.expectEqualSlices(u8, &.{ 3, 4, 4 }, &reopened);
+    try std.testing.expectEqual(@as(i64, n), re_count);
+    try std.testing.expectEqual(@as(usize, 0), re_wrong);
 }
