@@ -1844,7 +1844,7 @@ fn closeImplImpl(impl: *SkipDBMImpl, io: std.Io) Status {
 
     if (impl.writable and impl.healthy) {
         if (impl.updated) {
-            const finish_status = finishStorageImpl(impl, io, null);
+            const finish_status = finishStorageImpl(impl, io, null, RecordFormat.of(impl));
             if (!finish_status.isOk()) {
                 impl.healthy = false;
             }
@@ -1960,7 +1960,22 @@ fn discardStorageImpl(impl: *SkipDBMImpl, io: std.Io) void {
     impl.removed = false;
 }
 
-fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType) Status {
+/// The record layout of a file: SkipRecord cannot parse a record without it.
+const RecordFormat = struct {
+    offset_width: u8,
+    step_unit: u8,
+    max_level: u8,
+
+    fn of(impl: *const SkipDBMImpl) RecordFormat {
+        return .{ .offset_width = impl.offset_width, .step_unit = impl.step_unit, .max_level = impl.max_level };
+    }
+};
+
+/// Merges the file, the sorted file and the sorter into a new file written in
+/// the database's current format. `source` is the format the existing file
+/// and sorted file were written in; it differs from the current one only when
+/// rebuild changes the tuning.
+fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType, source: RecordFormat) Status {
     // Build merged_path = path + ".tmp.merged"
     var merged_path_buf: [512]u8 = undefined;
     const merged_path = std.fmt.bufPrint(&merged_path_buf, "{s}.tmp.merged", .{impl.path.items}) catch {
@@ -1969,9 +1984,13 @@ fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType) Stat
 
     const sorted_path_items = impl.sorted_path.items;
 
-    // Fast path: no deletes, no reducer, sorted_file exists, main file is empty, sorter is empty
+    // Fast path: no deletes, no reducer, sorted_file exists, main file is empty,
+    // sorter is empty, and the format is unchanged: the sorted file becomes the
+    // database as it is, so it must already be in the current format.
     if (reducer == null and !impl.removed and impl.sorted_file != null and
-        impl.file.getSizeSimple() == METADATA_SIZE and !impl.sorter.?.isUpdated()) {
+        impl.file.getSizeSimple() == METADATA_SIZE and !impl.sorter.?.isUpdated() and
+        std.meta.eql(source, RecordFormat.of(impl)))
+    {
         impl.sorted_file.?.deinit(impl.allocator);
         impl.sorted_file = null;
 
@@ -2008,7 +2027,7 @@ fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType) Stat
 
     // Add existing file to sorter (if non-empty)
     if (impl.file.getSizeSimple() > METADATA_SIZE) {
-        var src_rec = SkipRecord.init(impl.file, impl.offset_width, impl.step_unit, impl.max_level, impl.allocator);
+        var src_rec = SkipRecord.init(impl.file, source.offset_width, source.step_unit, source.max_level, impl.allocator);
         impl.sorter.?.addSkipRecord(io, &src_rec, METADATA_SIZE) catch {
             return Status.init(.SYSTEM_ERROR);
         };
@@ -2017,7 +2036,7 @@ fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType) Stat
     // Add sorted_file to sorter (if exists and non-empty)
     if (impl.sorted_file != null and impl.sorted_path.items.len > 0) {
         if (impl.sorted_file.?.getSizeSimple() > METADATA_SIZE) {
-            var src_rec = SkipRecord.init(impl.sorted_file.?, impl.offset_width, impl.step_unit, impl.max_level, impl.allocator);
+            var src_rec = SkipRecord.init(impl.sorted_file.?, source.offset_width, source.step_unit, source.max_level, impl.allocator);
             impl.sorter.?.addSkipRecord(io, &src_rec, METADATA_SIZE) catch {
                 return Status.init(.SYSTEM_ERROR);
             };
@@ -3128,7 +3147,7 @@ pub const SkipDBM = struct {
 
         // Commit any in-progress sort before wiping the file.
         if (self.impl.updated) {
-            const finish_status = finishStorageImpl(self.impl, io, null);
+            const finish_status = finishStorageImpl(self.impl, io, null, RecordFormat.of(self.impl));
             if (!finish_status.isOk()) return finish_status;
         }
 
@@ -3176,10 +3195,10 @@ pub const SkipDBM = struct {
 
             if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
 
-            // Save old params
-            const old_offset_width = self.impl.offset_width;
-            const old_step_unit = self.impl.step_unit;
-            const old_max_level = self.impl.max_level;
+            // The existing records stay in the format they were written in;
+            // the merge reads them in that format and writes the new one, as
+            // C++ Rebuild reads the old file with the old SkipRecord layout.
+            const old_format = RecordFormat.of(self.impl);
 
             // Update to new params (with clamping)
             self.impl.offset_width = @as(u8, @intCast(@min(params.offset_width, MAX_OFFSET_WIDTH)));
@@ -3188,13 +3207,13 @@ pub const SkipDBM = struct {
             self.impl.sort_mem_size = params.sort_mem_size;
 
             // Rebuild = sync with no reducer (keeps all records, restructures)
-            const rebuild_status = finishStorageImpl(self.impl, io, null);
+            const rebuild_status = finishStorageImpl(self.impl, io, null, old_format);
 
             if (!rebuild_status.isOk()) {
                 // Restore old params on failure
-                self.impl.offset_width = old_offset_width;
-                self.impl.step_unit = old_step_unit;
-                self.impl.max_level = old_max_level;
+                self.impl.offset_width = old_format.offset_width;
+                self.impl.step_unit = old_format.step_unit;
+                self.impl.max_level = old_format.max_level;
                 return rebuild_status;
             }
 
@@ -3252,7 +3271,7 @@ pub const SkipDBM = struct {
         }
 
         if (self.impl.updated) {
-            const finish_status = finishStorageImpl(self.impl, io, reducer);
+            const finish_status = finishStorageImpl(self.impl, io, reducer, RecordFormat.of(self.impl));
             if (!finish_status.isOk()) return finish_status;
         }
 
@@ -5901,4 +5920,72 @@ test "SkipDBM: rebuild with new tuning keeps every record" {
     try std.testing.expectEqual(@as(usize, 0), wrong_reopened);
     // The rebuild applied the new tuning rather than keeping the old one.
     try std.testing.expectEqualSlices(i64, &.{ 5, 2, 12 }, &tuning_reopened);
+}
+
+test "SkipDBM: rebuild with new tuning keeps the records not yet merged" {
+    // Records set since the last synchronize sit in the sorter, or, with
+    // insert_in_order, in the sorted file, written in the old format. Upstream
+    // C++ on this scenario (2000 records, no synchronize, rebuild with
+    // offset_width 5, step_unit 2, max_level 12): count 2000 and every record
+    // reads back, before and after reopening, in both modes.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const n = 2000;
+    var count_after: [2]i64 = .{ 0, 0 };
+    var wrong_after: [2]usize = .{ 0, 0 };
+    var count_reopened: [2]i64 = .{ 0, 0 };
+    var wrong_reopened: [2]usize = .{ 0, 0 };
+    var statuses: [2]@TypeOf(Status.init(.SUCCESS).code) = .{ .SUCCESS, .SUCCESS };
+    inline for (.{ false, true }, 0..) |in_order, m| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+        defer alloc.free(tmp_path);
+        const path = try std.fmt.allocPrint(alloc, "{s}/rebuild-pending.tks", .{tmp_path});
+        defer alloc.free(path);
+        var got = std.ArrayList(u8).empty;
+        defer got.deinit(alloc);
+        const Check = struct {
+            fn wrongReads(db: *SkipDBM, buf: *std.ArrayList(u8)) !usize {
+                var kb: [16]u8 = undefined;
+                var vb: [32]u8 = undefined;
+                var wrong: usize = 0;
+                for (0..n) |i| {
+                    const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+                    const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+                    buf.clearRetainingCapacity();
+                    if (!db.get(std.testing.io, k, buf).isOk() or !std.mem.eql(u8, v, buf.items)) wrong += 1;
+                }
+                return wrong;
+            }
+        };
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, .{ .insert_in_order = in_order }).isOk());
+        var kb: [16]u8 = undefined;
+        var vb: [32]u8 = undefined;
+        for (0..n) |i| {
+            const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+            const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+            try std.testing.expect(db.set(io, k, v, true, null).isOk());
+        }
+        statuses[m] = db.rebuildAdvanced(io, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, false, false).code;
+        count_after[m] = db.countSimple();
+        wrong_after[m] = try Check.wrongReads(&db, &got);
+        _ = db.close(io);
+        const sf2 = try file_mod.StdFile.create(alloc);
+        var re = try SkipDBM.init(sf2.asFile(), alloc, .{});
+        defer re.deinit(io);
+        try std.testing.expect(re.openAdvanced(io, path, false, .{}, .{}).isOk());
+        count_reopened[m] = re.countSimple();
+        wrong_reopened[m] = try Check.wrongReads(&re, &got);
+        _ = re.close(io);
+        std.debug.print("insert_in_order={}: rebuild {any}, count {d}, wrong reads {d}; reopened count {d}, wrong reads {d}\n", .{ in_order, statuses[m], count_after[m], wrong_after[m], count_reopened[m], wrong_reopened[m] });
+    }
+    for (statuses) |c| try std.testing.expectEqual(@as(@TypeOf(c), .SUCCESS), c);
+    try std.testing.expectEqualSlices(i64, &.{ n, n }, &count_after);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 0 }, &wrong_after);
+    try std.testing.expectEqualSlices(i64, &.{ n, n }, &count_reopened);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 0 }, &wrong_reopened);
 }
