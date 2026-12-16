@@ -3194,6 +3194,8 @@ pub const SkipDBM = struct {
             defer self.impl.mutex.unlock(io);
 
             if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
+            // C++ Rebuild refuses a read-only database before touching any file.
+            if (!self.impl.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable database");
 
             // The existing records stay in the format they were written in;
             // the merge reads them in that format and writes the new one, as
