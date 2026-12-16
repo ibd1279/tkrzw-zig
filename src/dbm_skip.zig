@@ -483,13 +483,15 @@ const SkipRecord = struct {
         var blob = try allocator.alloc(u8, total_size);
         var pos: usize = 0;
 
-        _ = str_util.intToStrBigEndian(@as(u64, @intCast(self.offset)), self.offset_width, &blob[pos .. pos + self.offset_width]);
+        var offset_buf: [8]u8 = undefined;
+        const offset_bytes = str_util.intToStrBigEndian(@as(u64, @intCast(self.offset)), self.offset_width, &offset_buf);
+        @memcpy(blob[pos .. pos + self.offset_width], offset_bytes);
         pos += self.offset_width;
 
         pos += varint.writeVarNum(blob[pos..], @as(u64, self.level));
 
         for (0..self.level) |i| {
-            _ = str_util.intToStrBigEndian(@as(u64, @intCast(self.skip_offsets[i])), 8, &blob[pos .. pos + 8]);
+            std.mem.writeInt(u64, blob[pos..][0..8], @as(u64, @intCast(self.skip_offsets[i])), .big);
             pos += 8;
         }
 
@@ -529,7 +531,7 @@ const SkipRecord = struct {
         self.level = @as(u8, @intCast(level_u64));
         pos += level_size;
 
-        if (self.level >= MAX_MAX_LEVEL) {
+        if (self.level > MAX_MAX_LEVEL) {
             return Status.init(.BROKEN_DATA_ERROR);
         }
 
@@ -602,38 +604,35 @@ const SkipRecord = struct {
             }
         }
 
-        // Bug 1 Fix: Reconstruct header_size by tracking actual bytes written for each varint field
-        // Re-read from start to compute exact header size
-        var header_pos: usize = 0;
-
-        // offset_width bytes for offset (already accounted in pos initialization)
-        header_pos = self.offset_width;
-
-        // level varint bytes
-        var level_u64_verify: u64 = 0;
-        const level_bytes_verify = varint.readVarNum(blob[header_pos..], &level_u64_verify);
-        header_pos += level_bytes_verify;
-
-        // skip_offsets (8 bytes per level)
-        header_pos += 8 * self.level;
-
-        // key_size varint bytes
-        var key_size_u64_verify: u64 = 0;
-        const key_size_bytes_verify = varint.readVarNum(blob[header_pos..], &key_size_u64_verify);
-        header_pos += key_size_bytes_verify;
-
-        // value_size varint bytes
-        var value_size_u64_verify: u64 = 0;
-        const value_size_bytes_verify = varint.readVarNum(blob[header_pos..], &value_size_u64_verify);
-        header_pos += value_size_bytes_verify;
-
-        // has_value flag (1 byte)
-        header_pos += 1;
-
-        const header_size = header_pos;
+        // The sizes of the record as it is on disk, as C++ Deserialize
+        // computes them: the serialized form has its own, larger header.
+        const header_size: usize = 1 + @as(usize, self.offset_width) * self.level +
+            varint.sizeVarNum(@as(u64, self.key_size)) + varint.sizeVarNum(@as(u64, self.value_size));
         self.body_offset = self.offset + @as(i64, @intCast(header_size));
         self.whole_size = header_size + self.key_size + self.value_size;
 
+        return Status.init(.SUCCESS);
+    }
+
+    /// Loads the record at `offset`, number `index`: from the cache when it
+    /// holds that record, else from the file, adding it to the cache. As C++
+    /// Search and SearchByIndex: PrepareRecord, else ReadMetadataKey and Add.
+    /// With `need_key` the key is read too when the first read did not reach
+    /// it. A record whose key was not read is not cached, since the cache
+    /// keeps the key.
+    fn loadForSearch(self: *SkipRecord, io: std.Io, cache: ?*SkipRecordCache, offset: i64, index: i64, need_key: bool) Status {
+        if (cache) |c| {
+            if (c.prepare(index, self)) return Status.init(.SUCCESS);
+        }
+        const load_status = self.readMetadataKey(io, offset, index);
+        if (!load_status.isOk()) return load_status;
+        if (need_key and self.key_ptr.len == 0) {
+            const body_status = self.readBody(io);
+            if (!body_status.isOk()) return body_status;
+        }
+        if (cache) |c| {
+            if (self.key_ptr.len == self.key_size) c.add(self);
+        }
         return Status.init(.SUCCESS);
     }
 
@@ -641,30 +640,17 @@ const SkipRecord = struct {
         var offset = record_base;
         var cur_idx: i64 = 0;
         var end_offset = self.file.getSizeSimple();
+        // As C++: after a jump the record is already loaded.
+        var rec_ready = false;
 
         while (offset < end_offset) {
-            var load_status: Status = undefined;
-
-            if (cache) |c| {
-                if (c.prepare(cur_idx, self)) {
-                    load_status = Status.init(.SUCCESS);
-                } else {
-                    load_status = self.readMetadataKey(io, offset, cur_idx);
-                }
-            } else {
-                load_status = self.readMetadataKey(io, offset, cur_idx);
-            }
-
-            if (!load_status.isOk()) {
-                return load_status;
-            }
-
-            if (self.key_ptr.len == 0) {
-                const body_status = self.readBody(io);
-                if (!body_status.isOk()) {
-                    return body_status;
+            if (!rec_ready) {
+                const load_status = self.loadForSearch(io, cache, offset, cur_idx, true);
+                if (!load_status.isOk()) {
+                    return load_status;
                 }
             }
+            rec_ready = false;
 
             const cmp = std.mem.order(u8, key, self.key_ptr);
 
@@ -687,24 +673,17 @@ const SkipRecord = struct {
                     var next_rec = SkipRecord.init(self.file, self.offset_width, self.step_unit, self.max_level, self.allocator);
                     defer next_rec.deinit();
 
-                    const next_status = next_rec.readMetadataKey(io, next_off, cur_idx + powI64(@as(i64, self.step_unit), @as(u8, @intCast(lv_u + 1))));
+                    const next_idx = cur_idx + powI64(@as(i64, self.step_unit), @as(u8, @intCast(lv_u + 1)));
+                    const next_status = next_rec.loadForSearch(io, cache, next_off, next_idx, true);
                     if (!next_status.isOk()) {
                         lv -= 1;
                         continue;
                     }
 
-                    if (next_rec.key_ptr.len == 0) {
-                        const body_status = next_rec.readBody(io);
-                        if (!body_status.isOk()) {
-                            lv -= 1;
-                            continue;
-                        }
-                    }
-
                     const cmp2 = std.mem.order(u8, key, next_rec.key_ptr);
                     if (cmp2 == .gt or cmp2 == .eq) {
                         offset = next_off;
-                        cur_idx += powI64(@as(i64, self.step_unit), @as(u8, @intCast(lv_u + 1)));
+                        cur_idx = next_idx;
                         // Free the outgoing record's heap buffer before the
                         // ownership transfer overwrites the pointer.
                         if (self.body_buf) |old_buf| {
@@ -735,6 +714,7 @@ const SkipRecord = struct {
                             }
                         }
                         jumped = true;
+                        rec_ready = true;
                         break;
                     } else {
                         end_offset = next_off;
@@ -751,11 +731,7 @@ const SkipRecord = struct {
         }
 
         if (upper and offset < self.file.getSizeSimple()) {
-            const load_status = self.readMetadataKey(io, offset, cur_idx);
-            if (load_status.isOk()) {
-                return Status.init(.SUCCESS);
-            }
-            return load_status;
+            return self.loadForSearch(io, cache, offset, cur_idx, false);
         }
 
         return Status.init(.NOT_FOUND_ERROR);
@@ -767,18 +743,7 @@ const SkipRecord = struct {
         var end_offset = self.file.getSizeSimple();
 
         while (cur_idx < target_index and offset < end_offset) {
-            var load_status: Status = undefined;
-
-            if (cache) |c| {
-                if (c.prepare(cur_idx, self)) {
-                    load_status = Status.init(.SUCCESS);
-                } else {
-                    load_status = self.readMetadataKey(io, offset, cur_idx);
-                }
-            } else {
-                load_status = self.readMetadataKey(io, offset, cur_idx);
-            }
-
+            const load_status = self.loadForSearch(io, cache, offset, cur_idx, false);
             if (!load_status.isOk()) {
                 return load_status;
             }
@@ -808,13 +773,19 @@ const SkipRecord = struct {
             }
         }
 
-        return self.readMetadataKey(io, offset, cur_idx);
+        return self.loadForSearch(io, cache, offset, cur_idx, false);
     }
 };
 
 // ---------------------------------------------------------------------------
-// SkipRecordCache (stub for Phase 5)
+// SkipRecordCache
 // ---------------------------------------------------------------------------
+
+/// As C++ SkipRecordCache: holds the records searches visit whose index is a
+/// multiple of cache_unit, which grows by step_unit until the cache holds at
+/// most max_cached_records. Searches fill it under the shared lock, so each
+/// slot is set once with a compare-and-swap; it is replaced whenever the file
+/// changes (open, synchronize, clear, rebuild) under the exclusive lock.
 
 const SkipRecordCache = struct {
     cache_unit: i64,
@@ -893,8 +864,8 @@ const SkipRecordCache = struct {
             return;
         };
 
-        const expected: ?*CachedBlob = null;
-        const result = self.records[@intCast(slot_idx)].compareAndSwap(expected, blob, .acq_rel, .acquire);
+        // Another search may have cached the record first; keep that one.
+        const result = self.records[@intCast(slot_idx)].cmpxchgStrong(null, blob, .acq_rel, .acquire);
 
         if (result != null) {
             self.allocator.free(blob.data);
@@ -2452,9 +2423,13 @@ fn getImpl(impl: *SkipDBMImpl, io: std.Io, key: []const u8, value_out: ?*std.Arr
         return status;
     }
 
-    const body_status = rec.readBody(io);
-    if (!body_status.isOk()) {
-        return body_status;
+    // As C++ ProcessImpl: the body is read only when the search did not
+    // bring the value, from the file or from the cache.
+    if (rec.value_ptr == null) {
+        const body_status = rec.readBody(io);
+        if (!body_status.isOk()) {
+            return body_status;
+        }
     }
 
     if (value_out) |v| {
@@ -3326,6 +3301,14 @@ pub const SkipDBM = struct {
             // C++ Rebuild does: it replaces the sorter that writers append to.
             const prep_status = prepareStorageImpl(self.impl, io);
             if (!prep_status.isOk()) return prep_status;
+
+            // The cached records describe the old file: their offsets, links
+            // and sizes are wrong for the new one. C++ Rebuild makes a new
+            // cache sized for the new file, as synchronize does here.
+            if (self.impl.cache) |old_cache| old_cache.deinit();
+            self.impl.cache = SkipRecordCache.init(
+                self.impl.step_unit, self.impl.max_cached_records, self.impl.num_records, self.impl.allocator,
+            ) catch null;
         }
         if (sync_hard) return self.synchronize( io,true);
         return Status.init(.SUCCESS);
@@ -6397,4 +6380,208 @@ test "SkipDBM: rebuild leaves the file marked open until close" {
     try std.testing.expectEqual(@as(u8, 0), after_tuned);
     try std.testing.expectEqual(@as(u8, 0), after_plain);
     try std.testing.expectEqual(@as(u8, 1), after_close);
+}
+
+/// Test helper: a File that counts the reads made through it and forwards
+/// everything to a StdFile. Owned by the database it is given to.
+const CountingTestFile = struct {
+    inner: File,
+    reads: std.atomic.Value(usize) = .init(0),
+
+    const vtable = File.VTable{
+        .open = open,
+        .close = close,
+        .read = read,
+        .write = write,
+        .append = append,
+        .truncate = truncate,
+        .synchronize = synchronize,
+        .getSize = getSize,
+        .makeFile = makeFile,
+        .deinit = deinit,
+    };
+
+    fn create(allocator: std.mem.Allocator) !*CountingTestFile {
+        const inner = try file_mod.StdFile.create(allocator);
+        const self = try allocator.create(CountingTestFile);
+        self.* = .{ .inner = inner.asFile() };
+        return self;
+    }
+    fn asFile(self: *CountingTestFile) File {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+    fn cast(ctx: *anyopaque) *CountingTestFile {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn open(ctx: *anyopaque, io: std.Io, path: []const u8, writable: bool, options: OpenOptions) Status {
+        return cast(ctx).inner.open(io, path, writable, options);
+    }
+    fn close(ctx: *anyopaque, io: std.Io) Status {
+        return cast(ctx).inner.close(io);
+    }
+    fn read(ctx: *anyopaque, io: std.Io, off: i64, buf: []u8) Status {
+        _ = cast(ctx).reads.fetchAdd(1, .monotonic);
+        return cast(ctx).inner.read(io, off, buf);
+    }
+    fn write(ctx: *anyopaque, io: std.Io, off: i64, data: []const u8) Status {
+        return cast(ctx).inner.write(io, off, data);
+    }
+    fn append(ctx: *anyopaque, io: std.Io, data: []const u8, off: ?*i64) Status {
+        return cast(ctx).inner.append(io, data, off);
+    }
+    fn truncate(ctx: *anyopaque, io: std.Io, size: i64) Status {
+        return cast(ctx).inner.truncate(io, size);
+    }
+    fn synchronize(ctx: *anyopaque, io: std.Io, hard: bool) Status {
+        return cast(ctx).inner.synchronize(io, hard);
+    }
+    fn getSize(ctx: *anyopaque, out: *i64) Status {
+        return cast(ctx).inner.getSize(out);
+    }
+    fn makeFile(ctx: *anyopaque, allocator: std.mem.Allocator) std.mem.Allocator.Error!*File {
+        return cast(ctx).inner.makeFile(allocator);
+    }
+    fn deinit(ctx: *anyopaque, allocator: std.mem.Allocator) void {
+        const self = cast(ctx);
+        self.inner.deinit(allocator);
+        allocator.destroy(self);
+    }
+};
+
+test "SkipDBM: a cached record keeps the sizes of the record on disk" {
+    // The record cache stores a serialized copy of each record. Its header
+    // differs from the one on disk, so the sizes and the body offset must be
+    // those of the record on disk, as C++ Deserialize computes them.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/serialize.tks", .{tmp_path});
+    defer alloc.free(path);
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+    defer db.deinit(io);
+    try fillRebuildFixture(&db, path, .{}, 200);
+
+    // Record 0 has every level, record 1 none, record 16 two.
+    var offset: i64 = METADATA_SIZE;
+    var checked: usize = 0;
+    for (0..17) |index| {
+        var rec = SkipRecord.init(db.impl.file, db.impl.offset_width, db.impl.step_unit, db.impl.max_level, alloc);
+        defer rec.deinit();
+        try std.testing.expect(rec.readMetadataKey(io, offset, @intCast(index)).isOk());
+        if (index == 0 or index == 1 or index == 16) {
+            const blob = try rec.serialize(alloc);
+            defer alloc.free(blob);
+            var copy = SkipRecord.init(db.impl.file, db.impl.offset_width, db.impl.step_unit, db.impl.max_level, alloc);
+            defer copy.deinit();
+            try std.testing.expect(copy.deserialize(@intCast(index), blob).isOk());
+            std.debug.print("record {d}: level {d}, whole size {d} on disk, {d} from the cache; body offset {d}, {d}\n", .{ index, rec.level, rec.whole_size, copy.whole_size, rec.body_offset, copy.body_offset });
+            try std.testing.expectEqual(rec.offset, copy.offset);
+            try std.testing.expectEqual(rec.level, copy.level);
+            try std.testing.expectEqualSlices(i64, rec.skip_offsets[0..rec.level], copy.skip_offsets[0..copy.level]);
+            try std.testing.expectEqualStrings(rec.key_ptr, copy.key_ptr);
+            try std.testing.expectEqualStrings(rec.value_ptr.?, copy.value_ptr.?);
+            try std.testing.expectEqual(rec.whole_size, copy.whole_size);
+            try std.testing.expectEqual(rec.body_offset, copy.body_offset);
+            checked += 1;
+        }
+        offset += @intCast(rec.whole_size);
+    }
+    try std.testing.expectEqual(@as(usize, 3), checked);
+    try std.testing.expect(db.close(io).isOk());
+}
+
+test "SkipDBM: repeated reads are served from the record cache" {
+    // Upstream C++ with a read-counting file on 2000 synchronized records:
+    // the first get of k001000 reads the file 16 times, the second not at
+    // all; getting all 2000 keys reads it 1984 times, doing it again not at
+    // all.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/cache.tks", .{tmp_path});
+    defer alloc.free(path);
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try fillRebuildFixture(&db, path, .{}, 2000);
+        try std.testing.expect(db.close(io).isOk());
+    }
+    const cf = try CountingTestFile.create(alloc);
+    var db = try SkipDBM.init(cf.asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.openAdvanced(io, path, false, .{}, .{}).isOk());
+    var got = std.ArrayList(u8).empty;
+    defer got.deinit(alloc);
+
+    var reads: [4]usize = undefined;
+    cf.reads.store(0, .monotonic);
+    try std.testing.expect(db.get(io, "k001000", &got).isOk());
+    reads[0] = cf.reads.swap(0, .monotonic);
+    got.clearRetainingCapacity();
+    try std.testing.expect(db.get(io, "k001000", &got).isOk());
+    reads[1] = cf.reads.swap(0, .monotonic);
+    try std.testing.expectEqualStrings("value-k001000", got.items);
+    const wrong_first = try countWrongFixtureReads(&db, 2000);
+    reads[2] = cf.reads.swap(0, .monotonic);
+    const wrong_second = try countWrongFixtureReads(&db, 2000);
+    reads[3] = cf.reads.swap(0, .monotonic);
+    std.debug.print("reads: get k001000 {d} then {d} (C++ 16, 0); all 2000 keys {d} then {d} (C++ 1984, 0); wrong reads {d}, {d}\n", .{ reads[0], reads[1], reads[2], reads[3], wrong_first, wrong_second });
+    try std.testing.expect(reads[0] > 0);
+    try std.testing.expectEqual(@as(usize, 0), reads[1]);
+    try std.testing.expect(reads[2] > 0);
+    try std.testing.expectEqual(@as(usize, 0), reads[3]);
+    try std.testing.expectEqual(@as(usize, 0), wrong_first);
+    try std.testing.expectEqual(@as(usize, 0), wrong_second);
+    try std.testing.expect(db.close(io).isOk());
+}
+
+test "SkipDBM: rebuild replaces the record cache" {
+    // After every record has been cached, a rebuild with new tuning moves
+    // every record. C++ Rebuild makes a new cache; reads and a cursor walk
+    // must find every record in the new file.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/cache-rebuild.tks", .{tmp_path});
+    defer alloc.free(path);
+    const n = 2000;
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+    defer db.deinit(io);
+    try fillRebuildFixture(&db, path, .{}, n);
+    try std.testing.expectEqual(@as(usize, 0), try countWrongFixtureReads(&db, n));
+    try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, false, false).isOk());
+    const wrong = try countWrongFixtureReads(&db, n);
+
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    var key = std.ArrayList(u8).empty;
+    defer key.deinit(alloc);
+    var walked: usize = 0;
+    var out_of_order: usize = 0;
+    var kb: [16]u8 = undefined;
+    var st = cur.jump(io, "k000500");
+    while (st.isOk()) : (st = cur.next(io)) {
+        key.clearRetainingCapacity();
+        if (!cur.get(io, &key, null).isOk()) break;
+        const want = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{500 + walked});
+        if (!std.mem.eql(u8, want, key.items)) out_of_order += 1;
+        walked += 1;
+    }
+    std.debug.print("after rebuild: wrong reads {d}; cursor from k000500 walked {d} records, {d} out of place\n", .{ wrong, walked, out_of_order });
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+    try std.testing.expectEqual(@as(usize, n - 500), walked);
+    try std.testing.expectEqual(@as(usize, 0), out_of_order);
+    try std.testing.expect(db.close(io).isOk());
 }
