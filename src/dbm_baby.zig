@@ -2054,6 +2054,26 @@ const BabyDBMIteratorImpl = struct {
 // ---------------------------------------------------------------------------
 
 /// Initialize a new iterator for the given DBM.
+/// Test hooks, null outside tests. Iterator moves call leaf_read_hook with
+/// each leaf right before they read its records; iterGet calls
+/// get_locked_hook once it holds the database lock, before it reads the
+/// iterator's position. Tests use them to check which locks are held there
+/// and to change the tree at that point.
+var leaf_read_hook: ?*const fn (dbm: *BabyDBMImpl, leaf: *BabyLeafNode) void = null;
+var get_locked_hook: ?*const fn (it: *BabyDBMIteratorImpl) void = null;
+
+fn beforeLeafRead(dbm: *BabyDBMImpl, leaf: *BabyLeafNode) void {
+    if (@import("builtin").is_test) {
+        if (leaf_read_hook) |hook| hook(dbm, leaf);
+    }
+}
+
+fn afterGetLocked(it: *BabyDBMIteratorImpl) void {
+    if (@import("builtin").is_test) {
+        if (get_locked_hook) |hook| hook(it);
+    }
+}
+
 fn iterInit(dbm: *BabyDBMImpl, io: std.Io, allocator: std.mem.Allocator) !*BabyDBMIteratorImpl {
     const self = try allocator.create(BabyDBMIteratorImpl);
     errdefer allocator.destroy(self);
@@ -2069,9 +2089,10 @@ fn iterInit(dbm: *BabyDBMImpl, io: std.Io, allocator: std.mem.Allocator) !*BabyD
 
     // Register this iterator with the DBM.
     // Pre-open (in-memory): single-threaded, no lock needed.
-    const locked = dbm.open;
-    if (locked) dbm.mutex.lockUncancelable(io);
-    defer if (locked) dbm.mutex.unlock(io);
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
+    dbm.mutex.lockUncancelable(io);
+    defer dbm.mutex.unlock(io);
     try dbm.iterators.append(allocator, self);
 
     return self;
@@ -2080,9 +2101,10 @@ fn iterInit(dbm: *BabyDBMImpl, io: std.Io, allocator: std.mem.Allocator) !*BabyD
 /// Deinitialize an iterator, removing it from the DBM's iterator list.
 fn iterDeinit(self: *BabyDBMIteratorImpl, io: std.Io) void {
     if (self.dbm) |dbm| {
-        const locked = dbm.open;
-        if (locked) dbm.mutex.lockUncancelable(io);
-        defer if (locked) dbm.mutex.unlock(io);
+        // Locks are taken whether or not the database is opened: an unopened
+        // BabyDBM can be shared by threads too, and processImpl always locks.
+        dbm.mutex.lockUncancelable(io);
+        defer dbm.mutex.unlock(io);
 
         // Find and remove this iterator from the list.
         for (dbm.iterators.items, 0..) |iter, idx| {
@@ -2144,16 +2166,18 @@ fn iterFirst(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     if (self.dbm == null) return Status.init(.NOT_FOUND_ERROR);
 
     const dbm = self.dbm.?;
-    const locked = dbm.open;
-    if (locked) dbm.mutex.lockSharedUncancelable(io);
-    defer if (locked) dbm.mutex.unlockShared(io);
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
+    dbm.mutex.lockSharedUncancelable(io);
+    defer dbm.mutex.unlockShared(io);
 
     clearPosition(self);
 
     var leaf: ?*BabyLeafNode = dbm.first_node;
     while (leaf != null) {
-        if (locked) leaf.?.mutex.lockSharedUncancelable(io);
-        defer if (locked) leaf.?.mutex.unlockShared(io);
+        leaf.?.mutex.lockSharedUncancelable(io);
+        defer leaf.?.mutex.unlockShared(io);
+        beforeLeafRead(dbm, leaf.?);
 
         if (leaf.?.records.items.len > 0) {
             setPositionWithKey(self, leaf.?, leaf.?.records.items[0].key) catch {
@@ -2173,16 +2197,18 @@ fn iterLast(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     if (self.dbm == null) return Status.init(.NOT_FOUND_ERROR);
 
     const dbm = self.dbm.?;
-    const locked = dbm.open;
-    if (locked) dbm.mutex.lockSharedUncancelable(io);
-    defer if (locked) dbm.mutex.unlockShared(io);
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
+    dbm.mutex.lockSharedUncancelable(io);
+    defer dbm.mutex.unlockShared(io);
 
     clearPosition(self);
 
     var leaf: ?*BabyLeafNode = dbm.last_node;
     while (leaf != null) {
-        if (locked) leaf.?.mutex.lockSharedUncancelable(io);
-        defer if (locked) leaf.?.mutex.unlockShared(io);
+        leaf.?.mutex.lockSharedUncancelable(io);
+        defer leaf.?.mutex.unlockShared(io);
+        beforeLeafRead(dbm, leaf.?);
 
         if (leaf.?.records.items.len > 0) {
             setPositionWithKey(self, leaf.?, leaf.?.records.items[leaf.?.records.items.len - 1].key) catch {
@@ -2202,16 +2228,18 @@ fn iterJump(self: *BabyDBMIteratorImpl, io: std.Io, key: []const u8) Status {
     if (self.dbm == null) return Status.init(.NOT_FOUND_ERROR);
 
     const dbm = self.dbm.?;
-    const locked = dbm.open;
-    if (locked) dbm.mutex.lockSharedUncancelable(io);
-    defer if (locked) dbm.mutex.unlockShared(io);
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
+    dbm.mutex.lockSharedUncancelable(io);
+    defer dbm.mutex.unlockShared(io);
 
     clearPosition(self);
 
     // Search tree to find the leaf that would contain the key.
     const leaf = dbm.searchTree(key);
-    if (locked) leaf.mutex.lockSharedUncancelable(io);
-    defer if (locked) leaf.mutex.unlockShared(io);
+    leaf.mutex.lockSharedUncancelable(io);
+    defer leaf.mutex.unlockShared(io);
+    beforeLeafRead(dbm, leaf);
 
     // Binary search for the key in the leaf.
     const idx = dbm.lowerBoundInLeaf(leaf.records.items, key);
@@ -2237,8 +2265,9 @@ fn iterJump(self: *BabyDBMIteratorImpl, io: std.Io, key: []const u8) Status {
     // Try to move to next leaf and find the first record there.
     var next_leaf = leaf.next;
     while (next_leaf != null) {
-        if (locked) next_leaf.?.mutex.lockSharedUncancelable(io);
-        defer if (locked) next_leaf.?.mutex.unlockShared(io);
+        next_leaf.?.mutex.lockSharedUncancelable(io);
+        defer next_leaf.?.mutex.unlockShared(io);
+        beforeLeafRead(dbm, next_leaf.?);
 
         if (next_leaf.?.records.items.len > 0) {
             setPositionWithKey(self, next_leaf.?, next_leaf.?.records.items[0].key) catch {
@@ -2334,10 +2363,11 @@ fn iterNext(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     }
 
     const dbm = self.dbm.?;
-    const locked = dbm.open;
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
     const current_key = getCurrentKey(self).?;
-    if (locked) dbm.mutex.lockSharedUncancelable(io);
-    defer if (locked) dbm.mutex.unlockShared(io);
+    dbm.mutex.lockSharedUncancelable(io);
+    defer dbm.mutex.unlockShared(io);
 
     // If leaf_node is null, search for it using the current key.
     if (self.leaf_node == null) {
@@ -2350,8 +2380,9 @@ fn iterNext(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     // lowerBoundInLeaf returns the first idx where records[idx].key >= current_key.
     // If records[idx].key == current_key (exact match), advance idx by 1 to get upper_bound.
     {
-        if (locked) leaf.mutex.lockSharedUncancelable(io);
-        defer if (locked) leaf.mutex.unlockShared(io);
+        leaf.mutex.lockSharedUncancelable(io);
+        defer leaf.mutex.unlockShared(io);
+        beforeLeafRead(dbm, leaf);
 
         var idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
         // Advance past exact match (implements upper_bound).
@@ -2373,8 +2404,9 @@ fn iterNext(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     var next_leaf = leaf.next;
     while (next_leaf != null) {
         var current_next = next_leaf.?;
-        if (locked) current_next.mutex.lockSharedUncancelable(io);
-        defer if (locked) current_next.mutex.unlockShared(io);
+        current_next.mutex.lockSharedUncancelable(io);
+        defer current_next.mutex.unlockShared(io);
+        beforeLeafRead(dbm, current_next);
 
         if (current_next.records.items.len > 0) {
             setPositionWithKey(self, current_next, current_next.records.items[0].key) catch {
@@ -2402,10 +2434,11 @@ fn iterPrevious(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     }
 
     const dbm = self.dbm.?;
-    const locked = dbm.open;
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
     const current_key = getCurrentKey(self).?;
-    if (locked) dbm.mutex.lockSharedUncancelable(io);
-    defer if (locked) dbm.mutex.unlockShared(io);
+    dbm.mutex.lockSharedUncancelable(io);
+    defer dbm.mutex.unlockShared(io);
 
     // If leaf_node is null, search for it using the current key.
     if (self.leaf_node == null) {
@@ -2417,8 +2450,9 @@ fn iterPrevious(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     // lower_bound: first idx where records[idx].key >= current_key.
     // records[idx-1] is the predecessor whether or not current_key exists.
     {
-        if (locked) leaf.mutex.lockSharedUncancelable(io);
-        defer if (locked) leaf.mutex.unlockShared(io);
+        leaf.mutex.lockSharedUncancelable(io);
+        defer leaf.mutex.unlockShared(io);
+        beforeLeafRead(dbm, leaf);
 
         const idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
 
@@ -2434,8 +2468,9 @@ fn iterPrevious(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     var prev_leaf = leaf.prev;
     while (prev_leaf != null) {
         var current_prev = prev_leaf.?;
-        if (locked) current_prev.mutex.lockSharedUncancelable(io);
-        defer if (locked) current_prev.mutex.unlockShared(io);
+        current_prev.mutex.lockSharedUncancelable(io);
+        defer current_prev.mutex.unlockShared(io);
+        beforeLeafRead(dbm, current_prev);
 
         if (current_prev.records.items.len > 0) {
             setPositionWithKey(self, current_prev, current_prev.records.items[current_prev.records.items.len - 1].key) catch {
@@ -2460,17 +2495,21 @@ fn iterGet(
     key_out: ?*std.ArrayList(u8),
     value_out: ?*std.ArrayList(u8),
 ) Status {
+    const dbm = self.dbm orelse return Status.init(.NOT_FOUND_ERROR);
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
+    // The database lock comes first: a reorganisation moves the iterator to
+    // another leaf under it, so leaf_node is only read once it is held.
+    dbm.mutex.lockSharedUncancelable(io);
+    defer dbm.mutex.unlockShared(io);
+    afterGetLocked(self);
     if (self.leaf_node == null or !self.positioned) {
         return Status.init(.NOT_FOUND_ERROR);
     }
-
-    const dbm = self.dbm.?;
-    const locked = dbm.open;
     const current_key = getCurrentKey(self).?;
     var leaf = self.leaf_node.?;
-
-    if (locked) leaf.mutex.lockSharedUncancelable(io);
-    defer if (locked) leaf.mutex.unlockShared(io);
+    leaf.mutex.lockSharedUncancelable(io);
+    defer leaf.mutex.unlockShared(io);
 
     // Binary search for the current key in the leaf.
     const idx = self.dbm.?.lowerBoundInLeaf(leaf.records.items, current_key);
@@ -2512,13 +2551,14 @@ fn iterProcess(
     }
 
     const dbm = self.dbm.?;
-    const locked = dbm.open;
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
     const current_key = getCurrentKey(self).?;
 
     // If writable and reorg queue is not empty, drain it first.
     if (writable) {
-        if (locked) dbm.mutex.lockUncancelable(io);
-        defer if (locked) dbm.mutex.unlock(io);
+        dbm.mutex.lockUncancelable(io);
+        defer dbm.mutex.unlock(io);
 
         if (dbm.reorg_nodes.items.len > 0) {
             // Drain the reorg queue under exclusive lock.
@@ -2527,14 +2567,14 @@ fn iterProcess(
     }
 
     // Now acquire shared lock for the actual process.
-    if (locked) dbm.mutex.lockSharedUncancelable(io);
-    defer if (locked) dbm.mutex.unlockShared(io);
+    dbm.mutex.lockSharedUncancelable(io);
+    defer dbm.mutex.unlockShared(io);
 
     var leaf = self.leaf_node.?;
 
     if (writable) {
-        if (locked) leaf.mutex.lockUncancelable(io);
-        defer if (locked) leaf.mutex.unlock(io);
+        leaf.mutex.lockUncancelable(io);
+        defer leaf.mutex.unlock(io);
 
         // Search for the current key.
         const idx = self.dbm.?.lowerBoundInLeaf(leaf.records.items, current_key);
@@ -2549,8 +2589,8 @@ fn iterProcess(
 
         return Status.init(.SUCCESS);
     } else {
-        if (locked) leaf.mutex.lockSharedUncancelable(io);
-        defer if (locked) leaf.mutex.unlockShared(io);
+        leaf.mutex.lockSharedUncancelable(io);
+        defer leaf.mutex.unlockShared(io);
 
         // Search for the current key.
         const idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
@@ -4672,4 +4712,116 @@ test "BabyDBM: collapsing the root frees the old root's link buffer" {
     // The set merges the last two leaves, which leaves the root with no
     // links, so the root collapses into its heir.
     try std.testing.expectEqual(@as(i32, 1), db.impl.tree_level);
+}
+
+test "BabyDBM: iterator moves take the locks on an unopened database" {
+    // Moves gated every lock on dbm.open, although an unopened BabyDBM can be
+    // shared by threads too and processImpl always locks. A hook runs where
+    // each move reads a leaf's records and tries to take the database lock
+    // and the leaf lock exclusively: both must fail. Single-threaded, no
+    // waiting.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const std_file = try file_mod.StdFile.create(alloc);
+    var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
+    defer db.deinit(io);
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |k| {
+        _ = db.set(io, k, "v", true, null);
+    }
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+
+    const Probe = struct {
+        var reads: usize = 0;
+        var unlocked: usize = 0;
+        fn check(dbm: *BabyDBMImpl, leaf: *BabyLeafNode) void {
+            reads += 1;
+            const tio = std.testing.io;
+            var free = false;
+            if (dbm.mutex.tryLock(tio)) {
+                free = true;
+                dbm.mutex.unlock(tio);
+            }
+            if (leaf.mutex.tryLock(tio)) {
+                free = true;
+                leaf.mutex.unlock(tio);
+            }
+            if (free) unlocked += 1;
+        }
+    };
+    const Move = enum { first, last, next, previous, jump };
+    var reads: [5]usize = @splat(0);
+    var unlocked: [5]usize = @splat(0);
+    inline for (@typeInfo(Move).@"enum".field_values, 0..) |value, i| {
+        const move: Move = @enumFromInt(value);
+        try std.testing.expect(cur.jump(io, "c").isOk());
+        Probe.reads = 0;
+        Probe.unlocked = 0;
+        leaf_read_hook = &Probe.check;
+        const st = switch (move) {
+            .first => cur.first(io),
+            .last => cur.last(io),
+            .next => cur.next(io),
+            .previous => cur.previous(io),
+            .jump => cur.jump(io, "c"),
+        };
+        leaf_read_hook = null;
+        try std.testing.expect(st.isOk());
+        reads[i] = Probe.reads;
+        unlocked[i] = Probe.unlocked;
+    }
+    for (std.enums.values(Move), 0..) |move, i| {
+        if (reads[i] == 0 or unlocked[i] != 0) std.debug.print("{s}: {d} leaf reads, {d} without both locks\n", .{ @tagName(move), reads[i], unlocked[i] });
+    }
+    for (reads) |r| try std.testing.expect(r > 0);
+    const none: [5]usize = @splat(0);
+    try std.testing.expectEqualSlices(usize, &none, &unlocked);
+}
+
+test "BabyDBM: Cursor.get reads the iterator's leaf only once it holds the lock" {
+    // A reorganisation moves an iterator to another leaf under the exclusive
+    // database lock, so iterGet must read the iterator's leaf after taking
+    // that lock. A hook runs right after iterGet takes it and does what a
+    // merge does: moves the record to the previous leaf and points the
+    // iterator there. Reading the leaf before the lock still sees the old
+    // leaf and misses the record. Single-threaded, no waiting.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const std_file = try file_mod.StdFile.create(alloc);
+    var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
+    defer db.deinit(io);
+    var key_buf: [8]u8 = undefined;
+    for (0..2000) |i| {
+        const key = try std.fmt.bufPrint(&key_buf, "{d:0>4}", .{i});
+        _ = db.set(io, key, "v", true, null);
+    }
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try std.testing.expect(cur.jump(io, "1000").isOk());
+    // Precondition: the record has a previous leaf to move to.
+    try std.testing.expect(cur.impl.leaf_node.?.prev != null);
+    try cur.impl.leaf_node.?.prev.?.records.ensureUnusedCapacity(db.impl.allocator, 1);
+
+    const Merge = struct {
+        var calls: usize = 0;
+        fn run(it: *BabyDBMIteratorImpl) void {
+            calls += 1;
+            const dbm = it.dbm.?;
+            const old_leaf = it.leaf_node.?;
+            const new_leaf = old_leaf.prev.?;
+            // "1000" sorts above every key of the previous leaf, so appending
+            // keeps that leaf ordered.
+            const idx = dbm.lowerBoundInLeaf(old_leaf.records.items, "1000");
+            new_leaf.records.appendAssumeCapacity(old_leaf.records.orderedRemove(idx));
+            it.leaf_node = new_leaf;
+        }
+    };
+    var key_out: std.ArrayList(u8) = .empty;
+    defer key_out.deinit(alloc);
+    get_locked_hook = &Merge.run;
+    const st = cur.get(io, &key_out, null);
+    get_locked_hook = null;
+    try std.testing.expectEqual(@as(usize, 1), Merge.calls);
+    try std.testing.expect(st.isOk());
+    try std.testing.expectEqualStrings("1000", key_out.items);
 }

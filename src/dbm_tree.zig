@@ -429,6 +429,17 @@ const TreeDBMIteratorImpl = struct {
 // TreeDBMImpl
 // ---------------------------------------------------------------------------
 
+/// Test hook, null outside tests. Iterator moves call it with each leaf right
+/// before they read that leaf's records, so a test can check which locks are
+/// held at that point.
+var leaf_read_hook: ?*const fn (leaf: *TreeLeafNode) void = null;
+
+fn beforeLeafRead(leaf: *TreeLeafNode) void {
+    if (@import("builtin").is_test) {
+        if (leaf_read_hook) |hook| hook(leaf);
+    }
+}
+
 const TreeDBMImpl = struct {
     allocator: Allocator,
     hash_dbm: *HashDBM,
@@ -1658,8 +1669,16 @@ const TreeDBMImpl = struct {
         var node_id = self.first_id;
         while (node_id != 0) {
             const leaf = self.loadLeafNode(io, node_id, true) catch |err| return pageLoadErrorToStatus(err);
+            // leaf.id, not node_id: node_id moves to the next leaf before this
+            // defer runs at the end of the iteration.
+            defer self.releaseLeafNode(io, leaf.id);
+            // The leaf lock is taken before the records are read at all, as in
+            // C++ ProcessFirst.
+            var found = false;
+            if (writable) leaf.mutex.lockUncancelable(io) else leaf.mutex.lockSharedUncancelable(io);
+            defer if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
             if (leaf.records.items.len > 0) {
-                if (writable) leaf.mutex.lockUncancelable(io) else leaf.mutex.lockSharedUncancelable(io);
+                found = true;
                 const rec = leaf.records.items[0];
                 const action = proc.processFull(rec.key, rec.value);
                 if (writable) {
@@ -1676,24 +1695,16 @@ const TreeDBMImpl = struct {
                         .set => |new_val| {
                             const old_sz: i32 = @intCast(rec.getSerializedSize());
                             const old_val_len: i64 = @intCast(rec.value.len);
-                            rec.modifyValue(new_val, self.allocator) catch {
-                                if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
-                                self.releaseLeafNode( io,node_id);
-                                return Status.init(.SYSTEM_ERROR);
-                            };
+                            rec.modifyValue(new_val, self.allocator) catch return Status.init(.SYSTEM_ERROR);
                             leaf.page_size += @as(i32, @intCast(rec.getSerializedSize())) - old_sz;
                             _ = self.eff_data_size.fetchAdd(@as(i64, @intCast(rec.value.len)) - old_val_len, .acq_rel);
                             leaf.dirty = true;
                         },
                     }
                 }
-                if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
-                self.releaseLeafNode( io,node_id);
-                return Status.init(.SUCCESS);
             }
-            const next = leaf.next_id;
-            self.releaseLeafNode( io,node_id);
-            node_id = next;
+            if (found) return Status.init(.SUCCESS);
+            node_id = leaf.next_id;
         }
         return Status.init(.NOT_FOUND_ERROR);
     }
@@ -1976,6 +1987,14 @@ const TreeDBMImpl = struct {
 
 const IteratorStatus = enum { ok, not_found };
 
+// Every iterator move that reads a leaf's records does so under that leaf's
+// lock, shared: a writer holds the database lock shared plus the leaf's lock
+// exclusively while it changes leaf.records, and frees a removed record. C++
+// TreeDBMIteratorImpl (SetPositionFirst, SetPositionLast, NextImpl,
+// PreviousImpl, SyncPosition) holds std::shared_lock on the leaf for the same
+// reads. The leaf lock is taken after the page is loaded and released before
+// the page is released.
+
 /// Helpers on the impl struct that need TreeDBMImpl to be fully defined.
 /// (The struct declaration and basic helpers are earlier in the file.)
 
@@ -1986,9 +2005,16 @@ fn iterSetPositionFirst( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
         const cur_id = node_id;
         const leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
         defer impl.releaseLeafNode( io,cur_id);
-        if (leaf.records.items.len > 0) {
-            try it.setPosition(cur_id, leaf.records.items[0].key);
-            return Status.init(.SUCCESS);
+        {
+            // A writer changes leaf.records under the exclusive leaf lock, so the
+            // records are read under it shared, as in C++.
+            leaf.mutex.lockSharedUncancelable(io);
+            defer leaf.mutex.unlockShared(io);
+            beforeLeafRead(leaf);
+            if (leaf.records.items.len > 0) {
+                try it.setPosition(cur_id, leaf.records.items[0].key);
+                return Status.init(.SUCCESS);
+            }
         }
         node_id = leaf.next_id;
     }
@@ -2003,10 +2029,15 @@ fn iterSetPositionLast( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
         const cur_id = node_id;
         const leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
         defer impl.releaseLeafNode( io,cur_id);
-        if (leaf.records.items.len > 0) {
-            const last_rec = leaf.records.items[leaf.records.items.len - 1];
-            try it.setPosition(cur_id, last_rec.key);
-            return Status.init(.SUCCESS);
+        {
+            leaf.mutex.lockSharedUncancelable(io);
+            defer leaf.mutex.unlockShared(io);
+            beforeLeafRead(leaf);
+            if (leaf.records.items.len > 0) {
+                const last_rec = leaf.records.items[leaf.records.items.len - 1];
+                try it.setPosition(cur_id, last_rec.key);
+                return Status.init(.SUCCESS);
+            }
         }
         node_id = leaf.prev_id;
     }
@@ -2022,16 +2053,21 @@ fn iterNext( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
         const cur_id = node_id;
         const leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
         defer impl.releaseLeafNode( io,cur_id);
-        const idx = impl.lowerBoundRecords(leaf.records.items, cur_key);
-        // If we found the current key, advance past it.
-        const start = if (idx < leaf.records.items.len and
-            impl.key_comparator(leaf.records.items[idx].key, cur_key) == .eq)
-            idx + 1
-        else
-            idx;
-        if (start < leaf.records.items.len) {
-            try it.setPosition(cur_id, leaf.records.items[start].key);
-            return Status.init(.SUCCESS);
+        {
+            leaf.mutex.lockSharedUncancelable(io);
+            defer leaf.mutex.unlockShared(io);
+            beforeLeafRead(leaf);
+            const idx = impl.lowerBoundRecords(leaf.records.items, cur_key);
+            // If we found the current key, advance past it.
+            const start = if (idx < leaf.records.items.len and
+                impl.key_comparator(leaf.records.items[idx].key, cur_key) == .eq)
+                idx + 1
+            else
+                idx;
+            if (start < leaf.records.items.len) {
+                try it.setPosition(cur_id, leaf.records.items[start].key);
+                return Status.init(.SUCCESS);
+            }
         }
         node_id = leaf.next_id;
     }
@@ -2047,10 +2083,15 @@ fn iterPrevious( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
         const cur_id = node_id;
         const leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
         defer impl.releaseLeafNode( io,cur_id);
-        const idx = impl.lowerBoundRecords(leaf.records.items, cur_key);
-        if (idx > 0) {
-            try it.setPosition(cur_id, leaf.records.items[idx - 1].key);
-            return Status.init(.SUCCESS);
+        {
+            leaf.mutex.lockSharedUncancelable(io);
+            defer leaf.mutex.unlockShared(io);
+            beforeLeafRead(leaf);
+            const idx = impl.lowerBoundRecords(leaf.records.items, cur_key);
+            if (idx > 0) {
+                try it.setPosition(cur_id, leaf.records.items[idx - 1].key);
+                return Status.init(.SUCCESS);
+            }
         }
         node_id = leaf.prev_id;
     }
@@ -2062,10 +2103,15 @@ fn iterJump( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8) !Status {
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const leaf = impl.searchTree(io, key) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
     defer impl.releaseLeafNode( io,leaf.id);
-    const idx = impl.lowerBoundRecords(leaf.records.items, key);
-    if (idx < leaf.records.items.len) {
-        try it.setPosition(leaf.id, leaf.records.items[idx].key);
-        return Status.init(.SUCCESS);
+    {
+        leaf.mutex.lockSharedUncancelable(io);
+        defer leaf.mutex.unlockShared(io);
+        beforeLeafRead(leaf);
+        const idx = impl.lowerBoundRecords(leaf.records.items, key);
+        if (idx < leaf.records.items.len) {
+            try it.setPosition(leaf.id, leaf.records.items[idx].key);
+            return Status.init(.SUCCESS);
+        }
     }
     // Key is beyond this leaf — advance to the next leaf's first record.
     var node_id = leaf.next_id;
@@ -2073,9 +2119,14 @@ fn iterJump( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8) !Status {
         const cur_id = node_id;
         const next_leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
         defer impl.releaseLeafNode( io,cur_id);
-        if (next_leaf.records.items.len > 0) {
-            try it.setPosition(cur_id, next_leaf.records.items[0].key);
-            return Status.init(.SUCCESS);
+        {
+            next_leaf.mutex.lockSharedUncancelable(io);
+            defer next_leaf.mutex.unlockShared(io);
+            beforeLeafRead(next_leaf);
+            if (next_leaf.records.items.len > 0) {
+                try it.setPosition(cur_id, next_leaf.records.items[0].key);
+                return Status.init(.SUCCESS);
+            }
         }
         node_id = next_leaf.next_id;
     }
@@ -2087,25 +2138,30 @@ fn iterJumpLower( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const leaf = impl.searchTree(io, key) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
     defer impl.releaseLeafNode( io,leaf.id);
-    const idx = impl.lowerBoundRecords(leaf.records.items, key);
-    // Find the last record that is strictly less than (or equal to, if inclusive) key.
-    var found_idx: ?usize = null;
-    var found_leaf_id: i64 = 0;
-    var found_key: []const u8 = "";
-    if (inclusive and idx < leaf.records.items.len and
-        impl.key_comparator(leaf.records.items[idx].key, key) == .eq)
     {
-        found_idx = idx;
-        found_leaf_id = leaf.id;
-        found_key = leaf.records.items[idx].key;
-    } else if (idx > 0) {
-        found_idx = idx - 1;
-        found_leaf_id = leaf.id;
-        found_key = leaf.records.items[idx - 1].key;
-    }
-    if (found_idx != null) {
-        try it.setPosition(found_leaf_id, found_key);
-        return Status.init(.SUCCESS);
+        leaf.mutex.lockSharedUncancelable(io);
+        defer leaf.mutex.unlockShared(io);
+        beforeLeafRead(leaf);
+        const idx = impl.lowerBoundRecords(leaf.records.items, key);
+        // Find the last record that is strictly less than (or equal to, if inclusive) key.
+        var found_idx: ?usize = null;
+        var found_leaf_id: i64 = 0;
+        var found_key: []const u8 = "";
+        if (inclusive and idx < leaf.records.items.len and
+            impl.key_comparator(leaf.records.items[idx].key, key) == .eq)
+        {
+            found_idx = idx;
+            found_leaf_id = leaf.id;
+            found_key = leaf.records.items[idx].key;
+        } else if (idx > 0) {
+            found_idx = idx - 1;
+            found_leaf_id = leaf.id;
+            found_key = leaf.records.items[idx - 1].key;
+        }
+        if (found_idx != null) {
+            try it.setPosition(found_leaf_id, found_key);
+            return Status.init(.SUCCESS);
+        }
     }
     // Search previous leaves.
     var node_id = leaf.prev_id;
@@ -2113,10 +2169,15 @@ fn iterJumpLower( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
         const cur_id = node_id;
         const prev_leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
         defer impl.releaseLeafNode( io,cur_id);
-        if (prev_leaf.records.items.len > 0) {
-            const last_rec = prev_leaf.records.items[prev_leaf.records.items.len - 1];
-            try it.setPosition(cur_id, last_rec.key);
-            return Status.init(.SUCCESS);
+        {
+            prev_leaf.mutex.lockSharedUncancelable(io);
+            defer prev_leaf.mutex.unlockShared(io);
+            beforeLeafRead(prev_leaf);
+            if (prev_leaf.records.items.len > 0) {
+                const last_rec = prev_leaf.records.items[prev_leaf.records.items.len - 1];
+                try it.setPosition(cur_id, last_rec.key);
+                return Status.init(.SUCCESS);
+            }
         }
         node_id = prev_leaf.prev_id;
     }
@@ -2128,25 +2189,35 @@ fn iterJumpUpper( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const leaf = impl.searchTree(io, key) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
     defer impl.releaseLeafNode( io,leaf.id);
-    const idx = impl.lowerBoundRecords(leaf.records.items, key);
-    var start: usize = idx;
-    if (!inclusive and idx < leaf.records.items.len and
-        impl.key_comparator(leaf.records.items[idx].key, key) == .eq)
     {
-        start = idx + 1;
-    }
-    if (start < leaf.records.items.len) {
-        try it.setPosition(leaf.id, leaf.records.items[start].key);
-        return Status.init(.SUCCESS);
+        leaf.mutex.lockSharedUncancelable(io);
+        defer leaf.mutex.unlockShared(io);
+        beforeLeafRead(leaf);
+        const idx = impl.lowerBoundRecords(leaf.records.items, key);
+        var start: usize = idx;
+        if (!inclusive and idx < leaf.records.items.len and
+            impl.key_comparator(leaf.records.items[idx].key, key) == .eq)
+        {
+            start = idx + 1;
+        }
+        if (start < leaf.records.items.len) {
+            try it.setPosition(leaf.id, leaf.records.items[start].key);
+            return Status.init(.SUCCESS);
+        }
     }
     var node_id = leaf.next_id;
     while (node_id != 0) {
         const cur_id = node_id;
         const next_leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
         defer impl.releaseLeafNode( io,cur_id);
-        if (next_leaf.records.items.len > 0) {
-            try it.setPosition(cur_id, next_leaf.records.items[0].key);
-            return Status.init(.SUCCESS);
+        {
+            next_leaf.mutex.lockSharedUncancelable(io);
+            defer next_leaf.mutex.unlockShared(io);
+            beforeLeafRead(next_leaf);
+            if (next_leaf.records.items.len > 0) {
+                try it.setPosition(cur_id, next_leaf.records.items[0].key);
+                return Status.init(.SUCCESS);
+            }
         }
         node_id = next_leaf.next_id;
     }
@@ -4645,4 +4716,136 @@ test "TreeDBM: reorganising a leaf refuses a key that leads to another leaf" {
         defer impl.releaseLeafNode(io, leaf.id);
         try testing.expectError(error.BrokenData, impl.divideNodes(io, leaf, "zzzz"));
     }
+}
+
+test "TreeDBM: iterator moves read leaf records under the leaf lock" {
+    // A writer reorders leaf.records under the exclusive leaf lock while it
+    // holds the database lock only shared, so C++ TreeDBMIteratorImpl reads a
+    // leaf's records under std::shared_lock on the leaf. A hook runs where
+    // each move reads a leaf's records and tries to take the leaf lock
+    // exclusively: that must fail. Single-threaded, no waiting.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "iter-leaf-lock.tkt"), .{});
+    defer db.deinit(io);
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |k| {
+        try testing.expect(db.set(io, k, "v", true, null).isOk());
+    }
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+
+    const Probe = struct {
+        var reads: usize = 0;
+        var unlocked: usize = 0;
+        fn check(leaf: *TreeLeafNode) void {
+            reads += 1;
+            if (leaf.mutex.tryLock(std.testing.io)) {
+                unlocked += 1;
+                leaf.mutex.unlock(std.testing.io);
+            }
+        }
+    };
+    const Move = enum { first, last, next, previous, jump, jump_lower, jump_upper };
+    var reads: [7]usize = @splat(0);
+    var unlocked: [7]usize = @splat(0);
+    inline for (@typeInfo(Move).@"enum".field_values, 0..) |value, i| {
+        const move: Move = @enumFromInt(value);
+        try testing.expect(cur.jump(io, "c").isOk());
+        Probe.reads = 0;
+        Probe.unlocked = 0;
+        leaf_read_hook = &Probe.check;
+        const st = switch (move) {
+            .first => cur.first(io),
+            .last => cur.last(io),
+            .next => cur.next(io),
+            .previous => cur.previous(io),
+            .jump => cur.jump(io, "c"),
+            .jump_lower => cur.jumpLower(io, "c", true),
+            .jump_upper => cur.jumpUpper(io, "c", true),
+        };
+        leaf_read_hook = null;
+        try testing.expect(st.isOk());
+        reads[i] = Probe.reads;
+        unlocked[i] = Probe.unlocked;
+    }
+    for (std.enums.values(Move), 0..) |move, i| {
+        if (reads[i] == 0 or unlocked[i] != 0) std.debug.print("{s}: {d} leaf reads, {d} without the leaf lock\n", .{ @tagName(move), reads[i], unlocked[i] });
+    }
+    for (reads) |r| try testing.expect(r > 0);
+    const none: [7]usize = @splat(0);
+    try testing.expectEqualSlices(usize, &none, &unlocked);
+}
+
+test "TreeDBM: processFirst over emptied leaves releases each page once" {
+    // A writing processEach empties the leaves at the front. The read-only
+    // processFirst that follows runs no queued reorganisation (C++
+    // ProcessFirst only does so for a writing call), so it steps over every
+    // empty leaf before it reaches a record, loading and releasing each one.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "first-over-empty.tkt"), .{ .max_page_size = 512, .max_branches = 4 });
+    defer db.deinit(io);
+    var kb: [16]u8 = undefined;
+    for (0..2000) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+        try testing.expect(db.set(io, k, "v", true, null).isOk());
+    }
+    const Remover = struct {
+        pub fn processFull(_: *@This(), key: []const u8, _: []const u8) RecordAction {
+            return if (std.mem.order(u8, key, "k001500") == .lt) .remove else .noop;
+        }
+        pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+    };
+    var remover = Remover{};
+    try testing.expect(db.processEach(io, &remover, true).isOk());
+
+    // Precondition: the walk starts on empty leaves.
+    var empty_in_front: usize = 0;
+    var id = db.impl.first_id;
+    while (id != 0) {
+        const leaf = try db.impl.loadLeafNode(io, id, false);
+        defer db.impl.releaseLeafNode(io, leaf.id);
+        if (leaf.records.items.len > 0) break;
+        empty_in_front += 1;
+        id = leaf.next_id;
+    }
+    try testing.expect(empty_in_front > 1);
+
+    const Reader = struct {
+        key: [16]u8 = undefined,
+        len: usize = 0,
+        pub fn processFull(r: *@This(), key: []const u8, _: []const u8) RecordAction {
+            @memcpy(r.key[0..key.len], key);
+            r.len = key.len;
+            return .noop;
+        }
+        pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+    };
+    for (0..3) |_| {
+        var reader = Reader{};
+        try testing.expect(db.processFirst(io, &reader, false).isOk());
+        try testing.expectEqualStrings("k001500", reader.key[0..reader.len]);
+    }
+    // Every page that was loaded has been released exactly once.
+    var held: usize = 0;
+    var over_released: usize = 0;
+    for (&db.impl.leaf_slots) |*slot| {
+        var it = slot.cache.map.iterator();
+        while (it.next()) |e| {
+            const rc = e.value_ptr.*.ref_count.load(.acquire);
+            if (rc > 0) held += 1;
+            if (rc < 0) over_released += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), held);
+    try testing.expectEqual(@as(usize, 0), over_released);
+    try testing.expect(db.close(io).isOk());
 }
