@@ -1969,6 +1969,61 @@ const RecordFormat = struct {
     fn of(impl: *const SkipDBMImpl) RecordFormat {
         return .{ .offset_width = impl.offset_width, .step_unit = impl.step_unit, .max_level = impl.max_level };
     }
+
+    /// The format a rebuild writes, as C++ SkipDBMImpl::Rebuild resolves it
+    /// (tkrzw_dbm_skip.cc:728-755): a step unit out of range is the default;
+    /// a maximum level out of range is the smallest that covers the records,
+    /// ceil(log(num_records + 1) / log(step_unit)); an offset width below 1
+    /// is the smallest from MIN_OFFSET_WIDTH whose reach covers the expected
+    /// file size with a fifth to spare. The temporary database C++ opens with
+    /// those values clamps each into its range, so this does too.
+    ///
+    /// The level is computed in integers. C++ divides two floating-point
+    /// logarithms, and where num_records + 1 is an exact power of the step
+    /// unit the host's libm can round the quotient above the integer: on
+    /// FreeBSD 15.1 that gives one level more in 22 of the 18.9 million cases
+    /// checked (step unit 2..64, 0..300000 records; none with step unit 2 or
+    /// the default 4). The integer value is the one the formula means, and it
+    /// does not depend on the platform.
+    fn forRebuild(params: TuningParameters, num_records: i64, eff_data_size: i64) RecordFormat {
+        var step_unit: i32 = params.step_unit;
+        if (step_unit < MIN_STEP_UNIT or step_unit > MAX_STEP_UNIT) step_unit = DEFAULT_STEP_UNIT;
+        const step: i64 = step_unit;
+
+        var max_level: i32 = params.max_level;
+        if (max_level < MIN_MAX_LEVEL or max_level > MAX_MAX_LEVEL) {
+            // Smallest level with step^level >= num_records + 1.
+            var level: i32 = 0;
+            var reach: i64 = 1;
+            while (reach < num_records + 1) : (level += 1) reach *|= step;
+            max_level = std.math.clamp(level, MIN_MAX_LEVEL, MAX_MAX_LEVEL);
+        }
+
+        var offset_width: i32 = params.offset_width;
+        if (offset_width < 1) {
+            var num_links: i64 = 0;
+            var stride: i64 = 1;
+            var level: i32 = 1;
+            while (level <= max_level) : (level += 1) {
+                stride *|= step;
+                num_links += @divTrunc(num_records, stride) + 1;
+            }
+            offset_width = MIN_OFFSET_WIDTH;
+            while (offset_width < MAX_OFFSET_WIDTH) : (offset_width += 1) {
+                // (1 << (8 * width)) * 0.8, as C++ computes it in double.
+                const reach: f64 = @floatFromInt(@as(i64, 1) << @intCast(8 * offset_width));
+                const max_file_size: i64 = @intFromFloat(reach * 0.8);
+                const expected_file_size = METADATA_SIZE + num_records * 6 + num_links * offset_width + eff_data_size;
+                if (expected_file_size < max_file_size) break;
+            }
+        }
+
+        return .{
+            .offset_width = @intCast(std.math.clamp(offset_width, MIN_OFFSET_WIDTH, MAX_OFFSET_WIDTH)),
+            .step_unit = @intCast(std.math.clamp(step_unit, MIN_STEP_UNIT, MAX_STEP_UNIT)),
+            .max_level = @intCast(std.math.clamp(max_level, MIN_MAX_LEVEL, MAX_MAX_LEVEL)),
+        };
+    }
 };
 
 /// Merges the file, the sorted file and the sorter into a new file written in
@@ -3197,15 +3252,24 @@ pub const SkipDBM = struct {
             // C++ Rebuild refuses a read-only database before touching any file.
             if (!self.impl.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable database");
 
+            // As C++: pending updates are merged first, in the current format,
+            // so the record count and data size the new tuning is derived from
+            // are those of the file being rebuilt.
+            if (self.impl.updated) {
+                const flush_status = finishStorageImpl(self.impl, io, null, RecordFormat.of(self.impl));
+                if (!flush_status.isOk()) return flush_status;
+                const flush_prep_status = prepareStorageImpl(self.impl, io);
+                if (!flush_prep_status.isOk()) return flush_prep_status;
+            }
+
             // The existing records stay in the format they were written in;
             // the merge reads them in that format and writes the new one, as
             // C++ Rebuild reads the old file with the old SkipRecord layout.
             const old_format = RecordFormat.of(self.impl);
-
-            // Update to new params (with clamping)
-            self.impl.offset_width = @as(u8, @intCast(@min(params.offset_width, MAX_OFFSET_WIDTH)));
-            self.impl.step_unit = @as(u8, @intCast(@min(params.step_unit, MAX_STEP_UNIT)));
-            self.impl.max_level = @as(u8, @intCast(@min(params.max_level, MAX_MAX_LEVEL)));
+            const new_format = RecordFormat.forRebuild(params, self.impl.num_records, self.impl.eff_data_size);
+            self.impl.offset_width = new_format.offset_width;
+            self.impl.step_unit = new_format.step_unit;
+            self.impl.max_level = new_format.max_level;
             self.impl.sort_mem_size = params.sort_mem_size;
 
             // Rebuild = sync with no reducer (keeps all records, restructures)
@@ -6041,4 +6105,142 @@ test "SkipDBM: rebuild clears the position of open cursors" {
     try std.testing.expect(cur.get(io, &key, null).isOk());
     try std.testing.expectEqualStrings("k000000", key.items);
     try std.testing.expect(db.close(io).isOk());
+}
+
+/// Test helper: fills a new database at `path` with `n` records k000000.. (value
+/// "value-" ++ key) under `tp` and synchronizes it.
+fn fillRebuildFixture(db: *SkipDBM, path: []const u8, tp: TuningParameters, n: usize) !void {
+    const io = std.testing.io;
+    try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, tp).isOk());
+    var kb: [16]u8 = undefined;
+    var vb: [32]u8 = undefined;
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+        const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+        try std.testing.expect(db.set(io, k, v, true, null).isOk());
+    }
+    try std.testing.expect(db.synchronize(io, false).isOk());
+}
+
+/// Test helper: how many of the fixture's first `n` records do not read back.
+fn countWrongFixtureReads(db: *SkipDBM, n: usize) !usize {
+    var kb: [16]u8 = undefined;
+    var vb: [32]u8 = undefined;
+    var got = std.ArrayList(u8).empty;
+    defer got.deinit(std.testing.allocator);
+    var wrong: usize = 0;
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+        const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+        got.clearRetainingCapacity();
+        if (!db.get(std.testing.io, k, &got).isOk() or !std.mem.eql(u8, v, got.items)) wrong += 1;
+    }
+    return wrong;
+}
+
+test "SkipDBM: rebuild resolves out-of-range tuning as C++ does" {
+    // Each case is {requested offset_width, step_unit, max_level} and the
+    // tuning upstream C++ RebuildAdvanced gives on the same 200 records:
+    // a step unit out of range is the default, a maximum level out of range
+    // is computed from the record count, an offset width below 1 is computed
+    // from the expected file size, and 1..2 or above 6 are clamped. In every
+    // case C++ reopens the file with all 200 records.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const n = 200;
+    const Case = struct { req: [3]i32, want: [3]u8 };
+    const cases = [_]Case{
+        .{ .req = .{ 0, 4, 14 }, .want = .{ 3, 4, 14 } },
+        .{ .req = .{ 4, 1, 14 }, .want = .{ 4, 4, 14 } },
+        .{ .req = .{ 4, 4, 0 }, .want = .{ 4, 4, 4 } },
+        .{ .req = .{ 2, 4, 14 }, .want = .{ 3, 4, 14 } },
+        .{ .req = .{ 1, 4, 14 }, .want = .{ 3, 4, 14 } },
+        .{ .req = .{ 9, 4, 14 }, .want = .{ 6, 4, 14 } },
+        .{ .req = .{ 4, 99, 14 }, .want = .{ 4, 4, 14 } },
+        .{ .req = .{ 4, 4, 99 }, .want = .{ 4, 4, 4 } },
+        .{ .req = .{ -1, 4, 14 }, .want = .{ 3, 4, 14 } },
+        .{ .req = .{ 4, 0, -1 }, .want = .{ 4, 4, 4 } },
+        .{ .req = .{ -1, 2, -1 }, .want = .{ 3, 2, 8 } },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/rebuild-range.tks", .{tmp_path});
+    defer alloc.free(path);
+
+    var failures: usize = 0;
+    for (cases) |c| {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try fillRebuildFixture(&db, path, .{}, n);
+        const st = db.rebuildAdvanced(io, .{ .offset_width = c.req[0], .step_unit = c.req[1], .max_level = c.req[2] }, false, false);
+        const got = [3]u8{ db.impl.offset_width, db.impl.step_unit, db.impl.max_level };
+        const wrong = try countWrongFixtureReads(&db, n);
+        _ = db.close(io);
+
+        const sf2 = try file_mod.StdFile.create(alloc);
+        var re = try SkipDBM.init(sf2.asFile(), alloc, .{});
+        defer re.deinit(io);
+        const ost = re.openAdvanced(io, path, false, .{}, .{});
+        const re_count: i64 = if (ost.isOk()) re.countSimple() else -1;
+        const re_wrong: usize = if (ost.isOk()) try countWrongFixtureReads(&re, n) else n;
+        const re_got = [3]u8{ re.impl.offset_width, re.impl.step_unit, re.impl.max_level };
+        if (ost.isOk()) _ = re.close(io);
+
+        const ok = st.isOk() and std.mem.eql(u8, &c.want, &got) and wrong == 0 and
+            ost.isOk() and re_count == n and re_wrong == 0 and std.mem.eql(u8, &c.want, &re_got);
+        if (!ok) failures += 1;
+        std.debug.print("{d}/{d}/{d}: rebuild {any} tuning {d}/{d}/{d} (C++ {d}/{d}/{d}) wrong {d}; reopen {any} count {d} wrong {d}{s}\n", .{
+            c.req[0], c.req[1], c.req[2], st.code, got[0], got[1], got[2], c.want[0], c.want[1], c.want[2],
+            wrong, ost.code, re_count, re_wrong, if (ok) "" else "  <-- differs",
+        });
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+
+    // The computed values come from the records after the pending updates
+    // are merged: with k000000..k000099 synchronized and k000100..k000199
+    // pending, C++ gives 3/2/8 for {-1, 2, -1} (from 100 records the level
+    // would be 7).
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, .{}).isOk());
+        var kb: [16]u8 = undefined;
+        var vb: [32]u8 = undefined;
+        for (0..n) |i| {
+            if (i == n / 2) try std.testing.expect(db.synchronize(io, false).isOk());
+            const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+            const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+            try std.testing.expect(db.set(io, k, v, true, null).isOk());
+        }
+        try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = -1, .step_unit = 2, .max_level = -1 }, false, false).isOk());
+        const got = [3]u8{ db.impl.offset_width, db.impl.step_unit, db.impl.max_level };
+        std.debug.print("-1/2/-1 with half pending: tuning {d}/{d}/{d} (C++ 3/2/8) count {d}\n", .{ got[0], got[1], got[2], db.countSimple() });
+        try std.testing.expectEqualSlices(u8, &.{ 3, 2, 8 }, &got);
+        try std.testing.expectEqual(@as(i64, n), db.countSimple());
+        try std.testing.expectEqual(@as(usize, 0), try countWrongFixtureReads(&db, n));
+        try std.testing.expect(db.close(io).isOk());
+    }
+
+    // The computed offset width moves from 3 to 4 bytes where the expected
+    // file size reaches 0.8 * 2^24 bytes. C++ on one record with a value of
+    // 13421000 bytes gives width 3, with 13421700 bytes width 4.
+    for ([_][2]usize{ .{ 13421000, 3 }, .{ 13421700, 4 } }) |c| {
+        const value = try alloc.alloc(u8, c[0]);
+        defer alloc.free(value);
+        @memset(value, 'v');
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, .{}).isOk());
+        try std.testing.expect(db.set(io, "k000000", value, true, null).isOk());
+        try std.testing.expect(db.synchronize(io, false).isOk());
+        try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = -1, .step_unit = 4, .max_level = -1 }, false, false).isOk());
+        std.debug.print("one record of {d} bytes: offset width {d} (C++ {d})\n", .{ c[0], db.impl.offset_width, c[1] });
+        try std.testing.expectEqual(@as(u8, @intCast(c[1])), db.impl.offset_width);
+        try std.testing.expect(db.close(io).isOk());
+    }
 }
