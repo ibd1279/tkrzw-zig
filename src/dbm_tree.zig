@@ -1257,11 +1257,10 @@ const TreeDBMImpl = struct {
         return node.page_size > self.max_page_size and node.records.items.len > 1;
     }
 
-    /// As C++ CheckLeafNodeToMerge: an empty leaf is merged like any other
-    /// underfull leaf.
+    /// As C++ CheckLeafNodeToMerge: any underfull leaf but the root, the
+    /// first leaf and an empty leaf included.
     fn checkLeafNodeToMerge(self: *TreeDBMImpl, node: *const TreeLeafNode) bool {
         return node.id != self.root_id and
-            node.id != self.first_id and
             node.page_size < @divTrunc(self.max_page_size, 2);
     }
 
