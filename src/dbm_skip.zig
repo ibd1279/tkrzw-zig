@@ -1869,19 +1869,30 @@ fn closeImplImpl(impl: *SkipDBMImpl, io: std.Io) Status {
     return Status.init(.SUCCESS);
 }
 
+/// Test-only: when set, prepareStorageImpl calls it first, so a test can check
+/// which locks are held while storage is prepared. Never set outside tests.
+var prepare_storage_hook: ?*const fn (impl: *SkipDBMImpl) void = null;
+
 fn prepareStorageImpl(impl: *SkipDBMImpl, io: std.Io) Status {
+    if (@import("builtin").is_test) {
+        if (prepare_storage_hook) |hook| hook(impl);
+    }
     var sorter_path_buf: [512]u8 = undefined;
     const sorter_path = std.fmt.bufPrint(&sorter_path_buf, "{s}.tmp.sorter_base", .{impl.path.items}) catch {
         return Status.init(.SYSTEM_ERROR);
     };
 
-    // finishStorageImpl already rebuilds storage for the next write cycle
-    // before returning, and its callers (synchronizeAdvanced) invoke this
-    // function again afterwards; release the previous sorter instead of
-    // leaking it when the slot is overwritten.
+    // Like C++ PrepareStorage, which overwrites the unique_ptr members, release
+    // the previous sorter and sorted file instead of leaking them.
     if (impl.sorter) |old_sorter| {
         old_sorter.deinit(io);
         impl.sorter = null;
+    }
+    if (impl.sorted_file) |old_sorted| {
+        _ = old_sorted.close(io);
+        _ = file_mod.removeFile(impl.sorted_path.items);
+        old_sorted.deinit(impl.allocator);
+        impl.sorted_file = null;
     }
 
     impl.sorter = RecordSorter.init(sorter_path, impl.sort_mem_size, impl.allocator) catch {
@@ -1988,9 +1999,10 @@ fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType) Stat
             return meta_status;
         }
 
-        // Free old sorter before recreating for the next write cycle.
-        if (impl.sorter) |s| { s.deinit(io); impl.sorter = null; }
-        _ = prepareStorageImpl(impl, io);
+        // Preparing storage for the next write cycle is the caller's job
+        // (synchronize, clear, rebuild), as in C++ FinishStorage.
+        impl.updated = false;
+        impl.removed = false;
         return Status.init(.SUCCESS);
     }
 
@@ -2185,10 +2197,6 @@ fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType) Stat
     if (!reopen_status.isOk()) {
         return reopen_status;
     }
-
-    // Free old sorter before rebuilding for the next write cycle.
-    if (impl.sorter) |s| { s.deinit(io); impl.sorter = null; }
-    _ = prepareStorageImpl(impl, io);
 
     impl.updated = false;
     impl.removed = false;
@@ -3122,11 +3130,9 @@ pub const SkipDBM = struct {
             if (!finish_status.isOk()) return finish_status;
         }
 
-        // Discard residual sorter/sorted_file (finishStorageImpl resets updated but may
-        // leave sorter allocated in the fast-path; discard cleans up unconditionally).
-        if (self.impl.sorter != null or self.impl.sorted_file != null) {
-            discardStorageImpl(self.impl, io);
-        }
+        // Discard any residual sorter or sorted_file (finishStorageImpl frees
+        // both; discardStorageImpl also rolls the counters back).
+        _ = discardStorageImpl(self.impl, io);
 
         cancelIteratorsImpl(self.impl);
 
@@ -3189,6 +3195,11 @@ pub const SkipDBM = struct {
                 self.impl.max_level = old_max_level;
                 return rebuild_status;
             }
+
+            // Prepare storage for the next write cycle under the same lock, as
+            // C++ Rebuild does: it replaces the sorter that writers append to.
+            const prep_status = prepareStorageImpl(self.impl, io);
+            if (!prep_status.isOk()) return prep_status;
         }
         if (sync_hard) return self.synchronize( io,true);
         return Status.init(.SUCCESS);
@@ -5666,4 +5677,63 @@ test "SkipDBM.ProcessorIncrement: the set value outlives the processor call" {
     try std.testing.expectEqual(@as(i64, 13), current);
     const full_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(full.set)));
     try std.testing.expectEqual(@as(i64, 13), full_stored);
+}
+
+test "SkipDBM: synchronize in insert_in_order mode does not leak the sorted file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, std.testing.io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/sync-leak.tks", .{tmp_path});
+    defer alloc.free(path);
+
+    var db = try openSkipDB(alloc, path);
+    _ = db.set(std.testing.io, "one", "1", true, null);
+    const first = db.synchronize(std.testing.io, false);
+    try std.testing.expect(first.isOk());
+    _ = db.set(std.testing.io, "two", "2", true, null);
+    const second = db.synchronize(std.testing.io, true);
+    try std.testing.expect(second.isOk());
+    _ = db.close(std.testing.io);
+    db.deinit(std.testing.io);
+
+    var reopened = try openSkipDB(alloc, path);
+    defer reopened.deinit(std.testing.io);
+    _ = reopened.close(std.testing.io);
+}
+
+test "SkipDBM: rebuild prepares the next write cycle under the database lock" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/rebuild-lock.tks", .{tmp_path});
+    defer alloc.free(path);
+
+    var db = try openSkipDB(alloc, path);
+    defer db.deinit(io);
+    _ = db.set(io, "one", "1", true, null);
+    _ = db.set(io, "two", "2", true, null);
+
+    const Probe = struct {
+        var calls: usize = 0;
+        var unlocked: usize = 0;
+        fn check(impl: *SkipDBMImpl) void {
+            calls += 1;
+            // Succeeds only if nobody holds the database lock.
+            if (impl.mutex.tryLock(std.testing.io)) {
+                unlocked += 1;
+                impl.mutex.unlock(std.testing.io);
+            }
+        }
+    };
+    prepare_storage_hook = &Probe.check;
+    defer prepare_storage_hook = null;
+    try std.testing.expect(db.rebuild(io).isOk());
+    try std.testing.expect(Probe.calls >= 1);
+    try std.testing.expectEqual(@as(usize, 0), Probe.unlocked);
+    try std.testing.expect(db.close(io).isOk());
 }
