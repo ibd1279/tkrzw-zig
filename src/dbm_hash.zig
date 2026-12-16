@@ -507,6 +507,18 @@ const HashDBMIteratorImpl = struct {
 // HashDBMImpl
 // ---------------------------------------------------------------------------
 
+/// Test hook, null outside tests. The iterator functions behind
+/// HashDBM.Cursor (iterFirst, iterJump, iterNext, iterProcess, iterGet) call
+/// it on entry, so a test can check which database locks a cursor call holds
+/// while it works.
+var iter_entry_hook: ?*const fn (impl: *HashDBMImpl) void = null;
+
+fn atIteratorEntry(impl: *HashDBMImpl) void {
+    if (@import("builtin").is_test) {
+        if (iter_entry_hook) |hook| hook(impl);
+    }
+}
+
 const HashDBMImpl = struct {
     allocator: std.mem.Allocator,
     file: file_mod.File,
@@ -1641,6 +1653,7 @@ const HashDBMImpl = struct {
     }
 
     fn iterFirst(self: *HashDBMImpl, io: std.Io, iter: *HashDBMIteratorImpl) Status {
+        atIteratorEntry(self);
         _ = io;
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         iter.bucket_index = 0;
@@ -1649,6 +1662,7 @@ const HashDBMImpl = struct {
     }
 
     fn iterJump(self: *HashDBMImpl, io: std.Io, iter: *HashDBMIteratorImpl, key: []const u8) Status {
+        atIteratorEntry(self);
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
 
         iter.bucket_index = -1;
@@ -1681,6 +1695,7 @@ const HashDBMImpl = struct {
     }
 
     fn iterNext(self: *HashDBMImpl, io: std.Io, iter: *HashDBMIteratorImpl) Status {
+        atIteratorEntry(self);
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         const st = self.readKeys(io, iter);
         if (!st.isOk()) return st;
@@ -1691,6 +1706,7 @@ const HashDBMImpl = struct {
     }
 
     fn iterProcess(self: *HashDBMImpl, io: std.Io, iter: *HashDBMIteratorImpl, proc: anytype, writable: bool) Status {
+        atIteratorEntry(self);
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (writable and !self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
 
@@ -1748,6 +1764,7 @@ const HashDBMImpl = struct {
         key_out: ?*std.ArrayList(u8),
         value_out: ?*std.ArrayList(u8),
     ) Status {
+        atIteratorEntry(self);
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
 
         const st = self.readKeys(io, iter);
@@ -5101,4 +5118,92 @@ test "HashDBM scanners advance past 0xDD void slots by whole_size, not align_siz
     try std.testing.expect(db.get(io, "survivor", &got).isOk());
     try std.testing.expectEqualStrings("ok", got.items);
     try std.testing.expect(db.close(io).isOk());
+}
+
+// ---------------------------------------------------------------------------
+// Red test for a defect found in review that predates fix/tree-cxx-parity.
+// ---------------------------------------------------------------------------
+
+test "HashDBM.Cursor: moves and reads take the database lock shared" {
+    // C++ HashDBMIteratorImpl::First, Jump, Next and Process
+    // (tkrzw_dbm_hash.cc:2298-2345) each take std::shared_lock on the
+    // database mutex, and Iterator::Get goes through Process, so none of
+    // them can run while Open, Close, Clear or Rebuild holds it exclusively.
+    // A hook runs as each cursor call enters the iterator code and tries the
+    // database lock: exclusively must fail (the call holds it) and shared
+    // must succeed (it holds it only shared). Single-threaded, no waiting.
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf)];
+    var full_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const full_path = try std.fmt.bufPrint(&full_buf, "{s}/cursor-lock.tkh", .{dir});
+
+    const std_file = try file_mod.StdFile.create(alloc);
+    var db = try HashDBM.init(std_file.asFile(), 1024, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, full_path, true, .{}).isOk());
+    for ([_][]const u8{ "a", "b", "c", "d" }) |k| try std.testing.expect(db.set(io, k, "v", true, null).isOk());
+
+    const Reader = struct {
+        fn processFull(_: *@This(), _: []const u8, _: []const u8) RecordAction {
+            return .noop;
+        }
+        fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+    };
+    const Probe = struct {
+        var calls: usize = 0;
+        var unlocked: usize = 0;
+        var exclusive: usize = 0;
+        fn check(impl: *HashDBMImpl) void {
+            calls += 1;
+            const tio = std.testing.io;
+            if (impl.mutex.tryLock(tio)) {
+                unlocked += 1;
+                impl.mutex.unlock(tio);
+            } else if (impl.mutex.tryLockShared(tio)) {
+                impl.mutex.unlockShared(tio);
+            } else {
+                exclusive += 1;
+            }
+        }
+    };
+    const Op = enum { first, jump, next, get, process };
+    var calls: [5]usize = @splat(0);
+    var unlocked: [5]usize = @splat(0);
+    var exclusive: [5]usize = @splat(0);
+    inline for (comptime std.enums.values(Op), 0..) |op, i| {
+        var cur = try db.makeCursor(io);
+        defer cur.deinit(io);
+        try std.testing.expect(cur.first(io).isOk());
+        Probe.calls = 0;
+        Probe.unlocked = 0;
+        Probe.exclusive = 0;
+        iter_entry_hook = &Probe.check;
+        var r = Reader{};
+        const st = switch (op) {
+            .first => cur.first(io),
+            .jump => cur.jump(io, "c"),
+            .next => cur.next(io),
+            .get => cur.get(io, null, null),
+            .process => cur.process(io, &r, false),
+        };
+        iter_entry_hook = null;
+        try std.testing.expect(st.isOk());
+        calls[i] = Probe.calls;
+        unlocked[i] = Probe.unlocked;
+        exclusive[i] = Probe.exclusive;
+    }
+    try std.testing.expect(db.close(io).isOk());
+    for (std.enums.values(Op), 0..) |op, i| {
+        if (calls[i] == 0 or unlocked[i] != 0 or exclusive[i] != 0) std.debug.print("{s}: {d} calls, {d} without the lock, {d} with it exclusive\n", .{ @tagName(op), calls[i], unlocked[i], exclusive[i] });
+    }
+    for (calls) |n| try std.testing.expect(n > 0);
+    const none: [5]usize = @splat(0);
+    try std.testing.expectEqualSlices(usize, &none, &unlocked);
+    try std.testing.expectEqualSlices(usize, &none, &exclusive);
 }

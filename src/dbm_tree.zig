@@ -4486,6 +4486,8 @@ const TreeAudit = struct {
     chain_only: usize = 0,
     /// Leaves whose records exceed max_page_size.
     oversized: usize = 0,
+    /// Leaves reachable from the root that hold no record.
+    empty_leaves: usize = 0,
     max_leaf_page: i32 = 0,
 
     fn isConsistent(a: TreeAudit) bool {
@@ -4521,6 +4523,7 @@ fn auditTree(db: *TreeDBM) !TreeAudit {
             };
             defer impl.releaseLeafNode(io, id);
             out.tree_leaves += 1;
+            if (leaf.records.items.len == 0) out.empty_leaves += 1;
             out.max_leaf_page = @max(out.max_leaf_page, leaf.page_size);
             if (leaf.page_size > impl.max_page_size) out.oversized += 1;
             try seen.put(alloc, id, {});
@@ -5453,4 +5456,243 @@ test "TreeDBM: processFirst over emptied leaves releases each page once" {
     try testing.expectEqual(@as(usize, 0), held);
     try testing.expectEqual(@as(usize, 0), over_released);
     try testing.expect(db.close(io).isOk());
+}
+
+// ---------------------------------------------------------------------------
+// Red tests for defects found in review that predate fix/tree-cxx-parity.
+// Expected values were checked against upstream C++ Tkrzw 1.0.34 running the
+// same scenario.
+// ---------------------------------------------------------------------------
+
+fn fillSmallPages(db: *TreeDBM, n: usize) !void {
+    var kb: [16]u8 = undefined;
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+        try testing.expect(db.set(std.testing.io, k, "v", true, null).isOk());
+    }
+}
+
+/// Counts the keys k000000..k(n-1) that do not read back as "v" although
+/// they are outside [gone_lo, gone_hi), or that read back although inside.
+fn wrongReads(db: *TreeDBM, n: usize, gone_lo: usize, gone_hi: usize) !usize {
+    var kb: [16]u8 = undefined;
+    var got = std.ArrayList(u8).empty;
+    defer got.deinit(testing.allocator);
+    var wrong: usize = 0;
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+        got.clearRetainingCapacity();
+        const found = db.get(std.testing.io, k, &got).isOk();
+        const kept = i < gone_lo or i >= gone_hi;
+        if (found != kept or (kept and !std.mem.eql(u8, "v", got.items))) wrong += 1;
+    }
+    return wrong;
+}
+
+fn leafInChain(db: *TreeDBM, wanted: i64) !bool {
+    const io = std.testing.io;
+    var id = db.impl.first_id;
+    while (id != 0) {
+        if (id == wanted) return true;
+        const leaf = try db.impl.loadLeafNode(io, id, false);
+        defer db.impl.releaseLeafNode(io, leaf.id);
+        id = leaf.next_id;
+    }
+    return false;
+}
+
+const RemoveRange = struct {
+    lo: []const u8,
+    hi: []const u8,
+    pub fn processFull(p: *@This(), key: []const u8, _: []const u8) RecordAction {
+        const inside = std.mem.order(u8, key, p.lo) != .lt and std.mem.order(u8, key, p.hi) == .lt;
+        return if (inside) .remove else .noop;
+    }
+    pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+        return .noop;
+    }
+};
+
+const NoopProc = struct {
+    pub fn processFull(_: *@This(), _: []const u8, _: []const u8) RecordAction {
+        return .noop;
+    }
+    pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+        return .noop;
+    }
+};
+
+const CountProc = struct {
+    n: usize = 0,
+    pub fn processFull(p: *@This(), _: []const u8, _: []const u8) RecordAction {
+        p.n += 1;
+        return .noop;
+    }
+    pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+        return .noop;
+    }
+};
+
+test "TreeDBM: leaves emptied by processEach are merged at the next write" {
+    // C++ CheckLeafNodeToMerge (tkrzw_dbm_tree.cc:1663) merges any non-root
+    // leaf under half a page; it has no exception for an empty leaf. The
+    // removed range starts after the first leaf, so the first-leaf exclusion
+    // (tested separately) plays no part. Upstream C++ on this scenario, built
+    // without libc++ hardening: count 501, every record reads back, 20 leaf
+    // pages, none empty. With FreeBSD's default hardening it traps instead:
+    // its ProcessImpl calls records.front() on the emptied leaf (undefined
+    // behaviour; unhardened it reads the removed record's key, which is what
+    // this port's fallback key does).
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "each-drain.tkt"), .{ .max_page_size = 512, .max_branches = 4 });
+    defer db.deinit(io);
+    try fillSmallPages(&db, 2000);
+    var proc = RemoveRange{ .lo = "k000100", .hi = "k001600" };
+    try testing.expect(db.processEach(io, &proc, true).isOk());
+    // Precondition: the pass emptied leaves, and not the first one.
+    const emptied = try auditTree(&db);
+    try testing.expect(emptied.empty_leaves > 1);
+    {
+        const first = try db.impl.loadLeafNode(io, db.impl.first_id, false);
+        defer db.impl.releaseLeafNode(io, first.id);
+        try testing.expect(first.records.items.len > 0);
+    }
+    // A plain write runs every queued reorganisation.
+    try testing.expect(db.set(io, "z", "v", true, null).isOk());
+    const after = try auditTree(&db);
+    const wrong = try wrongReads(&db, 2000, 100, 1600);
+    const count = db.countSimple();
+    try testing.expect(db.close(io).isOk());
+    std.debug.print("empty leaves {d} -> {d}; consistent={}; count={d}; wrong reads={d}\n", .{ emptied.empty_leaves, after.empty_leaves, after.isConsistent(), count, wrong });
+    try testing.expectEqual(@as(usize, 0), after.empty_leaves);
+    try testing.expect(after.isConsistent());
+    try testing.expectEqual(@as(i64, 501), count);
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "TreeDBM: the first leaf is merged when it falls under half a page" {
+    // C++ CheckLeafNodeToMerge excludes only the root. Upstream C++ on this
+    // scenario: first_id goes from 1 to 2, the leaf pages go from 80 to 79,
+    // and every remaining record reads back.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "first-leaf.tkt"), .{ .max_page_size = 512, .max_branches = 4 });
+    defer db.deinit(io);
+    try fillSmallPages(&db, 2000);
+    try testing.expect(db.set(io, "z", "v", true, null).isOk());
+    const first_before = db.impl.first_id;
+    const before = try auditTree(&db);
+    try testing.expect(db.remove(io, "k000000").isOk());
+    // Precondition: one removal takes the first leaf under half a page. It is
+    // checked before the next write, which may already merge the leaf.
+    {
+        const first = try db.impl.loadLeafNode(io, first_before, false);
+        defer db.impl.releaseLeafNode(io, first.id);
+        std.debug.print("first leaf: {d} bytes after one removal, half a page is {d}\n", .{ first.page_size, @divTrunc(db.impl.max_page_size, 2) });
+        try testing.expect(first.page_size < @divTrunc(db.impl.max_page_size, 2));
+    }
+    for ([_][]const u8{ "k000001", "k000002" }) |k| try testing.expect(db.remove(io, k).isOk());
+    // An overwrite with a value of the same size runs the queued
+    // reorganisation and neither grows nor shrinks a leaf.
+    try testing.expect(db.set(io, "k000500", "v", true, null).isOk());
+    const after = try auditTree(&db);
+    const first_after = db.impl.first_id;
+    const wrong = try wrongReads(&db, 2000, 0, 3);
+    try testing.expect(db.close(io).isOk());
+    try testing.expect(first_after != first_before);
+    try testing.expectEqual(before.tree_leaves - 1, after.tree_leaves);
+    try testing.expect(after.isConsistent());
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "TreeDBM: writing processFirst and processEach run the queued reorganisation first" {
+    // C++ ProcessFirst and ProcessEach (tkrzw_dbm_tree.cc:658-664, 715-721)
+    // run ReorganizeTree under the exclusive lock before a writable call, so
+    // a writable call whose processor changes nothing still merges the leaf
+    // that was queued, and leaves the queue empty.
+    const io = std.testing.io;
+    var queued_after_op = [2]usize{ 0, 0 };
+    var still_in_chain = [2]bool{ false, false };
+    for ([_]bool{ true, false }, 0..) |use_first, op_index| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var db = try openTestDB(try tmpDbPath(&tmp, &pb, "reorg-first.tkt"), .{ .max_page_size = 512, .max_branches = 4 });
+        defer db.deinit(io);
+        try fillSmallPages(&db, 2000);
+        // Remove records until a removal leaves its leaf under half a page and
+        // queues it (each remove first runs what was queued before it).
+        var kb: [16]u8 = undefined;
+        var i: usize = 1000;
+        while (db.impl.reorg_ids.count() == 0 and i < 1100) : (i += 1) {
+            const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+            try testing.expect(db.remove(io, k).isOk());
+        }
+        // Precondition: exactly one leaf is queued, and it is in the tree.
+        try testing.expectEqual(@as(usize, 1), db.impl.reorg_ids.count());
+        var keys = db.impl.reorg_ids.map.keyIterator();
+        const queued_id = keys.next().?.*;
+        try testing.expect(try leafInChain(&db, queued_id));
+        var noop = NoopProc{};
+        const st = if (use_first) db.processFirst(io, &noop, true) else db.processEach(io, &noop, true);
+        queued_after_op[op_index] = db.impl.reorg_ids.count();
+        still_in_chain[op_index] = try leafInChain(&db, queued_id);
+        const audit = try auditTree(&db);
+        const wrong = try wrongReads(&db, 2000, 1000, i);
+        try testing.expect(db.close(io).isOk());
+        try testing.expect(st.isOk());
+        try testing.expect(audit.isConsistent());
+        try testing.expectEqual(@as(usize, 0), wrong);
+        std.debug.print("{s}: queued leaf {d} still in the tree={}, {d} queued after\n", .{ if (use_first) "processFirst" else "processEach", queued_id, still_in_chain[op_index], queued_after_op[op_index] });
+    }
+    try testing.expectEqualSlices(bool, &.{ false, false }, &still_in_chain);
+    try testing.expectEqualSlices(usize, &.{ 0, 0 }, &queued_after_op);
+}
+
+test "TreeDBM: writing processFirst and processEach are refused on a read-only database" {
+    // C++ ProcessFirst and ProcessEach return PRECONDITION_ERROR "not
+    // writable database" for a writable call on a read-only handle, and
+    // serve read-only calls. Upstream C++ on this scenario (PopFirst, and
+    // ProcessEach removing every record) leaves the count at 501.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "ro-process.tkt");
+    {
+        var db = try openTestDB(path, .{ .max_page_size = 512, .max_branches = 4 });
+        defer db.deinit(io);
+        try fillSmallPages(&db, 501);
+        try testing.expect(db.close(io).isOk());
+    }
+    const sf = try file_mod.StdFile.create(testing.allocator);
+    var db = try TreeDBM.init(sf.asFile(), testing.allocator);
+    defer db.deinit(io);
+    try testing.expect(db.openAdvanced(io, path, false, .{}, .{}).isOk());
+    // Control: read-only calls on the read-only handle still work.
+    var each_reader = CountProc{};
+    const read_each_st = db.processEach(io, &each_reader, false);
+    var first_reader = CountProc{};
+    const read_first_st = db.processFirst(io, &first_reader, false);
+
+    const pop_st = db.popFirst(io, null, null);
+    const count_after_pop = db.countSimple();
+    var proc = RemoveRange{ .lo = "k000000", .hi = "k001000" };
+    const each_st = db.processEach(io, &proc, true);
+    const count_after_each = db.countSimple();
+    _ = db.close(io);
+    std.debug.print("read-only reads: processEach {any} visited {d}, processFirst {any} visited {d}; popFirst: {any}, count 501 -> {d}; processEach: {any}, count -> {d}\n", .{ read_each_st.code, each_reader.n, read_first_st.code, first_reader.n, pop_st.code, count_after_pop, each_st.code, count_after_each });
+    try testing.expect(read_each_st.isOk());
+    try testing.expectEqual(@as(usize, 501), each_reader.n);
+    try testing.expect(read_first_st.isOk());
+    try testing.expectEqual(@as(usize, 1), first_reader.n);
+    try testing.expectEqual(@as(@TypeOf(pop_st.code), .PRECONDITION_ERROR), pop_st.code);
+    try testing.expectEqual(@as(i64, 501), count_after_pop);
+    try testing.expectEqual(@as(@TypeOf(each_st.code), .PRECONDITION_ERROR), each_st.code);
+    try testing.expectEqual(@as(i64, 501), count_after_each);
 }

@@ -5782,3 +5782,123 @@ test "SkipDBM: Cursor.process holds the database lock while the processor runs" 
         db.deinit(io);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Red tests for defects found in review that predate fix/tree-cxx-parity.
+// Expected values were checked against upstream C++ Tkrzw 1.0.34 running the
+// same scenario.
+// ---------------------------------------------------------------------------
+
+test "SkipDBM: rebuild on a read-only database is refused" {
+    // C++ SkipDBMImpl::Rebuild (tkrzw_dbm_skip.cc:719) returns
+    // PRECONDITION_ERROR "not writable database" before touching the file.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/ro-rebuild.tks", .{tmp_path});
+    defer alloc.free(path);
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.openAdvanced(io, path, true, .{}, .{}).isOk());
+        try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+        try std.testing.expect(db.close(io).isOk());
+    }
+    const before = try tmp.dir.readFileAlloc(io, "ro-rebuild.tks", alloc, .unlimited);
+    defer alloc.free(before);
+    const files_before = try countDirEntries(tmp.dir, io);
+
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.openAdvanced(io, path, false, .{}, .{}).isOk());
+    const st = db.rebuild(io);
+    _ = db.close(io);
+    const after = try tmp.dir.readFileAlloc(io, "ro-rebuild.tks", alloc, .unlimited);
+    defer alloc.free(after);
+    const files_after = try countDirEntries(tmp.dir, io);
+    try std.testing.expectEqual(@as(@TypeOf(st.code), .PRECONDITION_ERROR), st.code);
+    try std.testing.expectEqualSlices(u8, before, after);
+    try std.testing.expectEqual(files_before, files_after);
+}
+
+fn countDirEntries(dir: std.Io.Dir, io: std.Io) !usize {
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |_| n += 1;
+    return n;
+}
+
+test "SkipDBM: rebuild with new tuning keeps every record" {
+    // C++ RebuildAdvanced with these parameters keeps all 2000 records, reads
+    // every value back (0 wrong reads of 4000 in upstream C++), and the
+    // reopened file reports offset_width 5, step_unit 2, max_level 12.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/rebuild-tuning.tks", .{tmp_path});
+    defer alloc.free(path);
+    const n = 2000;
+    const Check = struct {
+        fn wrongReads(db: *SkipDBM, got: *std.ArrayList(u8)) !usize {
+            var kb: [16]u8 = undefined;
+            var vb: [32]u8 = undefined;
+            var wrong: usize = 0;
+            for (0..n) |i| {
+                const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+                const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+                got.clearRetainingCapacity();
+                if (!db.get(std.testing.io, k, got).isOk() or !std.mem.eql(u8, v, got.items)) wrong += 1;
+            }
+            return wrong;
+        }
+    };
+    var got = std.ArrayList(u8).empty;
+    defer got.deinit(alloc);
+
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, .{}).isOk());
+    var kb: [16]u8 = undefined;
+    var vb: [32]u8 = undefined;
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+        const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+        try std.testing.expect(db.set(io, k, v, true, null).isOk());
+    }
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    const wrong_before = try Check.wrongReads(&db, &got);
+    const rebuild_st = db.rebuildAdvanced(io, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, false, false);
+    const count_after = db.countSimple();
+    const wrong_after = try Check.wrongReads(&db, &got);
+    try std.testing.expect(db.close(io).isOk());
+
+    const sf2 = try file_mod.StdFile.create(alloc);
+    var re = try SkipDBM.init(sf2.asFile(), alloc, .{});
+    defer re.deinit(io);
+    try std.testing.expect(re.openAdvanced(io, path, false, .{}, .{}).isOk());
+    const count_reopened = re.countSimple();
+    const wrong_reopened = try Check.wrongReads(&re, &got);
+    const tuning_reopened = [3]i64{ re.impl.offset_width, re.impl.step_unit, re.impl.max_level };
+    _ = re.close(io);
+
+    try std.testing.expectEqual(@as(usize, 0), wrong_before);
+    try std.testing.expect(rebuild_st.isOk());
+    std.testing.expectEqual(@as(i64, n), count_after) catch |err| {
+        std.debug.print("after rebuild: count {d}, wrong reads {d}; reopened: count {d}, wrong reads {d}\n", .{ count_after, wrong_after, count_reopened, wrong_reopened });
+        return err;
+    };
+    try std.testing.expectEqual(@as(usize, 0), wrong_after);
+    try std.testing.expectEqual(@as(i64, n), count_reopened);
+    try std.testing.expectEqual(@as(usize, 0), wrong_reopened);
+    // The rebuild applied the new tuning rather than keeping the old one.
+    try std.testing.expectEqualSlices(i64, &.{ 5, 2, 12 }, &tuning_reopened);
+}
