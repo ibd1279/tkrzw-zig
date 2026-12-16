@@ -1059,7 +1059,11 @@ const TreeDBMImpl = struct {
         return self.loadLeafNode( io,node_id, true);
     }
 
-    /// Like searchTree but records each inner node ID into hist[].
+    /// Like searchTree but records each inner node ID into hist[]. The key must
+    /// lead to `expected_leaf_id`: on a consistent tree it always does, and a
+    /// mismatch means the tree is already damaged, so the caller must not add
+    /// links to the parent it reached. As C++ TreeDBMImpl::TraceTree, which
+    /// returns BROKEN_DATA_ERROR "inconsistent path to a leaf node".
     fn traceTree(
         self: *TreeDBMImpl,
         io: std.Io,
@@ -1067,6 +1071,7 @@ const TreeDBMImpl = struct {
         leaf_id_out: *i64,
         hist: []i64,
         hist_len: *usize,
+        expected_leaf_id: i64,
     ) !void {
         var node_id = self.root_id;
         var depth: usize = 0;
@@ -1087,6 +1092,7 @@ const TreeDBMImpl = struct {
         }
         leaf_id_out.* = node_id;
         hist_len.* = depth;
+        if (node_id != expected_leaf_id) return error.BrokenData;
     }
 
     // -----------------------------------------------------------------------
@@ -1259,7 +1265,7 @@ const TreeDBMImpl = struct {
         var hist: [TREE_LEVEL_MAX]i64 = undefined;
         var hist_len: usize = 0;
         var leaf_id_found: i64 = 0;
-        try self.traceTree( io,node_key, &leaf_id_found, &hist, &hist_len);
+        try self.traceTree( io,node_key, &leaf_id_found, &hist, &hist_len, leaf.id);
 
         var child_id = sibling_id;
         var heir_id = leaf.id; // left child when growing a new root; updated on inner overflow
@@ -1368,7 +1374,7 @@ const TreeDBMImpl = struct {
         var hist: [TREE_LEVEL_MAX]i64 = undefined;
         var hist_len: usize = 0;
         var leaf_id_found: i64 = 0;
-        try self.traceTree( io,node_key, &leaf_id_found, &hist, &hist_len);
+        try self.traceTree( io,node_key, &leaf_id_found, &hist, &hist_len, leaf.id);
         if (hist_len == 0) return Status.init(.SUCCESS);
 
         // The merge partner is a sibling under the same parent inner node, as in
@@ -1527,10 +1533,12 @@ const TreeDBMImpl = struct {
         for (to_process.items) |*entry| {
             const leaf = self.loadLeafNode( io,entry.id, false) catch continue;
             if (self.checkLeafNodeToDivide(leaf)) {
-                const div_st = self.divideNodes( io,leaf, entry.key.items) catch Status.init(.SYSTEM_ERROR);
+                const div_st = self.divideNodes( io,leaf, entry.key.items) catch |err|
+                    if (err == error.BrokenData) Status.init(.BROKEN_DATA_ERROR) else Status.init(.SYSTEM_ERROR);
                 st.mergeFrom(div_st);
             } else if (self.checkLeafNodeToMerge(leaf)) {
-                const merge_st = self.mergeNodes( io,leaf, entry.key.items) catch Status.init(.SYSTEM_ERROR);
+                const merge_st = self.mergeNodes( io,leaf, entry.key.items) catch |err|
+                    if (err == error.BrokenData) Status.init(.BROKEN_DATA_ERROR) else Status.init(.SYSTEM_ERROR);
                 st.mergeFrom(merge_st);
             }
             self.releaseLeafNode( io,entry.id);
@@ -4600,5 +4608,41 @@ test "TreeDBM: one writer and one synchronizer, concurrently" {
         } else {
             try testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
         }
+    }
+}
+
+test "TreeDBM: reorganising a leaf refuses a key that leads to another leaf" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "trace-mismatch.tkt"), .{ .max_page_size = 512, .max_branches = 4 });
+    defer db.deinit(io);
+
+    var kb: [16]u8 = undefined;
+    for (0..2000) |i| {
+        try testing.expect(db.set(io, levelTwoKey(&kb, i), "value", true, null).isOk());
+    }
+    try testing.expect(db.impl.tree_level >= 2);
+    const impl = db.impl;
+
+    // The queued key of the first leaf leads back to it.
+    {
+        impl.mutex.lockUncancelable(io);
+        defer impl.mutex.unlock(io);
+        const leaf = try impl.loadLeafNode(io, impl.first_id, false);
+        defer impl.releaseLeafNode(io, leaf.id);
+        try testing.expect((try impl.divideNodes(io, leaf, leaf.records.items[0].key)).isOk());
+    }
+    try testing.expect((try auditTree(&db)).isConsistent());
+
+    // A key outside the leaf leads elsewhere: the tree is damaged, so the
+    // reorganisation must stop instead of adding a link to the wrong parent.
+    {
+        impl.mutex.lockUncancelable(io);
+        defer impl.mutex.unlock(io);
+        const leaf = try impl.loadLeafNode(io, impl.first_id, false);
+        defer impl.releaseLeafNode(io, leaf.id);
+        try testing.expectError(error.BrokenData, impl.divideNodes(io, leaf, "zzzz"));
     }
 }
