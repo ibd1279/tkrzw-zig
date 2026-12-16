@@ -3315,6 +3315,13 @@ pub const SkipDBM = struct {
             // offset.
             cancelIteratorsImpl(self.impl);
 
+            // The merge wrote the metadata of a closed file. The database is
+            // still open, so as C++ Rebuild (SaveMetadata(file_, false)) and
+            // synchronize do, mark it open again: a crash before the next
+            // synchronize or close must reopen as not cleanly closed.
+            const meta_status = saveMetadata(self.impl, io, self.impl.file, false);
+            if (!meta_status.isOk()) return meta_status;
+
             // Prepare storage for the next write cycle under the same lock, as
             // C++ Rebuild does: it replaces the sorter that writers append to.
             const prep_status = prepareStorageImpl(self.impl, io);
@@ -6348,4 +6355,46 @@ test "SkipDBM: unspecified tuning takes the defaults on open and is computed by 
     try std.testing.expectEqualSlices(u8, &.{ 3, 4, 4 }, &reopened);
     try std.testing.expectEqual(@as(i64, n), re_count);
     try std.testing.expectEqual(@as(usize, 0), re_wrong);
+}
+
+test "SkipDBM: rebuild leaves the file marked open until close" {
+    // Byte 15 of the metadata holds the closure flags; 1 means closed
+    // cleanly. Upstream C++ on this scenario (200 records, synchronize,
+    // RebuildAdvanced with new tuning, then the same with default
+    // parameters): the byte is 0 after each rebuild while the database is
+    // open, and 1 after close.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/closure.tks", .{tmp_path});
+    defer alloc.free(path);
+    const Flags = struct {
+        fn read(dir: std.Io.Dir) !u8 {
+            var head: [16]u8 = undefined;
+            const f = try dir.openFile(std.testing.io, "closure.tks", .{});
+            defer f.close(std.testing.io);
+            const got = try f.readPositionalAll(std.testing.io, &head, 0);
+            try std.testing.expectEqual(@as(usize, 16), got);
+            return head[15];
+        }
+    };
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+    defer db.deinit(io);
+    try fillRebuildFixture(&db, path, .{}, 200);
+    const after_sync = try Flags.read(tmp.dir);
+    try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, false, false).isOk());
+    const after_tuned = try Flags.read(tmp.dir);
+    try std.testing.expect(db.rebuild(io).isOk());
+    const after_plain = try Flags.read(tmp.dir);
+    try std.testing.expect(db.close(io).isOk());
+    const after_close = try Flags.read(tmp.dir);
+    std.debug.print("closure flags: after synchronize {d}, after tuned rebuild {d}, after rebuild {d}, after close {d} (C++ 0, 0, 0, 1)\n", .{ after_sync, after_tuned, after_plain, after_close });
+    try std.testing.expectEqual(@as(u8, 0), after_sync);
+    try std.testing.expectEqual(@as(u8, 0), after_tuned);
+    try std.testing.expectEqual(@as(u8, 0), after_plain);
+    try std.testing.expectEqual(@as(u8, 1), after_close);
 }
