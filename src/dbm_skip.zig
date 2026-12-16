@@ -107,11 +107,16 @@ fn currentTimeMicros(io: std.Io) i64 {
     return std.Io.Clock.real.now(io).toMicroseconds();
 }
 
+/// base^exp, saturating at the largest i64: with step units up to 64 and
+/// up to 32 levels the exact power can pass 2^63, and every caller compares
+/// it with a record count or an index, which a saturated value still
+/// exceeds. C++ computes these powers in double (ShouldBeRebuilt) or with
+/// signed overflow.
 fn powI64(base: i64, exp: u8) i64 {
     var result: i64 = 1;
     var i: u8 = 0;
     while (i < exp) : (i += 1) {
-        result *= base;
+        result *|= base;
     }
     return result;
 }
@@ -438,7 +443,11 @@ const SkipRecord = struct {
     fn updatePastRecords(self: *SkipRecord, io: std.Io, _index: i64, rec_offset: i64, past_offsets: *[MAX_MAX_LEVEL]i64) Status {
         var past_index_diff: i64 = 1;
         for (0..self.level) |i| {
-            past_index_diff *= @as(i64, self.step_unit);
+            // Saturates: record 0 has every level, and step_unit^level can
+            // pass 2^63 (64^14 = 2^84). Such a distance never reaches a past
+            // record, whose offset is then 0 and skipped below; C++ computes
+            // the same product with signed overflow.
+            past_index_diff *|= @as(i64, self.step_unit);
             const past_offset = past_offsets[i];
             if (past_offset <= 0) continue;
 
@@ -6584,4 +6593,52 @@ test "SkipDBM: rebuild replaces the record cache" {
     try std.testing.expectEqual(@as(usize, n - 500), walked);
     try std.testing.expectEqual(@as(usize, 0), out_of_order);
     try std.testing.expect(db.close(io).isOk());
+}
+
+test "SkipDBM: step units whose powers pass 2^63 work as in C++" {
+    // Record 0 has every level, so with step_unit 64 and max_level 14 its
+    // top level spans 64^14 = 2^84 records. Upstream C++ on 300 records for
+    // each tuning below: synchronize succeeds, every record reads back,
+    // GetByIndex(299) gives k000299, a cursor walks all 300 records and
+    // ShouldBeRebuilt answers true (the offset width is larger than the
+    // file needs).
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/big-step.tks", .{tmp_path});
+    defer alloc.free(path);
+    const n = 300;
+    for ([_][2]i32{ .{ 64, 14 }, .{ 64, 32 }, .{ 16, 32 }, .{ 2, 32 } }) |c| {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try fillRebuildFixture(&db, path, .{ .step_unit = c[0], .max_level = c[1] }, n);
+        const wrong = try countWrongFixtureReads(&db, n);
+        var key = std.ArrayList(u8).empty;
+        defer key.deinit(alloc);
+        const by_index = db.getByIndex(io, n - 1, &key, null);
+        var cur = try db.makeCursor(io);
+        defer cur.deinit(io);
+        var walked: usize = 0;
+        var st = cur.first(io);
+        var ck = std.ArrayList(u8).empty;
+        defer ck.deinit(alloc);
+        while (st.isOk()) : (st = cur.next(io)) {
+            ck.clearRetainingCapacity();
+            if (!cur.get(io, &ck, null).isOk()) break;
+            walked += 1;
+        }
+        var tobe = false;
+        try std.testing.expect(db.shouldBeRebuilt(&tobe).isOk());
+        std.debug.print("step {d} level {d}: wrong {d}, getByIndex {any} '{s}', walked {d}, shouldBeRebuilt {}\n", .{ c[0], c[1], wrong, by_index.code, key.items, walked, tobe });
+        try std.testing.expectEqual(@as(usize, 0), wrong);
+        try std.testing.expect(by_index.isOk());
+        try std.testing.expectEqualStrings("k000299", key.items);
+        try std.testing.expectEqual(@as(usize, n), walked);
+        try std.testing.expect(tobe);
+        try std.testing.expect(db.close(io).isOk());
+    }
 }
