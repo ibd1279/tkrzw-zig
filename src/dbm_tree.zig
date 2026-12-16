@@ -1864,6 +1864,14 @@ const TreeDBMImpl = struct {
 
     fn processFirstImpl(self: *TreeDBMImpl, io: std.Io, proc: anytype, writable: bool) Status {
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
+        // As C++: a writing call first runs the reorganisations queued by
+        // earlier writes, under the exclusive lock.
+        if (writable and self.reorg_ids.count() > 0) {
+            self.mutex.lockUncancelable(io);
+            const reorg_st = self.reorganizeTree(io);
+            self.mutex.unlock(io);
+            if (!reorg_st.isOk()) return reorg_st;
+        }
         self.mutex.lockSharedUncancelable(io);
         defer self.mutex.unlockShared(io);
         // As C++: a writing call needs a writable, healthy database.
@@ -1926,6 +1934,14 @@ const TreeDBMImpl = struct {
 
     fn processEachImpl(self: *TreeDBMImpl, io: std.Io, proc: anytype, writable: bool) Status {
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
+        // As C++: a writing call first runs the reorganisations queued by
+        // earlier writes, under the exclusive lock.
+        if (writable and self.reorg_ids.count() > 0) {
+            self.mutex.lockUncancelable(io);
+            const reorg_st = self.reorganizeTree(io);
+            self.mutex.unlock(io);
+            if (!reorg_st.isOk()) return reorg_st;
+        }
         self.mutex.lockSharedUncancelable(io);
         defer self.mutex.unlockShared(io);
         // As C++: a writing call needs a writable, healthy database.
