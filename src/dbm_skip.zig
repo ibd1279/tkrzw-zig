@@ -2502,8 +2502,13 @@ pub const ProcessorIncrement = struct {
     delta: i64,
     current_out: ?*i64,
     initial: i64,
+    result_buf: [8]u8 = @splat(0),
+    result_slice: []const u8 = &[_]u8{},
 
-    pub fn processFull(self: @This(), key: []const u8, value: []const u8) RecordAction {
+    // Pointer receiver: the encoded value is returned as a slice, so its
+    // buffer must outlive this call. It lives in the processor (as in HashDBM)
+    // and would be a copy's stack frame under a by-value receiver.
+    pub fn processFull(self: *ProcessorIncrement, key: []const u8, value: []const u8) RecordAction {
         _ = key;
         const current = @as(i64, @bitCast(str_util.strToIntBigEndian(value)));
         if (self.delta == lib_common.INT64MIN) {
@@ -2511,23 +2516,23 @@ pub const ProcessorIncrement = struct {
             return .noop;
         }
         const new_val = current +% self.delta;
-        var buf: [8]u8 = undefined;
-        const enc_val = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &buf);
+        const enc_val = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &self.result_buf);
+        self.result_slice = enc_val;
         if (self.current_out) |c| c.* = new_val;
-        return RecordAction{ .set = enc_val };
+        return RecordAction{ .set = self.result_slice };
     }
 
-    pub fn processEmpty(self: @This(), key: []const u8) RecordAction {
+    pub fn processEmpty(self: *ProcessorIncrement, key: []const u8) RecordAction {
         _ = key;
         if (self.delta == lib_common.INT64MIN) {
             if (self.current_out) |c| c.* = self.initial;
             return .noop;
         }
         const new_val = self.initial +% self.delta;
-        var buf: [8]u8 = undefined;
-        const enc_val = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &buf);
+        const enc_val = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &self.result_buf);
+        self.result_slice = enc_val;
         if (self.current_out) |c| c.* = new_val;
-        return RecordAction{ .set = enc_val };
+        return RecordAction{ .set = self.result_slice };
     }
 };
 
@@ -5624,4 +5629,41 @@ test "SkipDBM.Cursor: previous traversal" {
 
         _ = db.close(std.testing.io);
     }
+}
+
+/// The value an increment processor hands back is stored by the database
+/// after the processor call has returned, so it must point into the
+/// processor itself, never into the call's own stack frame.
+fn expectIncrementValueInProcessor(proc: *const ProcessorIncrement, value: []const u8) !void {
+    const lo = @intFromPtr(proc);
+    const hi = lo + @sizeOf(ProcessorIncrement);
+    const p = @intFromPtr(value.ptr);
+    try std.testing.expect(p >= lo and p + value.len <= hi);
+}
+
+test "SkipDBM.ProcessorIncrement: the set value outlives the processor call" {
+    var status = Status.init(.SUCCESS);
+    var current: i64 = undefined;
+    var proc = ProcessorIncrement{
+        .status = &status,
+        .delta = 3,
+        .current_out = &current,
+        .initial = 10,
+    };
+
+    // Fresh key: initial + delta.
+    const fresh = proc.processEmpty("counter");
+    try expectIncrementValueInProcessor(&proc, fresh.set);
+    try std.testing.expectEqual(@as(i64, 13), current);
+    const fresh_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(fresh.set)));
+    try std.testing.expectEqual(@as(i64, 13), fresh_stored);
+
+    // Existing key: current + delta.
+    var buf: [8]u8 = undefined;
+    const ten = str_util.intToStrBigEndian(10, 8, &buf);
+    const full = proc.processFull("counter", ten);
+    try expectIncrementValueInProcessor(&proc, full.set);
+    try std.testing.expectEqual(@as(i64, 13), current);
+    const full_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(full.set)));
+    try std.testing.expectEqual(@as(i64, 13), full_stored);
 }

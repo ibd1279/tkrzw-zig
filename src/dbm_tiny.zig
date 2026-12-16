@@ -360,6 +360,8 @@ pub const ProcessorIncrement = struct {
     current_out: ?*i64,
     initial: i64,
     allocator: std.mem.Allocator,
+    result_buf: [8]u8 = @splat(0),
+    result_slice: []const u8 = &[_]u8{},
 
     pub fn processFull(self: *ProcessorIncrement, key: []const u8, value: []const u8) RecordAction {
         _ = key;
@@ -369,10 +371,12 @@ pub const ProcessorIncrement = struct {
             return .noop;
         }
         const new_val = current +% self.delta;
-        var buf: [8]u8 = undefined;
-        const enc_key = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &buf);
+        // The encoded value is returned as a slice, so it must outlive this
+        // call: the buffer lives in the processor, as in HashDBM.
+        const enc = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &self.result_buf);
+        self.result_slice = enc;
         if (self.current_out) |c| c.* = new_val;
-        return RecordAction{ .set = enc_key };
+        return RecordAction{ .set = self.result_slice };
     }
 
     pub fn processEmpty(self: *ProcessorIncrement, key: []const u8) RecordAction {
@@ -382,10 +386,12 @@ pub const ProcessorIncrement = struct {
             return .noop;
         }
         const new_val = self.initial +% self.delta;
-        var buf: [8]u8 = undefined;
-        const enc_key = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &buf);
+        // The encoded value is returned as a slice, so it must outlive this
+        // call: the buffer lives in the processor, as in HashDBM.
+        const enc = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &self.result_buf);
+        self.result_slice = enc;
         if (self.current_out) |c| c.* = new_val;
-        return RecordAction{ .set = enc_key };
+        return RecordAction{ .set = self.result_slice };
     }
 };
 
@@ -3612,5 +3618,40 @@ test "TinyDBM.Iterator: iterateFrom and lifetime contract" {
     try std.testing.expect(key_copy.len > 0);
 }
 
+/// The value an increment processor hands back is stored by the database
+/// after the processor call has returned, so it must point into the
+/// processor itself, never into the call's own stack frame.
+fn expectIncrementValueInProcessor(proc: *const ProcessorIncrement, value: []const u8) !void {
+    const lo = @intFromPtr(proc);
+    const hi = lo + @sizeOf(ProcessorIncrement);
+    const p = @intFromPtr(value.ptr);
+    try std.testing.expect(p >= lo and p + value.len <= hi);
+}
 
+test "TinyDBM.ProcessorIncrement: the set value outlives the processor call" {
+    var status = Status.init(.SUCCESS);
+    var current: i64 = undefined;
+    var proc = ProcessorIncrement{
+        .status = &status,
+        .delta = 3,
+        .current_out = &current,
+        .initial = 10,
+        .allocator = std.testing.allocator,
+    };
 
+    // Fresh key: initial + delta.
+    const fresh = proc.processEmpty("counter");
+    try expectIncrementValueInProcessor(&proc, fresh.set);
+    try std.testing.expectEqual(@as(i64, 13), current);
+    const fresh_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(fresh.set)));
+    try std.testing.expectEqual(@as(i64, 13), fresh_stored);
+
+    // Existing key: current + delta.
+    var buf: [8]u8 = undefined;
+    const ten = str_util.intToStrBigEndian(10, 8, &buf);
+    const full = proc.processFull("counter", ten);
+    try expectIncrementValueInProcessor(&proc, full.set);
+    try std.testing.expectEqual(@as(i64, 13), current);
+    const full_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(full.set)));
+    try std.testing.expectEqual(@as(i64, 13), full_stored);
+}
