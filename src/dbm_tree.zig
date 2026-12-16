@@ -492,6 +492,18 @@ const ReorgQueue = struct {
     }
 };
 
+/// Test hook, null outside tests. divideNodes and mergeNodes release an inner
+/// page and go on using it, which is safe only while the exclusive lock keeps
+/// every page eviction out. Called with that lock held, right after such a
+/// release, so a test can park the reorganising thread there.
+pub var reorg_release_hook: ?*const fn (impl: *TreeDBMImpl) void = null;
+
+fn afterInnerReleaseInReorg(self: *TreeDBMImpl) void {
+    if (@import("builtin").is_test) {
+        if (reorg_release_hook) |hook| hook(self);
+    }
+}
+
 /// Test hook, null outside tests. Iterator moves call it with each leaf right
 /// before they read that leaf's records, so a test can check which locks are
 /// held at that point.
@@ -1408,6 +1420,7 @@ const TreeDBMImpl = struct {
             // addLinkToInnerNode dups the key; prop_key is still ours.
             try self.addLinkToInnerNode(parent, prop_key, child_id);
             self.releaseInnerNode( io,parent_id);
+            afterInnerReleaseInReorg(self);
 
             if (parent.links.items.len <= @as(usize, @intCast(self.max_branches))) break;
 
@@ -1597,6 +1610,7 @@ const TreeDBMImpl = struct {
                 self.joinNextLinkInInnerNode(parent, removed_leaf_id, sibling_id);
             }
         }
+        afterInnerReleaseInReorg(self);
 
         while (true) {
             const inner = self.loadInnerNode( io,inner_id, false) catch |err| {
@@ -5301,6 +5315,72 @@ test "TreeDBM: merging inner pages releases only page ids" {
     try testing.expect((try auditTree(&db)).isConsistent());
     try testing.expectEqual(@as(i64, n) - removed, db.countSimple());
     try testing.expect(db.close(io).isOk());
+}
+
+test "TreeDBM: a synchronizer waits for a running reorganisation" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "reorg-flush.tkt"), .{ .max_page_size = 512 });
+    defer db.deinit(io);
+
+    const Gate = struct {
+        var parked: std.atomic.Value(bool) = .init(false);
+        var go: std.atomic.Value(bool) = .init(false);
+        var hits: std.atomic.Value(usize) = .init(0);
+
+        /// Runs on the writer thread, inside the reorganisation.
+        fn hook(_: *TreeDBMImpl) void {
+            _ = hits.fetchAdd(1, .monotonic);
+            parked.store(true, .release);
+            while (!go.load(.acquire)) std.Thread.yield() catch {};
+        }
+    };
+    const Writer = struct {
+        db: *TreeDBM,
+        failures: usize = 0,
+        fn run(w: *@This()) void {
+            var kb: [16]u8 = undefined;
+            for (0..4000) |i| {
+                if (!w.db.set(std.testing.io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk()) w.failures += 1;
+            }
+        }
+    };
+    const Synchronizer = struct {
+        db: *TreeDBM,
+        done: std.atomic.Value(bool) = .init(false),
+        status: Status = undefined,
+        fn run(s: *@This()) void {
+            s.status = s.db.synchronize(std.testing.io, false);
+            s.done.store(true, .release);
+        }
+    };
+
+    reorg_release_hook = Gate.hook;
+    defer reorg_release_hook = null;
+    var writer = Writer{ .db = &db };
+    const writer_thread = try std.Thread.spawn(.{}, Writer.run, .{&writer});
+    // Wait for the writer to park inside its first reorganisation.
+    while (!Gate.parked.load(.acquire)) std.Thread.yield() catch {};
+
+    var sync = Synchronizer{ .db = &db };
+    const sync_thread = try std.Thread.spawn(.{}, Synchronizer.run, .{&sync});
+    // Whether the synchronizer thread is scheduled in this window is luck: if
+    // it is not, the test passes without having tested anything. It cannot
+    // fail spuriously.
+    io.sleep(std.Io.Duration.fromMilliseconds(200), .awake) catch {};
+    const synced_during_reorg = sync.done.load(.acquire);
+    Gate.go.store(true, .release);
+    writer_thread.join();
+    sync_thread.join();
+
+    try testing.expect(Gate.hits.load(.acquire) > 0);
+    try testing.expectEqual(@as(usize, 0), writer.failures);
+    try testing.expect(!synced_during_reorg);
+    try testing.expect(sync.status.isOk());
+    try testing.expect((try auditTree(&db)).isConsistent());
+    try testing.expectEqual(@as(i64, 4000), db.countSimple());
 }
 
 test "TreeDBM: processFirst over emptied leaves releases each page once" {
