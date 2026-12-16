@@ -2632,14 +2632,16 @@ pub const SkipDBM = struct {
 
         pub fn process(self: *Cursor, io: std.Io, comptime P: type, proc: *P, writable: bool) Status {
             if (self.impl.dbm) |dbm| {
+                // Each lock is held in the branch that calls process: a defer
+                // inside an if-block runs when that block ends, not at return.
                 if (writable) {
                     dbm.mutex.lockUncancelable(io);
                     defer dbm.mutex.unlock(io);
-                } else {
-                    dbm.mutex.lockSharedUncancelable(io);
-                    defer dbm.mutex.unlockShared(io);
+                    return self.impl.process(io, P, proc, true);
                 }
-                return self.impl.process( io,P, proc, writable);
+                dbm.mutex.lockSharedUncancelable(io);
+                defer dbm.mutex.unlockShared(io);
+                return self.impl.process(io, P, proc, false);
             }
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned cursor");
         }
@@ -5736,4 +5738,47 @@ test "SkipDBM: rebuild prepares the next write cycle under the database lock" {
     try std.testing.expect(Probe.calls >= 1);
     try std.testing.expectEqual(@as(usize, 0), Probe.unlocked);
     try std.testing.expect(db.close(io).isOk());
+}
+
+test "SkipDBM: Cursor.process holds the database lock while the processor runs" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf)];
+    const file_path = try std.fmt.allocPrint(alloc, "{s}/cursor-lock.tks", .{dir_path});
+    defer alloc.free(file_path);
+
+    {
+        var db = try openSkipDB(alloc, file_path);
+        try std.testing.expect(db.set(io, "k", "v", true, null).isOk());
+        try std.testing.expect(db.synchronize(io, false).isOk());
+        var cur = try db.makeCursor(io);
+        try std.testing.expect(cur.jump(io, "k").isOk());
+
+        // A held lock, shared or exclusive, refuses tryLock.
+        const Probe = struct {
+            lock: *std.Io.RwLock,
+            found_free: bool = false,
+            pub fn processFull(p: *@This(), _: []const u8, _: []const u8) RecordAction {
+                if (p.lock.tryLock(std.testing.io)) {
+                    p.found_free = true;
+                    p.lock.unlock(std.testing.io);
+                }
+                return .noop;
+            }
+            pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+                return .noop;
+            }
+        };
+        for ([_]bool{ true, false }) |writable| {
+            var probe = Probe{ .lock = &db.impl.mutex };
+            try std.testing.expect(cur.process(io, Probe, &probe, writable).isOk());
+            try std.testing.expect(!probe.found_free);
+        }
+        cur.deinit(io);
+        _ = db.close(io);
+        db.deinit(io);
+    }
 }
