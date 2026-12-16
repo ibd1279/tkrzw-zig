@@ -3217,6 +3217,12 @@ pub const SkipDBM = struct {
                 return rebuild_status;
             }
 
+            // Cursors hold offsets into the old file. C++ Rebuild clears their
+            // positions (CancelIterators), so a cursor reports NOT_FOUND until
+            // it is positioned again instead of reading the new file at an old
+            // offset.
+            cancelIteratorsImpl(self.impl);
+
             // Prepare storage for the next write cycle under the same lock, as
             // C++ Rebuild does: it replaces the sorter that writers append to.
             const prep_status = prepareStorageImpl(self.impl, io);
@@ -5988,4 +5994,49 @@ test "SkipDBM: rebuild with new tuning keeps the records not yet merged" {
     try std.testing.expectEqualSlices(usize, &.{ 0, 0 }, &wrong_after);
     try std.testing.expectEqualSlices(i64, &.{ n, n }, &count_reopened);
     try std.testing.expectEqualSlices(usize, &.{ 0, 0 }, &wrong_reopened);
+}
+
+test "SkipDBM: rebuild clears the position of open cursors" {
+    // Upstream C++ on this scenario: the cursor at k001000 reports
+    // NOT_FOUND_ERROR after RebuildAdvanced(offset_width 5, step_unit 2,
+    // max_level 12), and First then Get gives k000000.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/rebuild-cursor.tks", .{tmp_path});
+    defer alloc.free(path);
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, .{}).isOk());
+    var kb: [16]u8 = undefined;
+    var vb: [32]u8 = undefined;
+    for (0..2000) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+        const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+        try std.testing.expect(db.set(io, k, v, true, null).isOk());
+    }
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    var key = std.ArrayList(u8).empty;
+    defer key.deinit(alloc);
+    try std.testing.expect(cur.jump(io, "k001000").isOk());
+    // Precondition: the cursor is on a record before the rebuild.
+    try std.testing.expect(cur.get(io, &key, null).isOk());
+    try std.testing.expectEqualStrings("k001000", key.items);
+
+    try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, false, false).isOk());
+    key.clearRetainingCapacity();
+    const after = cur.get(io, &key, null);
+    std.debug.print("cursor after rebuild: {any} '{s}'\n", .{ after.code, key.items });
+    try std.testing.expectEqual(@as(@TypeOf(after.code), .NOT_FOUND_ERROR), after.code);
+    try std.testing.expect(cur.first(io).isOk());
+    key.clearRetainingCapacity();
+    try std.testing.expect(cur.get(io, &key, null).isOk());
+    try std.testing.expectEqualStrings("k000000", key.items);
+    try std.testing.expect(db.close(io).isOk());
 }
