@@ -1451,3 +1451,109 @@ test "PolyDBM.iterateFrom() ordered backend" {
     try std.testing.expectEqualSlices(u8, "ccc", second.?.key);
     try std.testing.expect(try iter.next(io) == null);
 }
+
+/// The visited records of a PolyIterator as "key=value", sorted.
+fn polyIterSorted(alloc: std.mem.Allocator, io: Io, db: *PolyDBM) !std.ArrayList([]u8) {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |r| alloc.free(r);
+        out.deinit(alloc);
+    }
+    var iter = try db.iterate(alloc, io);
+    defer iter.deinit(io);
+    while (try iter.next(io)) |entry| {
+        const rec = try std.fmt.allocPrint(alloc, "{s}={s}", .{ entry.key, entry.value });
+        errdefer alloc.free(rec);
+        try out.append(alloc, rec);
+    }
+    std.mem.sort([]u8, out.items, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    return out;
+}
+
+fn expectPolyRecords(alloc: std.mem.Allocator, io: Io, db: *PolyDBM, want: []const []const u8) !void {
+    var got = try polyIterSorted(alloc, io, db);
+    defer {
+        for (got.items) |r| alloc.free(r);
+        got.deinit(alloc);
+    }
+    try std.testing.expectEqual(want.len, got.items.len);
+    for (want, got.items) |w, g| try std.testing.expectEqualStrings(w, g);
+}
+
+test "PolyDBM over HashDBM: forwarded operations survive close and reopen" {
+    // The production path. Default tuning except 16 buckets, which keeps
+    // rebuild cheap (#17). Every expected value is what upstream C++
+    // PolyDBM::OpenAdvanced("p.tkh", {num_buckets: 16, file: StdFile})
+    // returns for the same calls (scratch/tq-tiny-shard-poly/oracle.cc).
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try polyTestPath(alloc, io, tmp, "p.tkh");
+    defer alloc.free(db_path);
+
+    {
+        var db = try PolyDBM.open(db_path, .{ .writable = true, .num_buckets = 16 }, io, alloc);
+        defer db.deinit(io);
+        try std.testing.expectEqual(BackendType.hash, db.getBackendType());
+
+        for ([_][]const u8{ "a", "b", "c", "d" }) |k| {
+            const v = try std.fmt.allocPrint(alloc, "v-{s}", .{k});
+            defer alloc.free(v);
+            try std.testing.expectEqual(Code.SUCCESS, db.set(io, k, v, false).code);
+        }
+        try std.testing.expectEqual(Code.DUPLICATION_ERROR, db.set(io, "a", "x", false).code);
+        try std.testing.expectEqual(Code.SUCCESS, db.remove(io, "b").code);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.remove(io, "zz").code);
+        try std.testing.expectEqual(@as(i64, 3), db.count(io));
+        const got_a = try db.get(alloc, io, "a");
+        defer alloc.free(got_a);
+        try std.testing.expectEqualStrings("v-a", got_a);
+        try std.testing.expectError(PolyError.NotFound, db.get(alloc, io, "b"));
+        try expectPolyRecords(alloc, io, &db, &.{ "a=v-a", "c=v-c", "d=v-d" });
+
+        // The file header holds the record count of the last open or
+        // synchronize: 0, then 3.
+        try std.testing.expectEqual(@as(i64, 0), try hashHeaderNumRecords(io, tmp, "p.tkh"));
+        try std.testing.expect(db.synchronize(io, false).isOk());
+        try std.testing.expectEqual(@as(i64, 3), try hashHeaderNumRecords(io, tmp, "p.tkh"));
+
+        // Dead space from four removed 200-byte records; rebuild drops it.
+        // Upstream C++: 5024 bytes before the rebuild, 4144 after.
+        const big: [200]u8 = @splat('x');
+        var key_buf: [8]u8 = undefined;
+        for (0..4) |i| try std.testing.expect(db.set(io, try std.fmt.bufPrint(&key_buf, "big{d}", .{i}), &big, false).isOk());
+        for (0..4) |i| try std.testing.expect(db.remove(io, try std.fmt.bufPrint(&key_buf, "big{d}", .{i})).isOk());
+        try std.testing.expectEqual(@as(i64, 5024), db.getFileSize());
+        try std.testing.expect(db.rebuild(io).isOk());
+        try std.testing.expectEqual(@as(i64, 4144), db.getFileSize());
+        try std.testing.expectEqual(@as(i64, 3), db.count(io));
+
+        try std.testing.expect(db.close(io).isOk());
+    }
+
+    // Reopen read-only with default options; the extension picks HashDBM.
+    var db = try PolyDBM.open(db_path, .{ .writable = false }, io, alloc);
+    defer db.deinit(io);
+    try std.testing.expectEqual(BackendType.hash, db.getBackendType());
+    try std.testing.expectEqual(@as(i64, 3), db.count(io));
+    const got_c = try db.get(alloc, io, "c");
+    defer alloc.free(got_c);
+    try std.testing.expectEqualStrings("v-c", got_c);
+    try std.testing.expectError(PolyError.NotFound, db.get(alloc, io, "b"));
+    try expectPolyRecords(alloc, io, &db, &.{ "a=v-a", "c=v-c", "d=v-d" });
+    try std.testing.expect(db.close(io).isOk());
+}
+
+/// The record count a HashDBM file header holds (big-endian, offset 24), as
+/// last written by open, synchronize or close.
+fn hashHeaderNumRecords(io: Io, tmp: anytype, name: []const u8) !i64 {
+    const data = try tmp.dir.readFileAlloc(io, name, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(data);
+    try std.testing.expect(data.len >= 32);
+    return std.mem.readInt(i64, data[24..32], .big);
+}
