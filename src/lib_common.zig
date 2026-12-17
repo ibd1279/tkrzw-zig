@@ -377,6 +377,16 @@ test "signedBigEndianKeyComparator: width-sensitive sign extension" {
     try std.testing.expectEqual(std.math.Order.lt, signedBigEndianKeyComparator("\xFF\xFF\xFF\xFF", "\x00\x00\x00\x01"));
     // 8-byte: equal
     try std.testing.expectEqual(std.math.Order.eq, signedBigEndianKeyComparator("\x00\x00\x00\x00\x00\x00\x00\x01", "\x00\x00\x00\x00\x00\x00\x00\x01"));
+    // Upstream SignedBigEndianKeyComparator (oracle.cc) gives -1, -1, +1, -1
+    // for the four cases below.
+    // 1-byte: 0x80 (-128) < 0x7F (+127).
+    try std.testing.expectEqual(std.math.Order.lt, signedBigEndianKeyComparator("\x80", "\x7F"));
+    // 8-byte: all ones is -1, less than +1.
+    try std.testing.expectEqual(std.math.Order.lt, signedBigEndianKeyComparator("\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF", "\x00\x00\x00\x00\x00\x00\x00\x01"));
+    // 3-byte: no sign extension for widths other than 1, 2, 4.
+    try std.testing.expectEqual(std.math.Order.gt, signedBigEndianKeyComparator("\xFF\xFF\xFF", "\x00\x00\x01"));
+    // Mixed widths: each key is extended by its own width.
+    try std.testing.expectEqual(std.math.Order.lt, signedBigEndianKeyComparator("\xFF", "\x00\x01"));
 }
 
 test "floatBigEndianKeyComparator: NaN ordering" {
@@ -393,6 +403,33 @@ test "floatBigEndianKeyComparator: NaN ordering" {
     try std.testing.expectEqual(std.math.Order.lt, floatBigEndianKeyComparator(&nan_buf, &one_buf));
     // 1.0 > NaN
     try std.testing.expectEqual(std.math.Order.gt, floatBigEndianKeyComparator(&one_buf, &nan_buf));
+}
+
+/// Big-endian bytes of an f64, the 8-byte key layout of FloatBigEndian.
+fn floatKey(v: f64) [8]u8 {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, @bitCast(v), .big);
+    return buf;
+}
+
+test "floatBigEndianKeyComparator: numeric order of 8-byte keys" {
+    // 8-byte keys only: 4-byte and short keys are #18. Upstream
+    // FloatBigEndianKeyComparator (oracle.cc) gives -1, -1, -1, -1, 0, +1, -1.
+    const inf = std.math.inf(f64);
+    const cases = [_]struct { a: f64, b: f64, want: std.math.Order }{
+        .{ .a = -2.0, .b = -1.0, .want = .lt },
+        .{ .a = -1.0, .b = 1.0, .want = .lt },
+        .{ .a = -inf, .b = -1e300, .want = .lt },
+        .{ .a = 1e300, .b = inf, .want = .lt },
+        .{ .a = 0.0, .b = -0.0, .want = .eq },
+        .{ .a = 0.5, .b = 0.25, .want = .gt },
+        .{ .a = std.math.nan(f64), .b = -inf, .want = .lt },
+    };
+    for (cases) |c| {
+        const ka = floatKey(c.a);
+        const kb = floatKey(c.b);
+        try std.testing.expectEqual(c.want, floatBigEndianKeyComparator(&ka, &kb));
+    }
 }
 
 test "mergeFrom only updates SUCCESS with non-SUCCESS" {
