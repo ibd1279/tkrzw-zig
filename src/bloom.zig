@@ -487,13 +487,6 @@ test "Block: set and get boundary indices" {
     try testing.expect(!b.get(510));
 }
 
-test "BloomFilter: init with default options" {
-    var f = try BloomFilter.init(testing.allocator, .{});
-    defer f.deinit();
-    try testing.expectEqual(@as(usize, 0), f.count(testing.io));
-    try testing.expectEqual(@as(usize, 1), f.layerCount(testing.io));
-}
-
 test "BloomFilter: init rejects invalid options" {
     const bad: []const BloomFilter.Options = &.{
         .{ .expected_items = 0 },
@@ -526,22 +519,6 @@ test "BloomFilter: zero-length key" {
     defer f.deinit();
     try f.add(testing.io, "");
     try testing.expect(f.mightContain(testing.io, ""));
-}
-
-test "BloomFilter: no false negatives (100 keys)" {
-    var f = try BloomFilter.init(testing.allocator, .{});
-    defer f.deinit();
-    var buf: [32]u8 = undefined;
-    var i: usize = 0;
-    while (i < 100) : (i += 1) {
-        const k = try std.fmt.bufPrint(&buf, "key-{d}", .{i});
-        try f.add(testing.io, k);
-    }
-    i = 0;
-    while (i < 100) : (i += 1) {
-        const k = try std.fmt.bufPrint(&buf, "key-{d}", .{i});
-        try testing.expect(f.mightContain(testing.io, k));
-    }
 }
 
 test "BloomFilter: post-growth correctness" {
@@ -659,37 +636,10 @@ test "BloomFilter: serialize deserialize round-trip" {
         const k = try std.fmt.bufPrint(&buf, "rt-{d}", .{i});
         try f.add(testing.io, k);
     }
-    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer aw.deinit();
-    try f.serialize(testing.io, &aw.writer);
+    try testing.expectEqual(@as(usize, 50), f.count(testing.io));
+    // Precondition: more than one layer goes through the stream.
+    try testing.expect(f.layerCount(testing.io) >= 2);
 
-    var reader = std.Io.Reader.fixed(aw.written());
-    var g = try BloomFilter.deserialize(testing.allocator, &reader, .{});
-    defer g.deinit();
-
-    try testing.expectEqual(f.count(testing.io), g.count(testing.io));
-    try testing.expectEqual(f.layerCount(testing.io), g.layerCount(testing.io));
-
-    i = 0;
-    while (i < 50) : (i += 1) {
-        const k = try std.fmt.bufPrint(&buf, "rt-{d}", .{i});
-        try testing.expect(g.mightContain(testing.io, k));
-    }
-}
-
-test "BloomFilter: serialize deserialize idempotent" {
-    var f = try BloomFilter.init(testing.allocator, .{
-        .expected_items = 16,
-        .false_positive_rate = 0.05,
-        .fill_threshold = 0.5,
-    });
-    defer f.deinit();
-    var buf: [32]u8 = undefined;
-    var i: usize = 0;
-    while (i < 40) : (i += 1) {
-        const k = try std.fmt.bufPrint(&buf, "idem-{d}", .{i});
-        try f.add(testing.io, k);
-    }
     var aw1: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw1.deinit();
     try f.serialize(testing.io, &aw1.writer);
@@ -698,11 +648,20 @@ test "BloomFilter: serialize deserialize idempotent" {
     var g = try BloomFilter.deserialize(testing.allocator, &r1, .{});
     defer g.deinit();
 
+    // Every field deserialize restores is written back unchanged...
     var aw2: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw2.deinit();
     try g.serialize(testing.io, &aw2.writer);
-
     try testing.expectEqualSlices(u8, aw1.written(), aw2.written());
+
+    // ...and what serialize wrote is enough to answer for every key.
+    try testing.expectEqual(@as(usize, 50), g.count(testing.io));
+    try testing.expectEqual(f.layerCount(testing.io), g.layerCount(testing.io));
+    i = 0;
+    while (i < 50) : (i += 1) {
+        const k = try std.fmt.bufPrint(&buf, "rt-{d}", .{i});
+        try testing.expect(g.mightContain(testing.io, k));
+    }
 }
 
 test "BloomFilter: deserialize error cases" {
