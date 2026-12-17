@@ -2988,145 +2988,106 @@ test "CacheDBM.processMulti with writable removes records" {
     try std.testing.expectEqual(@as(i64, 0), db.countSimple(std.testing.io));
 }
 
-// Mock UpdateLogger for testing
-const MockLoggerCtx = struct {
-    writeSet_count: i32 = 0,
-    writeRemove_count: i32 = 0,
-    writeClear_count: i32 = 0,
+/// Update logger for tests: records every call as one line of text.
+const RecordingLogger = struct {
+    alloc: std.mem.Allocator,
+    log: std.ArrayList(u8) = .empty,
+
+    const vtable: UpdateLogger.VTable = .{
+        .writeSet = writeSet,
+        .writeRemove = writeRemove,
+        .writeClear = writeClear,
+        .synchronize = synchronize,
+    };
+
+    fn logger(self: *RecordingLogger) UpdateLogger {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    fn deinit(self: *RecordingLogger) void {
+        self.log.deinit(self.alloc);
+    }
+
+    fn add(ctx: *anyopaque, comptime fmt: []const u8, args: anytype) Status {
+        const self: *RecordingLogger = @ptrCast(@alignCast(ctx));
+        self.log.print(self.alloc, fmt ++ "\n", args) catch return Status.init(.SYSTEM_ERROR);
+        return Status.init(.SUCCESS);
+    }
+
+    fn writeSet(ctx: *anyopaque, key: []const u8, value: []const u8) Status {
+        return add(ctx, "set {s} {s}", .{ key, value });
+    }
+
+    fn writeRemove(ctx: *anyopaque, key: []const u8) Status {
+        return add(ctx, "remove {s}", .{key});
+    }
+
+    fn writeClear(ctx: *anyopaque) Status {
+        return add(ctx, "clear", .{});
+    }
+
+    fn synchronize(ctx: *anyopaque, hard: bool) Status {
+        return add(ctx, "synchronize {s}", .{if (hard) "hard" else "soft"});
+    }
 };
 
-fn mockWriteSet(ctx: *anyopaque, _: []const u8, _: []const u8) Status {
-    var mock: *MockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeSet_count += 1;
-    return Status.init(.SUCCESS);
-}
-
-fn mockWriteRemove(ctx: *anyopaque, _: []const u8) Status {
-    var mock: *MockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeRemove_count += 1;
-    return Status.init(.SUCCESS);
-}
-
-fn mockWriteClear(ctx: *anyopaque) Status {
-    var mock: *MockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeClear_count += 1;
-    return Status.init(.SUCCESS);
-}
-
-fn mockSynchronize(ctx: *anyopaque, _hard: bool) Status {
-    _ = ctx;
-    _ = _hard;
-    return Status.init(.SUCCESS);
-}
-
-test "CacheDBM.updateLogger fires writeSet callback" {
+test "CacheDBM.updateLogger sees every update, as upstream logs it" {
+    // Upstream C++ logs exactly these calls for the same operations
+    // (scratch/tq-baby-cache/oracle.cc): nothing for the refused set and the
+    // missing remove, the whole new value for an append.
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
     var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
-    defer db.deinit(std.testing.io);
+    defer db.deinit(io);
+    var rec = RecordingLogger{ .alloc = alloc };
+    defer rec.deinit();
+    var ul = rec.logger();
+    db.setUpdateLogger(io, &ul);
+    try std.testing.expect(db.getUpdateLogger(io) == &ul);
 
-    var mock_ctx: MockLoggerCtx = .{};
-    var mock_logger: UpdateLogger = .{
-        .ctx = @ptrCast(@alignCast(&mock_ctx)),
-        .vtable = &.{
-            .writeSet = mockWriteSet,
-            .writeRemove = mockWriteRemove,
-            .writeClear = mockWriteClear,
-        },
-    };
-
-    db.setUpdateLogger(std.testing.io, &mock_logger);
-
-    // Initial state: no calls
-    try std.testing.expectEqual(@as(i32, 0), mock_ctx.writeSet_count);
-
-    // Set a key - should fire writeSet
-    _ = db.set(std.testing.io, "key1", "value1", true, null);
-    try std.testing.expect(mock_ctx.writeSet_count > 0);
-
-    const set_count = mock_ctx.writeSet_count;
-    _ = db.set(std.testing.io, "key1", "modified", true, null);
-    try std.testing.expect(mock_ctx.writeSet_count > set_count);
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.set(io, "b", "2", true, null).isOk());
+    try std.testing.expect(db.set(io, "a", "3", true, null).isOk());
+    try std.testing.expectEqual(Code.DUPLICATION_ERROR, db.set(io, "a", "4", false, null).code);
+    try std.testing.expect(db.remove(io, "b").isOk());
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.remove(io, "b").code);
+    try std.testing.expect(db.append(io, "a", "x", ":").isOk());
+    try std.testing.expect(db.append(io, "c", "y", ":").isOk());
+    try std.testing.expect(db.clear(io).isOk());
+    try std.testing.expectEqual(@as(i64, 0), db.countSimple(io));
+    try std.testing.expectEqualStrings(
+        "set a 1\nset b 2\nset a 3\nremove b\nset a 3:x\nset c y\nclear\n",
+        rec.log.items,
+    );
 }
 
-test "CacheDBM.updateLogger fires writeRemove callback" {
+test "CacheDBM.updateLogger is synchronized with the database" {
+    // On an opened writable database, synchronize passes its hard flag to
+    // the logger: upstream C++ logs "synchronize soft" then "synchronize
+    // hard" (scratch/tq-baby-cache/oracle.cc).
     const alloc = std.testing.allocator;
-    var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
-    defer db.deinit(std.testing.io);
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, ".", &dir_buf)];
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/sync.flat", .{dir});
 
-    var mock_ctx: MockLoggerCtx = .{};
-    var mock_logger: UpdateLogger = .{
-        .ctx = @ptrCast(@alignCast(&mock_ctx)),
-        .vtable = &.{
-            .writeSet = mockWriteSet,
-            .writeRemove = mockWriteRemove,
-            .writeClear = mockWriteClear,
-        },
-    };
+    const std_file = try file_mod.StdFile.create(alloc);
+    var db = try CacheDBM.init(std_file.asFile(), 1024, 1024 * 1024, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, path, true, .{}).isOk());
+    var rec = RecordingLogger{ .alloc = alloc };
+    defer rec.deinit();
+    var ul = rec.logger();
+    db.setUpdateLogger(io, &ul);
 
-    db.setUpdateLogger(std.testing.io, &mock_logger);
-
-    _ = db.set(std.testing.io, "key1", "value1", true, null);
-    try std.testing.expectEqual(@as(i32, 0), mock_ctx.writeRemove_count);
-
-    // Remove the key - should fire writeRemove
-    _ = db.remove(std.testing.io, "key1");
-    try std.testing.expect(mock_ctx.writeRemove_count > 0);
-}
-
-test "CacheDBM.updateLogger fires writeClear callback" {
-    const alloc = std.testing.allocator;
-    var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
-    defer db.deinit(std.testing.io);
-
-    var mock_ctx: MockLoggerCtx = .{};
-    var mock_logger: UpdateLogger = .{
-        .ctx = @ptrCast(@alignCast(&mock_ctx)),
-        .vtable = &.{
-            .writeSet = mockWriteSet,
-            .writeRemove = mockWriteRemove,
-            .writeClear = mockWriteClear,
-        },
-    };
-
-    db.setUpdateLogger(std.testing.io, &mock_logger);
-
-    // Add some records
-    _ = db.set(std.testing.io, "key1", "value1", true, null);
-    _ = db.set(std.testing.io, "key2", "value2", true, null);
-    try std.testing.expectEqual(@as(i64, 2), db.countSimple(std.testing.io));
-
-    const initial_clear_count = mock_ctx.writeClear_count;
-
-    // Clear all records - should fire writeClear
-    _ = db.clear(std.testing.io);
-    try std.testing.expect(mock_ctx.writeClear_count > initial_clear_count);
-    try std.testing.expectEqual(@as(i64, 0), db.countSimple(std.testing.io));
-}
-
-test "CacheDBM.updateLogger synchronize callback exists" {
-    const alloc = std.testing.allocator;
-    var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
-    defer db.deinit(std.testing.io);
-
-    var mock_ctx: MockLoggerCtx = .{};
-    var mock_logger: UpdateLogger = .{
-        .ctx = @ptrCast(@alignCast(&mock_ctx)),
-        .vtable = &.{
-            .writeSet = mockWriteSet,
-            .writeRemove = mockWriteRemove,
-            .writeClear = mockWriteClear,
-            .synchronize = mockSynchronize,
-        },
-    };
-
-    db.setUpdateLogger(std.testing.io, &mock_logger);
-
-    _ = db.set(std.testing.io, "key1", "value1", true, null);
-
-    // Synchronize can be called; result depends on file implementation
-    // NullFile returns NOT_IMPLEMENTED_ERROR, so we just verify it doesn't crash
-    const sync_status = db.synchronize(std.testing.io, false);
-    _ = sync_status;
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    try std.testing.expect(db.synchronize(io, true).isOk());
+    try std.testing.expectEqualStrings("set a 1\nsynchronize soft\nsynchronize hard\n", rec.log.items);
+    try std.testing.expect(db.close(io).isOk());
 }
 
 test "CacheDBM.compareExchange: match and exchange" {
