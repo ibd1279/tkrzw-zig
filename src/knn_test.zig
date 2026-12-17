@@ -433,7 +433,7 @@ test "SkipDBM preserves write order for overwrites and tombstones within and acr
         try testing.expectEqual(tkrzw.Code.SUCCESS, db.remove(io, "k_revive").code);
         try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, "k_revive", b4, true).code);
 
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.synchronize(io, false).code);
+        try testing.expectEqual(tkrzw.Code.SUCCESS, db.backend.skip.synchronizeAdvanced(io, false, tkrzw.dbm_skip.reduceToLast).code);
 
         {
             var knn = try tkrzw.searchSimilar(&db, io, alloc, &[_]f32{1.0}, 10, .dot, .{ .strict = true });
@@ -460,7 +460,7 @@ test "SkipDBM preserves write order for overwrites and tombstones within and acr
         try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, "k_over", b2, true).code);
         try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, "k_over", b5, true).code);
         try testing.expectEqual(tkrzw.Code.SUCCESS, db.remove(io, "k_revive").code);
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.synchronize(io, false).code);
+        try testing.expectEqual(tkrzw.Code.SUCCESS, db.backend.skip.synchronizeAdvanced(io, false, tkrzw.dbm_skip.reduceToLast).code);
 
         {
             var knn = try tkrzw.searchSimilar(&db, io, alloc, &[_]f32{1.0}, 10, .dot, .{ .strict = true });
@@ -472,7 +472,7 @@ test "SkipDBM preserves write order for overwrites and tombstones within and acr
 
         // 3. Re-add a key deleted in an earlier batch.
         try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, "k_revive", b2, true).code);
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.synchronize(io, false).code);
+        try testing.expectEqual(tkrzw.Code.SUCCESS, db.backend.skip.synchronizeAdvanced(io, false, tkrzw.dbm_skip.reduceToLast).code);
         {
             var e2 = try tkrzw.findByVector(&db, io, alloc, &[_]f32{2.0});
             defer e2.deinit(alloc);
@@ -499,7 +499,7 @@ test "SkipDBM preserves write order for overwrites and tombstones within and acr
             defer alloc.free(val);
             try testing.expectEqual(tkrzw.Code.SUCCESS, sdb.set(io, "same_key", val, true, null).code);
         }
-        try testing.expectEqual(tkrzw.Code.SUCCESS, sdb.synchronize(io, false).code);
+        try testing.expectEqual(tkrzw.Code.SUCCESS, sdb.synchronizeAdvanced(io, false, tkrzw.dbm_skip.reduceToLast).code);
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(alloc);
@@ -1139,7 +1139,7 @@ test "SkipDBM concurrent writers serialize cleanly with synchronize and KNN scan
     }
 
     for (0..8) |_| {
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.synchronize(io, false).code);
+        try testing.expectEqual(tkrzw.Code.SUCCESS, db.backend.skip.synchronizeAdvanced(io, false, tkrzw.dbm_skip.reduceToLast).code);
         var knn = try tkrzw.searchSimilar(&db, io, alloc, &[_]f32{ 1.0, 0.0 }, 5, .cosine, .{ .strict = true });
         knn.deinit(alloc);
         var exact = try tkrzw.findByVector(&db, io, alloc, &[_]f32{ 1.0, 0.0 });
