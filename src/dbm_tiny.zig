@@ -447,6 +447,20 @@ const TinyDBMIteratorImpl = struct {
 // TinyDBMImpl
 // ---------------------------------------------------------------------------
 
+/// Test hook, null outside tests. processImpl and appendImpl call it with the
+/// key's bucket index right before they read that bucket's chain, on the
+/// calling thread and with whatever locks the caller took still held, so a
+/// test can tryLock the database lock (impl.mutex) and the key's record lock
+/// (impl.record_mutex.slots[bucket_index mod slots.len]) to see how they are
+/// held. A hook must release anything it acquires.
+var record_access_hook: ?*const fn (impl: *TinyDBMImpl, bucket_index: i64) void = null;
+
+fn beforeRecordAccess(impl: *TinyDBMImpl, bucket_index: i64) void {
+    if (@import("builtin").is_test) {
+        if (record_access_hook) |hook| hook(impl, bucket_index);
+    }
+}
+
 const TinyDBMImpl = struct {
     allocator: std.mem.Allocator,
     iterators: std.ArrayList(*TinyDBMIteratorImpl),
@@ -652,6 +666,7 @@ const TinyDBMImpl = struct {
         bucket_index: i64,
         writable: bool,
     ) !void {
+        beforeRecordAccess(self, bucket_index);
         const bidx: usize = @intCast(bucket_index);
         const top: ?[*]u8 = self.buckets[bidx];
         var parent: ?[*]u8 = null;
@@ -738,6 +753,7 @@ const TinyDBMImpl = struct {
         value: []const u8,
         delim: []const u8,
     ) !void {
+        beforeRecordAccess(self, bucket_index);
         const bidx: usize = @intCast(bucket_index);
         const top: ?[*]u8 = self.buckets[bidx];
         var parent: ?[*]u8 = null;
@@ -3087,61 +3103,72 @@ test "shouldBeRebuilt: true when records exceed buckets" {
     try std.testing.expect(db.shouldBeRebuiltSimple());
 }
 
-test "concurrent access: parallel set/get/remove" {
-    // Use a thread-safe allocator — std.testing.allocator is not.
-    var gpa: std.heap.DebugAllocator(.{ .thread_safe = true }) = .{};
-    defer std.debug.assert(gpa.deinit() == .ok);
-    const alloc = gpa.allocator();
+test "get, set, remove and append hold the key's record lock while they read its bucket" {
+    // Upstream TinyDBMImpl::Process and Append take the database mutex shared
+    // and ScopedHashLock(record_mutex_, key, writable): shared for a read,
+    // exclusive for a write. A hook runs where the bucket is read and tries
+    // both locks from the same thread: the record slot must refuse an
+    // exclusive try (held), and refuse a shared try exactly when the call
+    // writes; the database lock must take a shared try and refuse an
+    // exclusive one. Single-threaded, no waiting.
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var db = try makeInMemoryDB(alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.set(io, "k", "v", false, null).isOk());
 
-    const std_file = try file_mod.StdFile.create(alloc);
-    var db = try TinyDBM.init(std_file.asFile(), 0, alloc);
-    defer db.deinit(std.testing.io);
-
-    const NUM_THREADS = 4;
-    const OPS_PER_THREAD: usize = 50;
-
-    const Worker = struct {
-        db: *TinyDBM,
-        thread_id: usize,
-        alloc: std.mem.Allocator,
-
-        fn run(self: @This()) void {
-            var key_buf: [32]u8 = undefined;
-            var val_buf: [32]u8 = undefined;
-            // Set OPS_PER_THREAD unique keys for this thread.
-            for (0..OPS_PER_THREAD) |i| {
-                const k = std.fmt.bufPrint(&key_buf, "t{d}k{d}", .{ self.thread_id, i }) catch continue;
-                const v = std.fmt.bufPrint(&val_buf, "t{d}v{d}", .{ self.thread_id, i }) catch continue;
-                _ = self.db.set(std.testing.io, k, v, true, null);
+    const Probe = struct {
+        var calls: usize = 0;
+        var slot_free: usize = 0; // exclusive try succeeded: no record lock
+        var slot_exclusive: usize = 0; // shared try failed: held exclusively
+        var db_lock_wrong: usize = 0; // database lock not held shared
+        fn check(impl: *TinyDBMImpl, bucket_index: i64) void {
+            calls += 1;
+            const slots = impl.record_mutex.slots;
+            const slot = &slots[@intCast(@mod(bucket_index, @as(i64, @intCast(slots.len))))];
+            if (slot.tryLock()) {
+                slot_free += 1;
+                slot.unlock();
+            } else if (slot.tryLockShared()) {
+                slot.unlockShared();
+            } else {
+                slot_exclusive += 1;
             }
-            // Read back all keys (ignore result — just exercise the read path).
-            for (0..OPS_PER_THREAD) |i| {
-                const k = std.fmt.bufPrint(&key_buf, "t{d}k{d}", .{ self.thread_id, i }) catch continue;
-                _ = self.db.get(std.testing.io, k, null);
-            }
-            // Remove the first half.
-            for (0..OPS_PER_THREAD / 2) |i| {
-                const k = std.fmt.bufPrint(&key_buf, "t{d}k{d}", .{ self.thread_id, i }) catch continue;
-                _ = self.db.remove(std.testing.io, k);
+            const tio = std.testing.io;
+            if (impl.mutex.tryLock(tio)) {
+                db_lock_wrong += 1;
+                impl.mutex.unlock(tio);
+            } else if (impl.mutex.tryLockShared(tio)) {
+                impl.mutex.unlockShared(tio);
+            } else {
+                db_lock_wrong += 1;
             }
         }
     };
-
-    var threads: [NUM_THREADS]std.Thread = undefined;
-    for (0..NUM_THREADS) |i| {
-        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{Worker{
-            .db = &db,
-            .thread_id = i,
-            .alloc = alloc,
-        }});
+    const Op = enum { get, set, remove, append };
+    var got: [4][4]usize = undefined;
+    inline for (comptime std.enums.values(Op), 0..) |op, i| {
+        Probe.calls = 0;
+        Probe.slot_free = 0;
+        Probe.slot_exclusive = 0;
+        Probe.db_lock_wrong = 0;
+        record_access_hook = &Probe.check;
+        const st = switch (op) {
+            .get => db.get(io, "k", null),
+            .set => db.set(io, "k", "w", true, null),
+            .remove => db.remove(io, "k"),
+            .append => db.append(io, "k", "x", ""),
+        };
+        record_access_hook = null;
+        try std.testing.expect(st.isOk());
+        got[i] = .{ Probe.calls, Probe.slot_free, Probe.slot_exclusive, Probe.db_lock_wrong };
     }
-    for (&threads) |*t| t.join();
-
-    // Each thread inserted OPS_PER_THREAD and removed OPS_PER_THREAD/2.
-    try std.testing.expectEqual(
-        @as(i64, (OPS_PER_THREAD - OPS_PER_THREAD / 2) * NUM_THREADS),
-        db.countSimple(),
-    );
+    // calls, unlocked record slot, exclusive record slot, wrong database lock
+    const want = [4][4]usize{ .{ 1, 0, 0, 0 }, .{ 1, 0, 1, 0 }, .{ 1, 0, 1, 0 }, .{ 1, 0, 1, 0 } };
+    for (std.enums.values(Op), want, got) |op, w, g| {
+        if (!std.mem.eql(usize, &w, &g)) std.debug.print("{s}: calls {d}, record slot unlocked {d}, exclusive {d}, database lock wrong {d}\n", .{ @tagName(op), g[0], g[1], g[2], g[3] });
+    }
+    for (want, got) |w, g| try std.testing.expectEqualSlices(usize, &w, &g);
 }
 
 test "TinyDBM.Cursor.last returns NOT_IMPLEMENTED_ERROR" {
