@@ -4333,7 +4333,7 @@ test "BabyDBM.Iterator: Zig-style iterate() from beginning" {
     try std.testing.expectEqual(@as(usize, 3), count);
 }
 
-test "BabyDBM.Iterator: Zig-style iterateFrom(std.testing.io) with lifetime contract" {
+test "BabyDBM.Iterator: iterateFrom starts at the key and ends with null" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
     var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
@@ -4351,17 +4351,10 @@ test "BabyDBM.Iterator: Zig-style iterateFrom(std.testing.io) with lifetime cont
     try std.testing.expectEqualSlices(u8, "bbb", first.?.key);
     try std.testing.expectEqualSlices(u8, "v2", first.?.value);
 
-    // Copy the key before calling next() — demonstrates lifetime contract.
-    const key_copy = try alloc.dupe(u8, first.?.key);
-    defer alloc.free(key_copy);
-
-    // Second next() — first.?.key is now invalid, key_copy is safe.
     const second = try iter.next(std.testing.io);
     try std.testing.expect(second != null);
     try std.testing.expectEqualSlices(u8, "ccc", second.?.key);
-
-    // Verify key_copy still holds the original value.
-    try std.testing.expectEqualSlices(u8, "bbb", key_copy);
+    try std.testing.expectEqualSlices(u8, "v3", second.?.value);
 
     // Exhaust the iterator.
     const third = try iter.next(std.testing.io);
@@ -4370,55 +4363,6 @@ test "BabyDBM.Iterator: Zig-style iterateFrom(std.testing.io) with lifetime cont
     // Another call still returns null.
     const fourth = try iter.next(std.testing.io);
     try std.testing.expect(fourth == null);
-}
-
-test "BabyDBM.Iterator: basic iteration" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer db.deinit(std.testing.io);
-
-    _ = db.set(std.testing.io, "a", "1", true, null);
-    _ = db.set(std.testing.io, "b", "2", true, null);
-    _ = db.set(std.testing.io, "c", "3", true, null);
-
-    var iter = try db.iterate(alloc, std.testing.io);
-    defer iter.deinit(std.testing.io);
-    
-    var count: usize = 0;
-    while (try iter.next(std.testing.io)) |entry| {
-        _ = entry.key;
-        _ = entry.value;
-        count += 1;
-    }
-    try std.testing.expectEqual(3, count);
-}
-
-test "BabyDBM.Iterator: iterateFrom and lifetime contract" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer db.deinit(std.testing.io);
-
-    _ = db.set(std.testing.io, "a", "1", true, null);
-    _ = db.set(std.testing.io, "b", "2", true, null);
-    _ = db.set(std.testing.io, "c", "3", true, null);
-
-    var iter = try db.iterateFrom(alloc, std.testing.io, "b");
-    defer iter.deinit(std.testing.io);
-    
-    const first = try iter.next(std.testing.io);
-    try std.testing.expect(first != null);
-    try std.testing.expect(std.mem.startsWith(u8, first.?.key, "b"));
-    
-    // Copy before next() to demonstrate lifetime contract.
-    const key_copy = try alloc.dupe(u8, first.?.key);
-    defer alloc.free(key_copy);
-    
-    // Second next() — first.?.key is now invalid.
-    _ = try iter.next(std.testing.io);
-    // key_copy is still valid here.
-    try std.testing.expect(key_copy.len > 0);
 }
 
 /// The value an increment processor hands back is stored by the database
