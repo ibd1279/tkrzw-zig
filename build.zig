@@ -109,4 +109,28 @@ pub fn build(b: *std.Build) void {
     const kill_writer_tests = b.addTest(.{ .root_module = kill_writer_test_mod });
     kill_writer_tests.step.dependOn(&kill_writer.step);
     test_step.dependOn(&b.addRunArtifact(kill_writer_tests).step);
+
+    // Cross-process no_wait file-lock contention tests (#38, #42).
+    const lock_holder_mod = b.createModule(.{
+        .root_source_file = b.path("tests/lock_holder.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    lock_holder_mod.addImport("tkrzw_zig", mod);
+    const lock_holder = b.addExecutable(.{
+        .name = "lock-holder",
+        .root_module = lock_holder_mod,
+    });
+    const lock_holder_options = b.addOptions();
+    lock_holder_options.addOptionPath("holder_path", lock_holder.getEmittedBin());
+    const file_lock_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/file_lock_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    file_lock_test_mod.addImport("tkrzw_zig", mod);
+    file_lock_test_mod.addImport("lock_holder_options", lock_holder_options.createModule());
+    const file_lock_tests = b.addTest(.{ .root_module = file_lock_test_mod });
+    file_lock_tests.step.dependOn(&lock_holder.step);
+    test_step.dependOn(&b.addRunArtifact(file_lock_tests).step);
 }
