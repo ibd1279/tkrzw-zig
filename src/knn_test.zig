@@ -472,26 +472,60 @@ test "SIMD dot cancellation top-1 ranking and cosine near-parallel self-similari
     const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
     defer alloc.free(tmp_path);
 
-    // 1. Top-1 cancellation regression.
+    // 1. Dot cancellation through the KNN scan (dbm_vector.scoreBytes has
+    //    its own SIMD loop). Vectors of 2 * simd_lanes + 3 elements run the
+    //    SIMD body twice and the scalar tail; 2^60 + 1 rounds to 2^60, so
+    //    each score depends on the order of additions. Expected scores are
+    //    the strict left-to-right sums, worked by hand.
     {
         var db = try util.openBackend(.tiny, tmp_path, "cancel", true, io, alloc);
         defer db.deinit(io);
 
+        const n = tkrzw.vector_util.simd_lanes;
+        const len = 2 * n + 3;
         const big: f32 = std.math.ldexp(@as(f32, 1.0), 60);
-        const query = [_]f32{ 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
-        const cancel_bytes = try tkrzw.encodeF32(alloc, &[_]f32{ big, -big, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 });
-        defer alloc.free(cancel_bytes);
-        const half_bytes = try tkrzw.encodeF32(alloc, &[_]f32{ 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
-        defer alloc.free(half_bytes);
+        const query: [len]f32 = @splat(1.0);
 
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, "cancel", cancel_bytes, true).code);
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, "half", half_bytes, true).code);
+        // big, -big, 1 at lane n/2 (next chunk below 4 lanes), 0.5 in the
+        // tail: 0 + 1 + 0.5 = 1.5. Pairing lane i with lane i + n/2 first
+        // would lose the 1 into big and give 0.5.
+        var in_chunk: [len]f32 = @splat(0.0);
+        in_chunk[0] = big;
+        in_chunk[1] = -big;
+        in_chunk[@max(n / 2, 2)] = 1.0;
+        in_chunk[2 * n + 1] = 0.5;
+        // big and 1 in chunk 0, -big in lane 0 of chunk 1, 0.5 in the tail:
+        // big + 1 = big, - big = 0, + 0.5 = 0.5. Per-lane accumulators
+        // summed at the end would give 1.5.
+        var across: [len]f32 = @splat(0.0);
+        across[0] = big;
+        across[1] = 1.0;
+        across[@max(n, 2)] = -big;
+        across[2 * n + 2] = 0.5;
+        // A plain 1.0, ranked between the two.
+        var one: [len]f32 = @splat(0.0);
+        one[0] = 1.0;
 
-        var res = try tkrzw.searchSimilar(&db, io, alloc, &query, 1, .dot, .{ .strict = true });
+        const records = [_]struct { key: []const u8, vec: []const f32 }{
+            .{ .key = "across", .vec = &across },
+            .{ .key = "in_chunk", .vec = &in_chunk },
+            .{ .key = "one", .vec = &one },
+        };
+        for (records) |r| {
+            const bytes = try tkrzw.encodeF32(alloc, r.vec);
+            defer alloc.free(bytes);
+            try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, r.key, bytes, true).code);
+        }
+
+        var res = try tkrzw.searchSimilar(&db, io, alloc, &query, 3, .dot, .{ .strict = true });
         defer res.deinit(alloc);
-        try testing.expectEqual(@as(usize, 1), res.hits.len);
-        try testing.expectEqualStrings("cancel", res.hits[0].key);
-        try testing.expectEqual(@as(f64, 1.0), res.hits[0].score);
+        try testing.expectEqual(@as(usize, 3), res.hits.len);
+        try testing.expectEqualStrings("in_chunk", res.hits[0].key);
+        try testing.expectEqual(@as(f64, 1.5), res.hits[0].score);
+        try testing.expectEqualStrings("one", res.hits[1].key);
+        try testing.expectEqual(@as(f64, 1.0), res.hits[1].score);
+        try testing.expectEqualStrings("across", res.hits[2].key);
+        try testing.expectEqual(@as(f64, 0.5), res.hits[2].score);
     }
 
     // 2. Cosine near-parallel regression:
