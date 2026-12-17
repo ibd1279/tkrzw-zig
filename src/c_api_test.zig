@@ -75,17 +75,24 @@ const TestDb = struct {
 // ---------------------------------------------------------------------------
 
 test "init/deinit ref-counting" {
-    // Double init — ref count goes to 2.
-    _ = c_api.tkrzw_init();
-    _ = c_api.tkrzw_init();
-    c_api.tkrzw_deinit();
-    c_api.tkrzw_deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var db_path_buf: [std.fs.max_path_bytes + 32]u8 = undefined;
+    const db_path = try bufPrintZ(&db_path_buf, "{s}/ref.tkmb", .{path_buf[0..dir_len]});
+    const opts = c_api.TkrzwOpenOptions{};
 
-    // After two balanced deinits the ref count is 0.  A fresh init must
-    // succeed (return SUCCESS == 0).
-    const rc = c_api.tkrzw_init();
-    try std.testing.expectEqual(@as(i32, 0), rc);
+    try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_init());
+    try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_init());
     c_api.tkrzw_deinit();
+    // One reference left: the library still works.
+    const db = c_api.tkrzw_open(db_path.ptr, &opts);
+    try std.testing.expect(db != null);
+    try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_close(db));
+    c_api.tkrzw_deinit();
+    // No reference left: calls fail cleanly instead of using a dead executor.
+    try std.testing.expect(c_api.tkrzw_open(db_path.ptr, &opts) == null);
 }
 
 // ---------------------------------------------------------------------------
@@ -462,7 +469,6 @@ test "tkrzw_process with null callback returns INVALID_ARGUMENT_ERROR" {
 
     const k = "k";
     const rc = c_api.tkrzw_process(db.db, k.ptr, k.len, null, null, false);
-    // INVALID_ARGUMENT_ERROR code is non-zero; just assert it's not OK.
-    try std.testing.expect(rc != 0);
+    try std.testing.expectEqual(@as(i32, 5), rc); // INVALID_ARGUMENT_ERROR
     try db.close();
 }
