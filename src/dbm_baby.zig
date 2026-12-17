@@ -2311,7 +2311,8 @@ fn iterJump(self: *BabyDBMIteratorImpl, io: std.Io, key: []const u8) Status {
         next_leaf = next_leaf.?.next;
     }
 
-    return Status.init(.NOT_FOUND_ERROR);
+    // Past the last record: clear position and return SUCCESS, matching upstream C++ (#20).
+    return Status.init(.SUCCESS);
 }
 
 /// Position iterator at the largest key < key (or <= key if inclusive).
@@ -2321,7 +2322,7 @@ fn iterJumpLower(self: *BabyDBMIteratorImpl, io: std.Io, key: []const u8, inclus
     var status = iterJump(self, io, key);
 
     // If jump found nothing (empty DB or all keys < search key), try positioning at last.
-    if (status.code == .NOT_FOUND_ERROR) {
+    if (status.code == .NOT_FOUND_ERROR or (status.isOk() and self.leaf_node == null)) {
         // iterLast returns NOT_FOUND_ERROR only when DB is empty.
         // Either way, return SUCCESS (R-17, C++ cc:1183-1186).
         _ = iterLast(self, io);
@@ -2539,35 +2540,54 @@ fn iterGet(
         return Status.init(.NOT_FOUND_ERROR);
     }
     const current_key = getCurrentKey(self).?;
-    var leaf = self.leaf_node.?;
-    leaf.mutex.lockSharedUncancelable(io);
-    defer leaf.mutex.unlockShared(io);
+    const leaf = self.leaf_node.?;
+    var next_leaf: @TypeOf(leaf.next) = null;
+    {
+        leaf.mutex.lockSharedUncancelable(io);
+        defer leaf.mutex.unlockShared(io);
 
-    // Binary search for the current key in the leaf.
-    const idx = self.dbm.?.lowerBoundInLeaf(leaf.records.items, current_key);
-
-    // Verify we found the exact key.
-    if (idx >= leaf.records.items.len or !std.mem.eql(u8, leaf.records.items[idx].key, current_key)) {
-        return Status.init(.NOT_FOUND_ERROR);
+        // Binary search for the lower bound of current_key in the leaf (matching upstream
+        // SyncPosition: if the key at the cursor was removed, Get returns the next key >= it).
+        const found_idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
+        if (found_idx < leaf.records.items.len) {
+            const rec = leaf.records.items[found_idx];
+            if (!std.mem.eql(u8, rec.key, current_key)) {
+                setPositionWithKey(self, leaf, rec.key) catch return Status.init(.SYSTEM_ERROR);
+            }
+            if (key_out) |ko| {
+                ko.clearRetainingCapacity();
+                ko.appendSlice(allocator, rec.key) catch return Status.init(.SYSTEM_ERROR);
+            }
+            if (value_out) |vo| {
+                vo.clearRetainingCapacity();
+                vo.appendSlice(allocator, rec.value) catch return Status.init(.SYSTEM_ERROR);
+            }
+            return Status.init(.SUCCESS);
+        }
+        next_leaf = leaf.next;
     }
-
-    // Copy key if requested.
-    if (key_out) |ko| {
-        ko.clearRetainingCapacity();
-        ko.appendSlice(allocator, current_key) catch {
-            return Status.init(.SYSTEM_ERROR);
-        };
+    // Current key was removed and nothing >= it remains in this leaf; advance to next non-empty leaf
+    // AFTER releasing leaf.mutex so we never hold two leaf locks at once (no AB-BA deadlock vs processMulti).
+    while (next_leaf) |nl| {
+        nl.mutex.lockSharedUncancelable(io);
+        defer nl.mutex.unlockShared(io);
+        if (nl.records.items.len > 0) {
+            const rec = nl.records.items[0];
+            setPositionWithKey(self, nl, rec.key) catch return Status.init(.SYSTEM_ERROR);
+            if (key_out) |ko| {
+                ko.clearRetainingCapacity();
+                ko.appendSlice(allocator, rec.key) catch return Status.init(.SYSTEM_ERROR);
+            }
+            if (value_out) |vo| {
+                vo.clearRetainingCapacity();
+                vo.appendSlice(allocator, rec.value) catch return Status.init(.SYSTEM_ERROR);
+            }
+            return Status.init(.SUCCESS);
+        }
+        next_leaf = nl.next;
     }
-
-    // Copy value if requested.
-    if (value_out) |vo| {
-        vo.clearRetainingCapacity();
-        vo.appendSlice(allocator, leaf.records.items[idx].value) catch {
-            return Status.init(.SYSTEM_ERROR);
-        };
-    }
-
-    return Status.init(.SUCCESS);
+    clearPosition(self);
+    return Status.init(.NOT_FOUND_ERROR);
 }
 
 /// Process the current record with a generic processor.
@@ -2578,14 +2598,7 @@ fn iterProcess(
     proc: *P,
     writable: bool,
 ) Status {
-    if (self.leaf_node == null or !self.positioned) {
-        return Status.init(.NOT_FOUND_ERROR);
-    }
-
-    const dbm = self.dbm.?;
-    // Locks are taken whether or not the database is opened: an unopened
-    // BabyDBM can be shared by threads too, and processImpl always locks.
-    const current_key = getCurrentKey(self).?;
+    const dbm = self.dbm orelse return Status.init(.NOT_FOUND_ERROR);
 
     // If writable and reorg queue is not empty, drain it first.
     if (writable) {
@@ -2598,42 +2611,74 @@ fn iterProcess(
         }
     }
 
-    // Now acquire shared lock for the actual process.
+    // Acquire shared database lock before reading leaf_node or key (clear/reorg mutate under exclusive lock).
     dbm.mutex.lockSharedUncancelable(io);
     defer dbm.mutex.unlockShared(io);
 
+    if (self.leaf_node == null or !self.positioned) {
+        return Status.init(.NOT_FOUND_ERROR);
+    }
+    const current_key = getCurrentKey(self) orelse return Status.init(.NOT_FOUND_ERROR);
     var leaf = self.leaf_node.?;
 
+    // Resolve lower_bound of current_key in leaf (or next non-empty leaf if current_key was removed),
+    // matching upstream BabyDBMIteratorImpl::SyncPosition (#20).
     if (writable) {
-        leaf.mutex.lockUncancelable(io);
-        defer leaf.mutex.unlock(io);
-
-        // Search for the current key.
-        const idx = self.dbm.?.lowerBoundInLeaf(leaf.records.items, current_key);
-        if (idx >= leaf.records.items.len or !std.mem.eql(u8, leaf.records.items[idx].key, current_key)) {
-            return Status.init(.NOT_FOUND_ERROR);
+        while (true) {
+            leaf.mutex.lockUncancelable(io);
+            const idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
+            if (idx < leaf.records.items.len) {
+                const target_key = leaf.records.items[idx].key;
+                if (leaf != self.leaf_node.? or !std.mem.eql(u8, target_key, current_key)) {
+                    setPositionWithKey(self, leaf, target_key) catch {
+                        leaf.mutex.unlock(io);
+                        return Status.init(.SYSTEM_ERROR);
+                    };
+                }
+                const key_copy = dbm.allocator.dupe(u8, target_key) catch {
+                    leaf.mutex.unlock(io);
+                    return Status.init(.SYSTEM_ERROR);
+                };
+                defer dbm.allocator.free(key_copy);
+                const res = dbm.processImplOnLeaf(P, proc, leaf, key_copy, true);
+                leaf.mutex.unlock(io);
+                _ = res catch return Status.init(.SYSTEM_ERROR);
+                return Status.init(.SUCCESS);
+            }
+            const next_leaf = leaf.next;
+            leaf.mutex.unlock(io);
+            if (next_leaf) |nl| {
+                leaf = nl;
+            } else {
+                clearPosition(self);
+                return Status.init(.NOT_FOUND_ERROR);
+            }
         }
-
-        // Call the dbm's processImpl to handle the modification.
-        _ = self.dbm.?.processImplOnLeaf(P, proc, leaf, current_key, true) catch {
-            return Status.init(.SYSTEM_ERROR);
-        };
-
-        return Status.init(.SUCCESS);
     } else {
-        leaf.mutex.lockSharedUncancelable(io);
-        defer leaf.mutex.unlockShared(io);
-
-        // Search for the current key.
-        const idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
-        if (idx >= leaf.records.items.len or !std.mem.eql(u8, leaf.records.items[idx].key, current_key)) {
-            return Status.init(.NOT_FOUND_ERROR);
+        while (true) {
+            leaf.mutex.lockSharedUncancelable(io);
+            const idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
+            if (idx < leaf.records.items.len) {
+                const rec = leaf.records.items[idx];
+                if (leaf != self.leaf_node.? or !std.mem.eql(u8, rec.key, current_key)) {
+                    setPositionWithKey(self, leaf, rec.key) catch {
+                        leaf.mutex.unlockShared(io);
+                        return Status.init(.SYSTEM_ERROR);
+                    };
+                }
+                _ = proc.processFull(rec.key, rec.value);
+                leaf.mutex.unlockShared(io);
+                return Status.init(.SUCCESS);
+            }
+            const next_leaf = leaf.next;
+            leaf.mutex.unlockShared(io);
+            if (next_leaf) |nl| {
+                leaf = nl;
+            } else {
+                clearPosition(self);
+                return Status.init(.NOT_FOUND_ERROR);
+            }
         }
-
-        // Call processFull directly on the found record.
-        _ = proc.processFull(current_key, leaf.records.items[idx].value);
-
-        return Status.init(.SUCCESS);
     }
 }
 
@@ -2784,15 +2829,11 @@ test "BabyDBMImpl: next moves past the iterator's record after it is removed" {
     defer iterDeinit(iter, std.testing.io);
     try std.testing.expectEqual(Code.SUCCESS, iterFirst(iter, std.testing.io).code);
     try std.testing.expectEqual(Code.SUCCESS, impl.remove(std.testing.io, "key1").code);
-    // Upstream differs; see #20.
-
-    // next steps to the first key above the removed one (upstream C++ gives
-    // key2/value2, then the end; scratch/tq-baby-cache/oracle.cc).
+    // After removing the current key, get follows lower_bound to the next key (#20).
     var key_out: std.ArrayList(u8) = .empty;
     defer key_out.deinit(alloc);
     var value_out: std.ArrayList(u8) = .empty;
     defer value_out.deinit(alloc);
-    try std.testing.expectEqual(Code.SUCCESS, iterNext(iter, std.testing.io).code);
     try std.testing.expectEqual(Code.SUCCESS, iterGet(iter, alloc, std.testing.io, &key_out, &value_out).code);
     try std.testing.expectEqualStrings("key2", key_out.items);
     try std.testing.expectEqualStrings("value2", value_out.items);
@@ -4086,10 +4127,14 @@ test "BabyDBM.Cursor: jump to a specific key" {
     try std.testing.expect(iter.get(std.testing.io, &key, &val).isOk());
     try std.testing.expectEqualSlices(u8, "ccc", key.items);
 
-    // Jump past the last key: no position, so get finds nothing (upstream
-    // C++ gives NOT_FOUND_ERROR; scratch/tq-baby-cache/oracle.cc).
-    _ = iter.jump(std.testing.io, "zzz"); // Upstream differs; see #20.
+    // Jump past the last key returns SUCCESS with cleared position; get returns NOT_FOUND (#20).
+    try std.testing.expect(iter.jump(std.testing.io, "zzz").isOk());
     try std.testing.expect(iter.get(std.testing.io, &key, &val).code == .NOT_FOUND_ERROR);
+
+    // Regression check: jumpLower past the last key must still position at the last record!
+    try std.testing.expect(iter.jumpLower(std.testing.io, "zzz", false).isOk());
+    try std.testing.expect(iter.get(std.testing.io, &key, &val).isOk());
+    try std.testing.expectEqualSlices(u8, "ddd", key.items);
 }
 
 test "BabyDBM.Cursor: last/previous" {

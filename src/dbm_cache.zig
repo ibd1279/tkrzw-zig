@@ -230,16 +230,12 @@ const CacheSlot = struct {
     }
 
     fn getMemoryUsageImpl(self: *CacheSlot) i64 {
-        var total: i64 = @intCast(@sizeOf(CacheSlot));
-        total += @intCast(self.buckets.len * @sizeOf(?[*]u8));
-        var ptr: ?[*]u8 = self.first;
-        while (ptr) |p| {
-            const blob_len = blobLen(p);
-            total += @intCast(blob_len);
-            const rv = deserializeRecord(p);
-            ptr = rv.next;
-        }
-        return total;
+        const bucket_footprint: i64 = @sizeOf(?[*]u8);
+        const record_footprint: i64 = @sizeOf(?[*]u8) * 3 + 2;
+        const alloc_footprint: i64 = @sizeOf(?*anyopaque);
+        return self.num_buckets * bucket_footprint +
+            self.num_records * (record_footprint + alloc_footprint) +
+            self.eff_data_size;
     }
 
     fn exportRecords(
@@ -271,30 +267,47 @@ const CacheSlot = struct {
         return keys;
     }
 
-    fn rebuild(
+    fn rebuildWithBuckets(
         self: *CacheSlot,
         allocator: std.mem.Allocator,
         cap_rec_num: i64,
         cap_mem_size: i64,
+        new_buckets: []?[*]u8,
     ) void {
-        self.releaseAllRecords(allocator);
+        // Infallible once new_buckets is pre-allocated, so multi-slot rebuild is atomic on OOM.
+        @memset(new_buckets, null);
         allocator.free(self.buckets);
-        self.buckets = &.{};
-        self.first = null;
-        self.last = null;
+        self.buckets = new_buckets;
+        self.num_buckets = @intCast(new_buckets.len);
         self.cap_rec_num = cap_rec_num;
         self.cap_mem_size = cap_mem_size;
         self.num_records = 0;
         self.eff_data_size = 0;
-        // Re-initialize buckets on next use.
-        const num_buckets_req = if (cap_rec_num > 0)
-            @divTrunc(cap_rec_num, 2)
-        else
-            1024;
-        self.num_buckets = hash_util.getHashBucketSize(num_buckets_req);
-        self.buckets = allocator.alloc(?[*]u8, @intCast(self.num_buckets)) catch &.{};
-        if (self.buckets.len > 0) {
-            @memset(self.buckets, null);
+
+        // Keep records that fit under the new caps and rehash them into the new
+        // bucket table; free the rest (matching upstream CacheSlot::Rebuild, #37).
+        var ptr: ?[*]u8 = self.first;
+        self.last = null;
+        while (ptr) |p| {
+            const rv = deserializeRecord(p);
+            const next_ptr = rv.next;
+            if (self.num_records < self.cap_rec_num and self.getMemoryUsageImpl() < self.cap_mem_size) {
+                const hash_val = hash_util.primaryHash(rv.key, std.math.maxInt(u64)) >> 8;
+                const bucket_index: usize = @intCast(hash_val % @as(u64, @intCast(self.num_buckets)));
+                setChild(p[0..HEADER_SIZE], self.buckets[bucket_index]);
+                self.buckets[bucket_index] = p;
+                self.num_records += 1;
+                self.eff_data_size += @intCast(rv.key.len + rv.value.len);
+                self.last = p;
+            } else {
+                allocator.free(p[0..blobLen(p)]);
+            }
+            ptr = next_ptr;
+        }
+        if (self.last == null) {
+            self.first = null;
+        } else {
+            setNext(self.last.?[0..HEADER_SIZE], null);
         }
     }
 
@@ -508,14 +521,6 @@ const CacheSlot = struct {
             .noop, .remove => {},
             .set => |new_value| {
                 if (writable) {
-                    // Check capacity and evict if needed.
-                    if (self.cap_rec_num > 0 and self.num_records >= self.cap_rec_num) {
-                        self.removeLRU(allocator);
-                    }
-                    if (self.cap_mem_size > 0 and self.eff_data_size >= self.cap_mem_size) {
-                        self.removeLRU(allocator);
-                    }
-
                     // Insert new record at bucket head.
                     const new_blob = try serializeRecord(allocator, self.buckets[bidx], null, null, key, new_value);
                     const new_ptr: [*]u8 = new_blob.ptr;
@@ -536,6 +541,12 @@ const CacheSlot = struct {
                         if (dbm.update_logger) |ul| {
                             _ = ul.writeSet(key, new_value);
                         }
+                    }
+                    // Evict LRU if over record count or memory usage cap (upstream CacheSlot::ProcessImpl).
+                    if ((self.cap_rec_num > 0 and self.num_records > self.cap_rec_num) or
+                        (self.cap_mem_size > 0 and self.getMemoryUsageImpl() > self.cap_mem_size))
+                    {
+                        self.removeLRU(allocator);
                     }
                 }
             },
@@ -906,7 +917,7 @@ const CacheDBMIteratorImpl = struct {
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
         }
         const dbm = self.dbm.?;
-        self.slot_index.store(-1, .release);
+        self.slot_index.store(0, .release);
         for (self.keys.items) |key| {
             self.allocator.free(key);
         }
@@ -965,6 +976,9 @@ const CacheDBMIteratorImpl = struct {
             return Status.init(.SUCCESS);
         }
 
+        for (self.keys.items) |k| self.allocator.free(k);
+        self.keys.clearRetainingCapacity();
+        self.slot_index.store(-1, .release);
         return Status.init(.NOT_FOUND_ERROR);
     }
 
@@ -1023,6 +1037,14 @@ const CacheDBMIteratorImpl = struct {
 
         var wrapper = ProcWrapper{ .user_proc = proc };
 
+        // Hold dbm.mutex shared across slot access so clear()/rebuild() cannot free
+        // slot buckets or records concurrently (matching upstream CacheDBMIteratorImpl::Process).
+        dbm.mutex.lockSharedUncancelable(io);
+        defer dbm.mutex.unlockShared(io);
+        if (self.slot_index.load(.acquire) < 0) {
+            return Status.init(.NOT_FOUND_ERROR);
+        }
+
         const hash_val = hash_util.primaryHash(current_key, std.math.maxInt(u64));
         const slot_index = (hash_val & 0xff) % @as(u64, NUM_CACHE_SLOTS);
         const record_hash = hash_val >> 8;
@@ -1043,6 +1065,9 @@ const CacheDBMIteratorImpl = struct {
     }
 
     fn readKeys(self: *CacheDBMIteratorImpl, io: std.Io) !Status {
+        if (self.slot_index.load(.acquire) < 0) {
+            return Status.init(.NOT_FOUND_ERROR);
+        }
         if (self.keys.items.len > 0) {
             return Status.init(.SUCCESS);
         }
@@ -1102,7 +1127,7 @@ const CacheDBMImpl = struct {
                 .first = null,
                 .last = null,
                 .cap_rec_num = @divTrunc(cap_rec_num, NUM_CACHE_SLOTS) + 1,
-                .cap_mem_size = @divTrunc(cap_mem_size, NUM_CACHE_SLOTS),
+                .cap_mem_size = @divTrunc(cap_mem_size, NUM_CACHE_SLOTS) + 1,
                 .num_buckets = nb,
                 .num_records = 0,
                 .eff_data_size = 0,
@@ -1393,7 +1418,7 @@ const CacheDBMImpl = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        var total: i64 = @intCast(@sizeOf(CacheDBMImpl));
+        var total: i64 = 0;
         for (0..NUM_CACHE_SLOTS) |i| {
             total += self.slots[i].getMemoryUsageImpl();
         }
@@ -1424,13 +1449,7 @@ const CacheDBMImpl = struct {
             _ = ul.writeClear();
         }
 
-        for (0..NUM_CACHE_SLOTS) |i| {
-            self.slots[i].rebuild(
-                self.allocator,
-                @divTrunc(self.cap_rec_num, NUM_CACHE_SLOTS) + 1,
-                @divTrunc(self.cap_mem_size, NUM_CACHE_SLOTS),
-            );
-        }
+        self.cleanUpAllSlots();
         self.cancelIterators();
         return Status.init(.SUCCESS);
     }
@@ -1444,16 +1463,32 @@ const CacheDBMImpl = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        self.cap_rec_num = cap_rec_num;
-        self.cap_mem_size = cap_mem_size;
+        const new_cap_rec = if (cap_rec_num > 0) cap_rec_num else self.cap_rec_num;
+        const new_cap_mem = if (cap_mem_size > 0) cap_mem_size else self.cap_mem_size;
+        const slot_cap_rec = @divTrunc(new_cap_rec, NUM_CACHE_SLOTS) + 1;
+        const slot_cap_mem = @divTrunc(new_cap_mem, NUM_CACHE_SLOTS) + 1;
+        const scaled: i64 = @intFromFloat(@min(
+            @as(f64, @floatFromInt(slot_cap_rec)) * MAX_LOAD_FACTOR,
+            @as(f64, @floatFromInt(std.math.maxInt(i32))),
+        ));
+        const new_nb: usize = @intCast(hash_util.getHashBucketSize(scaled));
+
+        // Pre-allocate all slot bucket tables before mutating any slot so OOM leaves
+        // every slot and the DBM's caps completely untouched.
+        var new_tables: [NUM_CACHE_SLOTS][]?[*]u8 = undefined;
+        var allocated: usize = 0;
+        while (allocated < NUM_CACHE_SLOTS) : (allocated += 1) {
+            new_tables[allocated] = self.allocator.alloc(?[*]u8, new_nb) catch {
+                for (0..allocated) |j| self.allocator.free(new_tables[j]);
+                return Status.init(.SYSTEM_ERROR);
+            };
+        }
 
         for (0..NUM_CACHE_SLOTS) |i| {
-            self.slots[i].rebuild(
-                self.allocator,
-                @divTrunc(cap_rec_num, NUM_CACHE_SLOTS) + 1,
-                @divTrunc(cap_mem_size, NUM_CACHE_SLOTS),
-            );
+            self.slots[i].rebuildWithBuckets(self.allocator, slot_cap_rec, slot_cap_mem, new_tables[i]);
         }
+        self.cap_rec_num = new_cap_rec;
+        self.cap_mem_size = new_cap_mem;
         self.cancelIterators();
         return Status.init(.SUCCESS);
     }
@@ -1462,22 +1497,18 @@ const CacheDBMImpl = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        if (!self.open) {
-            return Status.initMsg(.PRECONDITION_ERROR, "not opened");
-        }
-
         var status = Status.init(.SUCCESS);
-        if (self.writable) {
-            // C++ Synchronize calls update_logger_->Synchronize() before ExportRecords(),
-            // inside the mutex — ensuring the WAL is flushed before the snapshot is written.
+        if (!self.open or self.writable) {
             if (self.update_logger) |ul| {
                 status.mergeFrom(ul.synchronize(hard));
             }
+        }
+        if (self.open and self.writable) {
             const export_st = self.exportRecords(io) catch Status.init(.SYSTEM_ERROR);
             status.mergeFrom(export_st);
-        }
-        if (hard) {
-            status.mergeFrom(self.file.synchronize(io, true));
+            if (hard) {
+                status.mergeFrom(self.file.synchronize(io, true));
+            }
         }
         return status;
     }
@@ -1641,10 +1672,15 @@ const CacheDBMImpl = struct {
         io: std.Io,
         iter: *CacheDBMIteratorImpl,
     ) !Status {
+        self.mutex.lockSharedUncancelable(io);
+        defer self.mutex.unlockShared(io);
+
+        for (iter.keys.items) |k| iter.allocator.free(k);
         iter.keys.clearRetainingCapacity();
 
-        const start_index = iter.slot_index.load(.acquire) + 1;
-        if (start_index >= NUM_CACHE_SLOTS) {
+        const start_index = iter.slot_index.load(.acquire);
+        if (start_index < 0 or start_index >= NUM_CACHE_SLOTS) {
+            iter.slot_index.store(-1, .release);
             return Status.init(.NOT_FOUND_ERROR);
         }
 
@@ -1653,7 +1689,7 @@ const CacheDBMImpl = struct {
             slot.lock(io);
             defer slot.unlock(io);
 
-            iter.slot_index.store(@intCast(i), .release);
+            iter.slot_index.store(@intCast(i + 1), .release);
             var keys = slot.getKeys(self.allocator) catch
                 return Status.init(.SYSTEM_ERROR);
             defer keys.deinit(self.allocator);
@@ -1669,6 +1705,7 @@ const CacheDBMImpl = struct {
             }
         }
 
+        iter.slot_index.store(-1, .release);
         return Status.init(.NOT_FOUND_ERROR);
     }
 
@@ -1679,34 +1716,15 @@ const CacheDBMImpl = struct {
     }
 
     fn cleanUpAllSlots(self: *CacheDBMImpl) void {
+        // Free every slot's records and zero its existing bucket array in place —
+        // zero allocations (cannot OOM into num_buckets = 0) and preserves slot.mutex.
         for (0..NUM_CACHE_SLOTS) |i| {
-            self.slots[i].deinit(self.allocator);
-            const per_slot_cap = @divTrunc(self.cap_rec_num, NUM_CACHE_SLOTS) + 1;
-            const num_buckets_req: i64 = @trunc(@as(f64, @floatFromInt(per_slot_cap)) * MAX_LOAD_FACTOR);
-            const nb = hash_util.getHashBucketSize(num_buckets_req);
-            const buckets = self.allocator.alloc(?[*]u8, @intCast(nb)) catch {
-                self.slots[i].buckets = &.{};
-                self.slots[i].num_buckets = 0;
-                self.slots[i].first = null;
-                self.slots[i].last = null;
-                self.slots[i].num_records = 0;
-                self.slots[i].eff_data_size = 0;
-                continue;
-            };
-            @memset(buckets, null);
-
-            self.slots[i] = CacheSlot{
-                .dbm = self,
-                .buckets = buckets,
-                .first = null,
-                .last = null,
-                .cap_rec_num = @divTrunc(self.cap_rec_num, NUM_CACHE_SLOTS) + 1,
-                .cap_mem_size = @divTrunc(self.cap_mem_size, NUM_CACHE_SLOTS),
-                .num_buckets = nb,
-                .num_records = 0,
-                .eff_data_size = 0,
-                .mutex = .init,
-            };
+            self.slots[i].releaseAllRecords(self.allocator);
+            @memset(self.slots[i].buckets, null);
+            self.slots[i].first = null;
+            self.slots[i].last = null;
+            self.slots[i].num_records = 0;
+            self.slots[i].eff_data_size = 0;
         }
     }
 
@@ -1768,14 +1786,9 @@ pub const CacheDBM = struct {
             }
             const key = self.impl.keys.items[0];
 
-            if (key_out) |ko| {
-                ko.clearRetainingCapacity();
-                ko.appendSlice(self.allocator, key) catch return Status.init(.SYSTEM_ERROR);
-            }
-
             if (value_out == null) {
                 // Only key was requested; confirm the record still exists via the dbm.
-                var status = Status.init(.SUCCESS);
+                var status = Status.init(.NOT_FOUND_ERROR);
                 const CheckProc = struct {
                     status: *Status,
                     fn processFull(proc: *@This(), _: []const u8, _: []const u8) RecordAction {
@@ -1789,11 +1802,16 @@ pub const CacheDBM = struct {
                 };
                 var check_proc = CheckProc{ .status = &status };
                 _ = self.impl.process(io, &check_proc, false) catch return Status.init(.SYSTEM_ERROR);
+                if (status.isOk()) {
+                    if (key_out) |ko| {
+                        ko.clearRetainingCapacity();
+                        ko.appendSlice(self.allocator, key) catch return Status.init(.SYSTEM_ERROR);
+                    }
+                }
                 return status;
             }
 
             const value = value_out.?;
-            value.clearRetainingCapacity();
             var status = Status.init(.NOT_FOUND_ERROR);
 
             const GetProc = struct {
@@ -1804,8 +1822,10 @@ pub const CacheDBM = struct {
 
                 fn processFull(proc: *@This(), k: []const u8, v: []const u8) RecordAction {
                     if (std.mem.eql(u8, k, proc.key)) {
+                        proc.value.clearRetainingCapacity();
                         proc.value.appendSlice(proc.allocator, v) catch {
                             proc.status.* = Status.init(.SYSTEM_ERROR);
+                            return .noop;
                         };
                         proc.status.* = Status.init(.SUCCESS);
                     }
@@ -1821,6 +1841,12 @@ pub const CacheDBM = struct {
 
             var get_proc = GetProc{ .key = key, .value = value, .status = &status, .allocator = self.allocator };
             _ = self.impl.process(io, &get_proc, false) catch return Status.init(.SYSTEM_ERROR);
+            if (status.isOk()) {
+                if (key_out) |ko| {
+                    ko.clearRetainingCapacity();
+                    ko.appendSlice(self.allocator, key) catch return Status.init(.SYSTEM_ERROR);
+                }
+            }
             return status;
         }
 
@@ -2380,27 +2406,7 @@ pub const CacheDBM = struct {
     }
 
     pub fn rebuildAdvanced(self: *CacheDBM, io: std.Io, cap_rec_num: i64, cap_mem_size: i64) Status {
-        self.impl.mutex.lockUncancelable(io);
-        defer self.impl.mutex.unlock(io);
-
-        if (!self.impl.writable) {
-            return Status.initMsg(.PRECONDITION_ERROR, "not writable");
-        }
-
-        self.impl.cap_rec_num = cap_rec_num;
-        self.impl.cap_mem_size = cap_mem_size;
-
-        for (0..NUM_CACHE_SLOTS) |i| {
-            self.impl.slots[i].rebuild(
-                self.allocator,
-                @divTrunc(cap_rec_num, NUM_CACHE_SLOTS) + 1,
-                @divTrunc(cap_mem_size, NUM_CACHE_SLOTS),
-            );
-        }
-
-        // Matches C++ CacheDBMImpl::Rebuild which calls CancelIterators() before returning.
-        self.impl.cancelIterators();
-        return Status.init(.SUCCESS);
+        return self.impl.rebuild(io, cap_rec_num, cap_mem_size);
     }
 
     /// Return a Zig-style iterator positioned at the first record.
@@ -2870,20 +2876,14 @@ test "CacheDBM.inspect returns upstream's metadata for an unopened database" {
 
     // Upstream C++ CacheDBM(100, 100000) gives, in this order: class=CacheDBM
     // num_records=2 eff_data_size=8 mem_usage=1100 cap_rec_num=100
-    // cap_mem_size=100000; no path or timestamp while unopened
-    // (scratch/tq-baby-cache/oracle.cc). mem_usage is not compared: the port's
-    // differs from upstream; see #24.
+    // cap_mem_size=100000; no path or timestamp while unopened (#24).
     var got: std.ArrayList(u8) = .empty;
     defer got.deinit(alloc);
     for (inspect_result.items) |pair| {
-        if (std.mem.eql(u8, pair[0], "mem_usage")) {
-            try got.appendSlice(alloc, "mem_usage=* ");
-        } else {
-            try got.print(alloc, "{s}={s} ", .{ pair[0], pair[1] });
-        }
+        try got.print(alloc, "{s}={s} ", .{ pair[0], pair[1] });
     }
     try std.testing.expectEqualStrings(
-        "class=CacheDBM num_records=2 eff_data_size=8 mem_usage=* cap_rec_num=100 cap_mem_size=100000 ",
+        "class=CacheDBM num_records=2 eff_data_size=8 mem_usage=1100 cap_rec_num=100 cap_mem_size=100000 ",
         got.items,
     );
 }
@@ -3599,4 +3599,83 @@ test "CacheDBM.ProcessorIncrement: the set value outlives the processor call" {
     try std.testing.expectEqual(@as(i64, 13), current);
     const full_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(full.set)));
     try std.testing.expectEqual(@as(i64, 13), full_stored);
+}
+
+test "CacheDBM: cursor jump, rebuild, synchronize unopened, cancelled cursors, key_out (#37)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try CacheDBM.init(file_mod.NullFile, 100, 100_000, alloc);
+    defer db.deinit(io);
+
+    try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+    try std.testing.expect(db.set(io, "k2", "v2", true, null).isOk());
+    try std.testing.expect(db.set(io, "k3", "v3", true, null).isOk());
+
+    // 1. Cursor.jump finds an existing key.
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try std.testing.expect(cur.jump(io, "k2").isOk());
+    var k = std.ArrayList(u8).empty;
+    defer k.deinit(alloc);
+    var v = std.ArrayList(u8).empty;
+    defer v.deinit(alloc);
+    try std.testing.expect(cur.get(io, &k, &v).isOk());
+    try std.testing.expectEqualStrings("k2", k.items);
+    try std.testing.expectEqualStrings("v2", v.items);
+
+    // 2. Cursor.get does not overwrite key_out when returning NOT_FOUND.
+    try std.testing.expect(db.remove(io, "k2").isOk());
+    k.clearRetainingCapacity();
+    try k.appendSlice(alloc, "sentinel");
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, &k, &v).code);
+    try std.testing.expectEqualStrings("sentinel", k.items);
+
+    // 3. rebuild / rebuildAdvanced on unopened DB keeps records that fit and preserves caps when <= 0.
+    try std.testing.expect(db.set(io, "k2", "v2", true, null).isOk());
+    try std.testing.expect(db.rebuild(io).isOk());
+    try std.testing.expectEqual(@as(i64, 3), db.countSimple(io));
+    try std.testing.expectEqual(@as(i64, 100), db.impl.cap_rec_num);
+    try std.testing.expectEqual(@as(i64, 100_000), db.impl.cap_mem_size);
+
+    // 4. synchronize on unopened DB returns SUCCESS.
+    try std.testing.expect(db.synchronize(io, false).isOk());
+
+    // 5. Cancelled cursors after clear do not restart when new records are inserted.
+    try std.testing.expect(cur.first(io).isOk());
+    try std.testing.expect(db.clear(io).isOk());
+    try std.testing.expect(db.set(io, "fresh", "val", true, null).isOk());
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.next(io).code);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, &k, &v).code);
+
+    // 6. cap_mem_size eviction & rebuildAdvanced exact parity with upstream C++ oracle (#24, #37).
+    {
+        var cdb = try CacheDBM.init(file_mod.NullFile, 100, 3000, alloc);
+        defer cdb.deinit(io);
+        var kb: [16]u8 = undefined;
+        var vb: [32]u8 = undefined;
+        for (0..60) |i| {
+            const kk = try std.fmt.bufPrint(&kb, "k{d:0>3}", .{i});
+            const vv = try std.fmt.bufPrint(&vb, "val_{d:0>3}_0123456789", .{i});
+            try std.testing.expect(cdb.set(io, kk, vv, true, null).isOk());
+        }
+        try std.testing.expectEqual(@as(i64, 29), cdb.countSimple(io));
+        try std.testing.expectEqual(@as(i64, 2648), cdb.getMemoryUsage(io));
+        try std.testing.expect(cdb.rebuildAdvanced(io, 16, 100_000).isOk());
+        try std.testing.expectEqual(@as(i64, 29), cdb.countSimple(io));
+        try std.testing.expectEqual(@as(i64, 1880), cdb.getMemoryUsage(io));
+    }
+    // Shrinking cap_rec_num evicts excess records while retaining the ones that fit.
+    {
+        var cdb = try CacheDBM.init(file_mod.NullFile, 1000, 1_000_000, alloc);
+        defer cdb.deinit(io);
+        var kb: [16]u8 = undefined;
+        for (0..60) |i| {
+            const kk = try std.fmt.bufPrint(&kb, "k{d:0>3}", .{i});
+            try std.testing.expect(cdb.set(io, kk, "v", true, null).isOk());
+        }
+        try std.testing.expectEqual(@as(i64, 60), cdb.countSimple(io));
+        try std.testing.expect(cdb.rebuildAdvanced(io, 16, 100_000).isOk());
+        const kept = cdb.countSimple(io);
+        try std.testing.expect(kept > 0 and kept <= 32);
+    }
 }
