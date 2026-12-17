@@ -3527,37 +3527,89 @@ test "TinyDBM.get: null value buffer returns SUCCESS on found key" {
 }
 
 test "TinyDBM: timestamp persists across close and reopen" {
+    // Upstream TinyDBM takes its timestamp from the file's metadata record
+    // on open (TinyDBMImpl::ImportRecords) and stamps the wall time into it
+    // on every export. Upstream C++ opens a file whose metadata says
+    // timestamp "1700000000.500000" with GetTimestampSimple() 1700000000.5
+    // and inspect timestamp "1700000000.500000"
+    // (scratch/tq-tiny-shard-poly/oracle.cc). 1700000000.5 is exact both in
+    // f64 and in whole nanoseconds, so the comparison can be exact.
     const allocator = std.testing.allocator;
+    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, std.testing.io, ".", &path_buf)];
+    const tmp_path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf)];
     var full_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/test.tdb", .{tmp_path});
 
-    const ts_before: f64 = blk: {
+    // A file laid out as exportRecords writes it, with a chosen timestamp.
+    {
+        const std_file = try file_mod.StdFile.create(allocator);
+        const file = std_file.asFile();
+        defer file.deinit(allocator);
+        try std.testing.expect(file.open(io, full_path, true, .{ .truncate = true }).isOk());
+        var rec = FlatRecord{ .file = file, .allocator = allocator };
+        defer rec.deinit();
+        var meta = std.StringHashMap([]const u8).init(allocator);
+        defer meta.deinit();
+        try meta.put("class", "TinyDBM");
+        try meta.put("timestamp", "1700000000.500000");
+        const serialized = try str_util.serializeStrMap(&meta, allocator);
+        defer allocator.free(serialized);
+        try std.testing.expect(rec.write(io, serialized, .metadata).isOk());
+        try std.testing.expect(rec.write(io, "k", .normal).isOk());
+        try std.testing.expect(rec.write(io, "v", .normal).isOk());
+        try std.testing.expect(file.close(io).isOk());
+    }
+
+    // Opening restores the stored timestamp exactly.
+    {
         const file1 = try file_mod.StdFile.create(allocator);
-        var db = try TinyDBM.init(file1.asFile(), 0, allocator);
-        defer db.deinit(std.testing.io);
+        var db = try TinyDBM.init(file1.asFile(), 64, allocator);
+        defer db.deinit(io);
+        try std.testing.expect(db.open(io, full_path, true, .{}).isOk());
+        try std.testing.expectEqual(@as(f64, 1700000000.5), db.getTimestampSimple());
+        try expectInspect(&db, &.{
+            .{ "class", "TinyDBM" },          .{ "path", full_path },
+            .{ "timestamp", "1700000000.500000" }, .{ "num_records", "1" },
+            .{ "num_buckets", "64" },
+        });
+        // A writable close exports again, with a fresh stamp.
+        try std.testing.expect(db.close(io).isOk());
+    }
 
-        try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
-        try std.testing.expect(db.set(std.testing.io, "k", "v", true, null).isOk());
-        const ts = db.getTimestampSimple();
-        try std.testing.expect(ts > 0.0);
-        try std.testing.expect(db.close(std.testing.io).isOk());
-        break :blk ts;
+    // The stamp the close wrote is the one the next open reports.
+    const stored = blk: {
+        const std_file = try file_mod.StdFile.create(allocator);
+        const file = std_file.asFile();
+        defer file.deinit(allocator);
+        try std.testing.expect(file.open(io, full_path, false, .{}).isOk());
+        defer _ = file.close(io);
+        var reader = try FlatRecordReader.init(file, allocator, file_util.DEFAULT_READER_BUFFER_SIZE);
+        defer reader.deinit();
+        var str: []const u8 = undefined;
+        var rec_type: RecordType = undefined;
+        try std.testing.expect(reader.read(io, &str, &rec_type).isOk());
+        try std.testing.expectEqual(RecordType.metadata, rec_type);
+        var meta = try str_util.deserializeStrMap(str, allocator);
+        defer meta.deinit();
+        const ts = meta.get("timestamp") orelse return error.TestExpectedTimestamp;
+        break :blk try allocator.dupe(u8, ts);
     };
+    defer allocator.free(stored);
+    try std.testing.expect(!std.mem.eql(u8, "1700000000.500000", stored));
 
-    // Reopen and verify timestamp survived serialization.
     const file2 = try file_mod.StdFile.create(allocator);
-    var db2 = try TinyDBM.init(file2.asFile(), 0, allocator);
-    defer db2.deinit(std.testing.io);
-    try std.testing.expect(db2.open(std.testing.io, full_path, false, .{}).isOk());
-    const ts_after = db2.getTimestampSimple();
-    // Timestamp must be positive and within 1 second of the original open time.
-    try std.testing.expect(ts_after > 0.0);
-    try std.testing.expect(@abs(ts_after - ts_before) < 1.0);
-    try std.testing.expect(db2.close(std.testing.io).isOk());
+    var db2 = try TinyDBM.init(file2.asFile(), 64, allocator);
+    defer db2.deinit(io);
+    try std.testing.expect(db2.open(io, full_path, false, .{}).isOk());
+    try expectInspect(&db2, &.{
+        .{ "class", "TinyDBM" }, .{ "path", full_path },
+        .{ "timestamp", stored }, .{ "num_records", "1" },
+        .{ "num_buckets", "64" },
+    });
+    try std.testing.expect(db2.close(io).isOk());
 }
 
 test "TinyDBM.*Multi: bulk set/get/remove/append" {
