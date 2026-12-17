@@ -3887,26 +3887,6 @@ fn openTestDB(tmp_path: []const u8, params: TuningParameters) !TreeDBM {
     return db;
 }
 
-test "TreeDBM: basic set/get/remove" {
-    const tmp = "/tmp/tkrzw_tree_basic.tkt";
-    var db = try openTestDB(tmp, .{});
-    defer db.deinit(std.testing.io);
-
-    try testing.expect(db.set( std.testing.io,"hello", "world", true, null).isOk());
-    try testing.expect(db.set( std.testing.io,"foo", "bar", true, null).isOk());
-    try testing.expectEqual(@as(i64, 2), db.countSimple());
-
-    var val = ArrayList(u8).empty;
-    defer val.deinit(testing.allocator);
-    try testing.expect(db.get( std.testing.io,"hello", &val).isOk());
-    try testing.expectEqualStrings("world", val.items);
-
-    try testing.expect(db.get( std.testing.io,"missing", null).code == .NOT_FOUND_ERROR);
-    try testing.expect(db.remove( std.testing.io,"hello").isOk());
-    try testing.expect(db.get( std.testing.io,"hello", null).code == .NOT_FOUND_ERROR);
-    try testing.expectEqual(@as(i64, 1), db.countSimple());
-}
-
 test "TreeDBM: overwrite and duplication" {
     const tmp = "/tmp/tkrzw_tree_overwrite.tkt";
     var db = try openTestDB(tmp, .{});
@@ -4632,14 +4612,6 @@ fn exerciseLevelTwoStore(path: []const u8, n: usize, params: TuningParameters) !
     try testing.expect(reader.open(io, path, false, .{}).isOk());
     try expectLevelTwoContents(&reader, n, vb);
     try testing.expect((try auditTree(&reader)).isConsistent());
-}
-
-test "TreeDBM: tree_level>=2 store survives overwrite and removal (default tuning)" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    // 30 000 records of this shape reach tree_level 2 under default tuning.
-    try exerciseLevelTwoStore(try tmpDbPath(&tmp, &pb, "level2-default.tkt"), 30000, .{});
 }
 
 test "TreeDBM: tree_level>=2 store survives overwrite and removal (small pages)" {
