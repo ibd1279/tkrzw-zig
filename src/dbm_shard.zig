@@ -1582,98 +1582,74 @@ test "ShardDBM close releases state and rejects double close" {
 // ---------------------------------------------------------------------------
 
 test "ShardDBM getShardIndex routes correctly" {
-    const testing = std.testing;
     const io = std.testing.io;
-    const allocator = testing.allocator;
-
+    const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path_len = try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf);
-    const tmp_path = path_buf[0..tmp_path_len];
-
-    const base_path = try std.fmt.allocPrint(allocator, "{s}/routing.tkh", .{tmp_path});
+    const base_path = try shardTestPath(allocator, io, tmp, "routing.tkh");
     defer allocator.free(base_path);
 
     const db = try ShardDBM.init(allocator);
     defer db.deinit(io);
+    try std.testing.expect(db.open(allocator, io, base_path, 4, true, .{ .num_buckets = 16 }).isOk());
 
-    const s = db.open(allocator, io, base_path, 4, true, .{});
-    try testing.expect(s.isOk());
+    // Upstream C++ SecondaryHash(key, 4): key0 -> 3, key1 -> 0, key2 -> 2,
+    // key3 -> 0 (scratch/tq-tiny-shard-poly/oracle.cc).
+    try std.testing.expectEqual(@as(usize, 3), db.getShardIndex("key0"));
+    try std.testing.expectEqual(@as(usize, 0), db.getShardIndex("key1"));
+    try std.testing.expectEqual(@as(usize, 2), db.getShardIndex("key2"));
+    try std.testing.expectEqual(@as(usize, 0), db.getShardIndex("key3"));
 
-    // Test that keys route to expected shards
-    const shard0 = db.getShardIndex("key0");
-    const shard1 = db.getShardIndex("key1");
-    const shard2 = db.getShardIndex("key2");
-    const shard3 = db.getShardIndex("key3");
-
-    try testing.expect(shard0 < 4);
-    try testing.expect(shard1 < 4);
-    try testing.expect(shard2 < 4);
-    try testing.expect(shard3 < 4);
-
-    const cs = db.close(std.testing.io);
-    try testing.expect(cs.isOk());
+    try std.testing.expect(db.close(io).isOk());
 }
 
 test "ShardDBM get/set/remove route to correct shard" {
-    const testing = std.testing;
     const io = std.testing.io;
-    const allocator = testing.allocator;
-
+    const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path_len = try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf);
-    const tmp_path = path_buf[0..tmp_path_len];
-
-    const base_path = try std.fmt.allocPrint(allocator, "{s}/crud.tkh", .{tmp_path});
+    const base_path = try shardTestPath(allocator, io, tmp, "crud.tkh");
     defer allocator.free(base_path);
 
     const db = try ShardDBM.init(allocator);
     defer db.deinit(io);
+    try std.testing.expect(db.open(allocator, io, base_path, 3, true, .{ .num_buckets = 16 }).isOk());
 
-    const s = db.open(allocator, io, base_path, 3, true, .{});
-    try testing.expect(s.isOk());
+    // Upstream C++ SecondaryHash(key, 3): test_key_1 -> 0, test_key_2 -> 1.
+    const keys = [_][]const u8{ "test_key_1", "test_key_2" };
+    const vals = [_][]const u8{ "test_value_1", "test_value_2" };
+    const homes = [_]usize{ 0, 1 };
+    for (keys, vals, homes) |k, v, home| {
+        try std.testing.expectEqual(home, db.getShardIndex(k));
+        try std.testing.expect(db.set(io, k, v, false).isOk());
+    }
 
-    // Set some values
-    const key1 = "test_key_1";
-    const val1 = "test_value_1";
-    const key2 = "test_key_2";
-    const val2 = "test_value_2";
+    // Each record is readable through the ShardDBM and sits in its home
+    // shard and nowhere else.
+    for (keys, vals, homes) |k, v, home| {
+        const got = try db.get(allocator, io, k);
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(v, got);
+        for (db.shards, 0..) |*sh, i| {
+            if (i == home) {
+                const in_shard = try sh.get(allocator, io, k);
+                defer allocator.free(in_shard);
+                try std.testing.expectEqualStrings(v, in_shard);
+            } else {
+                try std.testing.expectError(PolyError.NotFound, sh.get(allocator, io, k));
+            }
+        }
+    }
 
-    const set1 = db.set(std.testing.io, key1, val1, false);
-    try testing.expect(set1.isOk());
-
-    const set2 = db.set(std.testing.io, key2, val2, false);
-    try testing.expect(set2.isOk());
-
-    // Get values back
-    const got1 = try db.get(allocator, std.testing.io, key1);
+    // Remove the key that is not on shard 0.
+    try std.testing.expect(db.remove(io, "test_key_2").isOk());
+    try std.testing.expectError(PolyError.NotFound, db.get(allocator, io, "test_key_2"));
+    for (db.shards) |*sh| try std.testing.expectError(PolyError.NotFound, sh.get(allocator, io, "test_key_2"));
+    const got1 = try db.shards[0].get(allocator, io, "test_key_1");
     defer allocator.free(got1);
-    try testing.expectEqualStrings(val1, got1);
+    try std.testing.expectEqualStrings("test_value_1", got1);
 
-    const got2 = try db.get(allocator, std.testing.io, key2);
-    defer allocator.free(got2);
-    try testing.expectEqualStrings(val2, got2);
-
-    // Remove one key
-    const rem = db.remove(std.testing.io, key1);
-    try testing.expect(rem.isOk());
-
-    // Verify it's gone
-    const get_removed = db.get(allocator, std.testing.io, key1);
-    try testing.expectError(PolyError.NotFound, get_removed);
-
-    // Verify other key still exists
-    const got2_again = try db.get(allocator, std.testing.io, key2);
-    defer allocator.free(got2_again);
-    try testing.expectEqualStrings(val2, got2_again);
-
-    const cs = db.close(std.testing.io);
-    try testing.expect(cs.isOk());
+    try std.testing.expect(db.close(io).isOk());
 }
 
 test "ShardDBM count sums all shards" {
