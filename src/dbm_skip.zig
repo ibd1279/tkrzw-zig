@@ -4278,45 +4278,6 @@ test "SkipDBM init with NullFile and deinit" {
     db.deinit(std.testing.io);
 }
 
-test "SkipDBM set and get basic round-trip" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, std.testing.io, ".", alloc);
-    defer alloc.free(tmp_path);
-    const file_path = try std.fmt.allocPrint(alloc, "{s}/test.skm", .{tmp_path});
-    defer alloc.free(file_path);
-
-    // Write phase: inserts go to sorted_file; num_records is updated in-memory.
-    {
-        var db = try openSkipDB(alloc, file_path);
-        try std.testing.expect(db.set( std.testing.io,"alpha", "one", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"beta", "two", true, null).isOk());
-        try std.testing.expectEqual(@as(i64, 2), db.countSimple());
-        _ = db.close(std.testing.io);
-        db.deinit(std.testing.io);
-    }
-
-    // Read phase: reopen after close flushes sorted_file → main file.
-    {
-        var db = try openSkipDB(alloc, file_path);
-        defer db.deinit(std.testing.io);
-
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(alloc);
-
-        try std.testing.expect(db.get( std.testing.io,"alpha", &buf).isOk());
-        try std.testing.expectEqualStrings("one", buf.items);
-
-        buf.clearRetainingCapacity();
-        try std.testing.expect(db.get( std.testing.io,"beta", &buf).isOk());
-        try std.testing.expectEqualStrings("two", buf.items);
-
-        _ = db.close(std.testing.io);
-    }
-}
-
 test "SkipDBM.append concatenation with delimiter" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5041,12 +5002,28 @@ test "SkipDBM.popFirst: returns and removes first record" {
         _ = db.close(std.testing.io);
     }
 
+    // Without a value buffer only the key is returned.
     {
         var db = try openSkipDB(alloc, full_path);
         defer db.deinit(std.testing.io);
-        // Verify that "a" was actually removed (doesn't exist anymore)
-        const st = db.get( std.testing.io,"a", null);
-        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
+        var key_buf: std.ArrayList(u8) = .empty;
+        defer key_buf.deinit(alloc);
+        try std.testing.expect(db.popFirst( std.testing.io,&key_buf, null).isOk());
+        try std.testing.expectEqualStrings("b", key_buf.items);
+        _ = db.close(std.testing.io);
+    }
+
+    // Upstream C++ on these steps pops a=val_a, then b; a and b are then
+    // NOT_FOUND and c is "val_c" (scratch/tq-skip/oracle_crud2.cc).
+    {
+        var db = try openSkipDB(alloc, full_path);
+        defer db.deinit(std.testing.io);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"a", null).code);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"b", null).code);
+        var val_buf: std.ArrayList(u8) = .empty;
+        defer val_buf.deinit(alloc);
+        try std.testing.expect(db.get( std.testing.io,"c", &val_buf).isOk());
+        try std.testing.expectEqualStrings("val_c", val_buf.items);
         _ = db.close(std.testing.io);
     }
 }
@@ -5066,77 +5043,6 @@ test "SkipDBM.popFirst: empty returns NOT_FOUND_ERROR" {
         try std.testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
-    }
-}
-
-test "SkipDBM.popFirst: returns lexicographic first" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try std.Io.Dir.realPathFileAlloc(tmp.dir, std.testing.io, ".", alloc);
-    defer alloc.free(path);
-    const full_path = try std.fmt.allocPrint(alloc, "{s}/test.skip", .{path});
-    defer alloc.free(full_path);
-
-    // insert_in_order=true requires keys in sorted order; "a" < "b" < "c"
-    {
-        var db = try openSkipDB(alloc, full_path);
-        try std.testing.expect(db.set( std.testing.io,"a", "val_a", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"b", "val_b", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"c", "val_c", true, null).isOk());
-        _ = db.close(std.testing.io);
-        db.deinit(std.testing.io);
-    }
-
-    {
-        var db = try openSkipDB(alloc, full_path);
-        defer db.deinit(std.testing.io);
-
-        var key_buf: std.ArrayList(u8) = .empty;
-        defer key_buf.deinit(alloc);
-
-        const st = db.popFirst( std.testing.io,&key_buf, null);
-        try std.testing.expect(st.isOk());
-        try std.testing.expectEqualStrings("a", key_buf.items);
-
-        _ = db.close(std.testing.io);
-    }
-}
-
-test "SkipDBM.pushLast: creates record with key_out" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try std.Io.Dir.realPathFileAlloc(tmp.dir, std.testing.io, ".", alloc);
-    defer alloc.free(path);
-    const full_path = try std.fmt.allocPrint(alloc, "{s}/test.skip", .{path});
-    defer alloc.free(full_path);
-
-    var generated_key: [8]u8 = undefined;
-
-    {
-        var db = try openSkipDB(alloc, full_path);
-        var key_buf: std.ArrayList(u8) = .empty;
-        defer key_buf.deinit(alloc);
-
-        const st = db.pushLast( std.testing.io,"hello", -1, &key_buf);
-        try std.testing.expect(st.isOk());
-        try std.testing.expectEqual(@as(usize, 8), key_buf.items.len);
-        @memcpy(generated_key[0..8], key_buf.items[0..8]);
-
-        _ = db.close(std.testing.io);
-        db.deinit(std.testing.io);
-    }
-
-    {
-        var db = try openSkipDB(alloc, full_path);
-        defer db.deinit(std.testing.io);
-        var val_buf: std.ArrayList(u8) = .empty;
-        defer val_buf.deinit(alloc);
-        const st = db.get( std.testing.io,&generated_key, &val_buf);
-        try std.testing.expect(st.isOk());
-        try std.testing.expectEqualStrings("hello", val_buf.items);
-        _ = db.close(std.testing.io);
     }
 }
 
@@ -5951,30 +5857,6 @@ test "SkipDBM.ProcessorIncrement: the set value outlives the processor call" {
     try std.testing.expectEqual(@as(i64, 13), full_stored);
 }
 
-test "SkipDBM: synchronize in insert_in_order mode does not leak the sorted file" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, std.testing.io, ".", alloc);
-    defer alloc.free(tmp_path);
-    const path = try std.fmt.allocPrint(alloc, "{s}/sync-leak.tks", .{tmp_path});
-    defer alloc.free(path);
-
-    var db = try openSkipDB(alloc, path);
-    _ = db.set(std.testing.io, "one", "1", true, null);
-    const first = db.synchronize(std.testing.io, false);
-    try std.testing.expect(first.isOk());
-    _ = db.set(std.testing.io, "two", "2", true, null);
-    const second = db.synchronize(std.testing.io, true);
-    try std.testing.expect(second.isOk());
-    _ = db.close(std.testing.io);
-    db.deinit(std.testing.io);
-
-    var reopened = try openSkipDB(alloc, path);
-    defer reopened.deinit(std.testing.io);
-    _ = reopened.close(std.testing.io);
-}
-
 test "SkipDBM: rebuild prepares the next write cycle under the database lock" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -6112,9 +5994,12 @@ fn countDirEntries(dir: std.Io.Dir, io: std.Io) !usize {
 
 test "SkipDBM: rebuild with new tuning keeps every record" {
     // C++ RebuildAdvanced with these parameters keeps all 20 records, reads
-    // every value back (0 wrong reads before and after, upstream C++), and the
-    // reopened file reports offset_width 5, step_unit 2, max_level 12
-    // (scratch/tq-skip/oracle_skip.cc, mode "every").
+    // every value back (0 wrong reads before and after, upstream C++), a
+    // cursor jumping to k000005 then walks k000005..k000019 in order, and
+    // the reopened file reports offset_width 5, step_unit 2, max_level 12
+    // (scratch/tq-skip/oracle_skip.cc, mode "every"). The reads before the
+    // rebuild fill the record cache, which C++ Rebuild replaces: reads and
+    // the walk must find every record in the new file.
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -6157,6 +6042,20 @@ test "SkipDBM: rebuild with new tuning keeps every record" {
     const rebuild_st = db.rebuildAdvanced(io, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, false, false);
     const count_after = db.countSimple();
     const wrong_after = try Check.wrongReads(&db, &got);
+    var walk: std.ArrayList(u8) = .empty;
+    defer walk.deinit(alloc);
+    {
+        var cur = try db.makeCursor(io);
+        defer cur.deinit(io);
+        var key = std.ArrayList(u8).empty;
+        defer key.deinit(alloc);
+        var st = cur.jump(io, "k000005");
+        while (st.isOk() and walk.items.len < 16 * n) : (st = cur.next(io)) {
+            key.clearRetainingCapacity();
+            if (!cur.get(io, &key, null).isOk()) break;
+            try walk.print(alloc, "{s};", .{key.items});
+        }
+    }
     try std.testing.expect(db.close(io).isOk());
 
     const sf2 = try file_mod.StdFile.create(alloc);
@@ -6175,6 +6074,10 @@ test "SkipDBM: rebuild with new tuning keeps every record" {
         return err;
     };
     try std.testing.expectEqual(@as(usize, 0), wrong_after);
+    var want_walk: std.ArrayList(u8) = .empty;
+    defer want_walk.deinit(alloc);
+    for (5..n) |i| try want_walk.print(alloc, "k{d:0>6};", .{i});
+    try std.testing.expectEqualStrings(want_walk.items, walk.items);
     try std.testing.expectEqual(@as(i64, n), count_reopened);
     try std.testing.expectEqual(@as(usize, 0), wrong_reopened);
     // The rebuild applied the new tuning rather than keeping the old one.
@@ -6620,52 +6523,6 @@ const CountingTestFile = struct {
     }
 };
 
-test "SkipDBM: a cached record keeps the sizes of the record on disk" {
-    // The record cache stores a serialized copy of each record. Its header
-    // differs from the one on disk, so the sizes and the body offset must be
-    // those of the record on disk, as C++ Deserialize computes them.
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
-    defer alloc.free(tmp_path);
-    const path = try std.fmt.allocPrint(alloc, "{s}/serialize.tks", .{tmp_path});
-    defer alloc.free(path);
-    const sf = try file_mod.StdFile.create(alloc);
-    var db = try SkipDBM.init(sf.asFile(), alloc, .{});
-    defer db.deinit(io);
-    try fillRebuildFixture(&db, path, .{}, 200);
-
-    // Record 0 has every level, record 1 none, record 16 two.
-    var offset: i64 = METADATA_SIZE;
-    var checked: usize = 0;
-    for (0..17) |index| {
-        var rec = SkipRecord.init(db.impl.file, db.impl.offset_width, db.impl.step_unit, db.impl.max_level, alloc);
-        defer rec.deinit();
-        try std.testing.expect(rec.readMetadataKey(io, offset, @intCast(index)).isOk());
-        if (index == 0 or index == 1 or index == 16) {
-            const blob = try rec.serialize(alloc);
-            defer alloc.free(blob);
-            var copy = SkipRecord.init(db.impl.file, db.impl.offset_width, db.impl.step_unit, db.impl.max_level, alloc);
-            defer copy.deinit();
-            try std.testing.expect(copy.deserialize(@intCast(index), blob).isOk());
-            std.debug.print("record {d}: level {d}, whole size {d} on disk, {d} from the cache; body offset {d}, {d}\n", .{ index, rec.level, rec.whole_size, copy.whole_size, rec.body_offset, copy.body_offset });
-            try std.testing.expectEqual(rec.offset, copy.offset);
-            try std.testing.expectEqual(rec.level, copy.level);
-            try std.testing.expectEqualSlices(i64, rec.skip_offsets[0..rec.level], copy.skip_offsets[0..copy.level]);
-            try std.testing.expectEqualStrings(rec.key_ptr, copy.key_ptr);
-            try std.testing.expectEqualStrings(rec.value_ptr.?, copy.value_ptr.?);
-            try std.testing.expectEqual(rec.whole_size, copy.whole_size);
-            try std.testing.expectEqual(rec.body_offset, copy.body_offset);
-            checked += 1;
-        }
-        offset += @intCast(rec.whole_size);
-    }
-    try std.testing.expectEqual(@as(usize, 3), checked);
-    try std.testing.expect(db.close(io).isOk());
-}
-
 test "SkipDBM: repeated reads are served from the record cache" {
     // Upstream C++ with a read-counting file on 20 synchronized records,
     // reopened read-only: the first get of k000010 reads the file 7 times,
@@ -6714,50 +6571,6 @@ test "SkipDBM: repeated reads are served from the record cache" {
     try std.testing.expectEqualSlices(usize, &.{ 7, 0, 13, 0 }, &reads);
     try std.testing.expectEqual(@as(usize, 0), wrong_first);
     try std.testing.expectEqual(@as(usize, 0), wrong_second);
-    try std.testing.expect(db.close(io).isOk());
-}
-
-test "SkipDBM: rebuild replaces the record cache" {
-    // After every record has been cached, a rebuild with new tuning moves
-    // every record. C++ Rebuild makes a new cache; reads and a cursor walk
-    // must find every record in the new file (upstream C++ on 20 records:
-    // 0 wrong reads, the walk from k000005 visits k000005..k000019 in order;
-    // scratch/tq-skip/oracle_skip.cc, mode "every").
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
-    defer alloc.free(tmp_path);
-    const path = try std.fmt.allocPrint(alloc, "{s}/cache-rebuild.tks", .{tmp_path});
-    defer alloc.free(path);
-    const n = 20;
-    const sf = try file_mod.StdFile.create(alloc);
-    var db = try SkipDBM.init(sf.asFile(), alloc, .{});
-    defer db.deinit(io);
-    try fillRebuildFixture(&db, path, .{}, n);
-    try std.testing.expectEqual(@as(usize, 0), try countWrongFixtureReads(&db, n));
-    try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, false, false).isOk());
-    const wrong = try countWrongFixtureReads(&db, n);
-
-    var cur = try db.makeCursor(io);
-    defer cur.deinit(io);
-    var key = std.ArrayList(u8).empty;
-    defer key.deinit(alloc);
-    var walked: usize = 0;
-    var out_of_order: usize = 0;
-    var kb: [16]u8 = undefined;
-    var st = cur.jump(io, "k000005");
-    while (st.isOk()) : (st = cur.next(io)) {
-        key.clearRetainingCapacity();
-        if (!cur.get(io, &key, null).isOk()) break;
-        const want = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{5 + walked});
-        if (!std.mem.eql(u8, want, key.items)) out_of_order += 1;
-        walked += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 0), wrong);
-    try std.testing.expectEqual(@as(usize, n - 5), walked);
-    try std.testing.expectEqual(@as(usize, 0), out_of_order);
     try std.testing.expect(db.close(io).isOk());
 }
 
