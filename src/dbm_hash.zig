@@ -3622,14 +3622,6 @@ const SeqCollector = struct {
     }
 };
 
-test "HashDBM.init and deinit: no open" {
-    // StdFile ownership transfers to HashDBM via asFile(); db.deinit() frees it.
-    const std_file = try file_mod.StdFile.create(std.testing.allocator);
-    var db = try HashDBM.init(std_file.asFile(), 0, std.testing.allocator);
-    defer db.deinit(std.testing.io);
-    try std.testing.expect(!db.isOpen());
-}
-
 test "HashDBM.open and close: creates file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3638,43 +3630,23 @@ test "HashDBM.open and close: creates file" {
     var full_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/test.hash", .{path});
 
+    // StdFile ownership transfers to HashDBM via asFile(); db.deinit() frees it.
     const std_file = try file_mod.StdFile.create(std.testing.allocator);
     var db = try HashDBM.init(std_file.asFile(), 1024, std.testing.allocator);
     defer db.deinit(std.testing.io);
+    try std.testing.expect(!db.isOpen());
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "test.hash", .{}));
 
     const st_open = db.open(std.testing.io, full_path, true, .{});
     try std.testing.expect(st_open.isOk());
     try std.testing.expect(db.isOpen());
     try std.testing.expect(db.isWritable());
+    _ = try tmp.dir.statFile(std.testing.io, "test.hash", .{});
 
     const st_close = db.close(std.testing.io);
     try std.testing.expect(st_close.isOk());
     try std.testing.expect(!db.isOpen());
-}
-
-test "HashDBM.set and get: basic CRUD" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, std.testing.io, ".", &path_buf)];
-    var full_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/test.hash", .{path});
-
-    const std_file = try file_mod.StdFile.create(std.testing.allocator);
-    var db = try HashDBM.init(std_file.asFile(), 1024, std.testing.allocator);
-    defer db.deinit(std.testing.io);
-    try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
-
-    try std.testing.expect(db.set(std.testing.io, "hello", "world", true, null).isOk());
-    try std.testing.expect(db.set(std.testing.io, "foo", "bar", true, null).isOk());
-
-    var val: std.ArrayList(u8) = .empty;
-    defer val.deinit(std.testing.allocator);
-    try std.testing.expect(db.get(std.testing.io, "hello", &val).isOk());
-    try std.testing.expectEqualStrings("world", val.items);
-
-    try std.testing.expect(db.get(std.testing.io, "missing", null).code == .NOT_FOUND_ERROR);
-    try std.testing.expect(db.close(std.testing.io).isOk());
+    _ = try tmp.dir.statFile(std.testing.io, "test.hash", .{});
 }
 
 test "HashDBM.set: overwrite=false returns DUPLICATION_ERROR" {
@@ -3691,25 +3663,6 @@ test "HashDBM.set: overwrite=false returns DUPLICATION_ERROR" {
     try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
     try std.testing.expect(db.set(std.testing.io, "key", "val1", true, null).isOk());
     try std.testing.expect(db.set(std.testing.io, "key", "val2", false, null).code == .DUPLICATION_ERROR);
-    try std.testing.expect(db.close(std.testing.io).isOk());
-}
-
-test "HashDBM.remove: existing key" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, std.testing.io, ".", &path_buf)];
-    var full_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/test.hash", .{path});
-
-    const std_file = try file_mod.StdFile.create(std.testing.allocator);
-    var db = try HashDBM.init(std_file.asFile(), 1024, std.testing.allocator);
-    defer db.deinit(std.testing.io);
-    try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
-    try std.testing.expect(db.set(std.testing.io, "k", "v", true, null).isOk());
-    try std.testing.expect(db.remove(std.testing.io, "k").isOk());
-    try std.testing.expect(db.get(std.testing.io, "k", null).code == .NOT_FOUND_ERROR);
-    try std.testing.expect(db.remove(std.testing.io, "k").code == .NOT_FOUND_ERROR);
     try std.testing.expect(db.close(std.testing.io).isOk());
 }
 
@@ -3858,40 +3811,6 @@ test "HashDBM.getOpaqueMetadata and setOpaqueMetadata: roundtrip" {
     try std.testing.expect(db.setOpaqueMetadata(meta_data).isOk());
     const got = db.getOpaqueMetadata();
     try std.testing.expectEqualStrings(meta_data, got[0..meta_data.len]);
-    try std.testing.expect(db.close(std.testing.io).isOk());
-}
-
-test "HashDBM.Cursor: first and next" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, std.testing.io, ".", &path_buf)];
-    var full_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/test.hash", .{path});
-
-    const std_file = try file_mod.StdFile.create(std.testing.allocator);
-    var db = try HashDBM.init(std_file.asFile(), 1024, std.testing.allocator);
-    defer db.deinit(std.testing.io);
-    try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
-    try std.testing.expect(db.set(std.testing.io, "a", "1", true, null).isOk());
-    try std.testing.expect(db.set(std.testing.io, "b", "2", true, null).isOk());
-
-    var iter = try db.makeCursor(std.testing.io);
-    defer iter.deinit(std.testing.io);
-
-    try std.testing.expect(iter.first(std.testing.io).isOk());
-
-    var count: i64 = 0;
-    var k: std.ArrayList(u8) = .empty;
-    defer k.deinit(std.testing.allocator);
-    var v: std.ArrayList(u8) = .empty;
-    defer v.deinit(std.testing.allocator);
-
-    while (iter.get(std.testing.io, &k, &v).isOk()) {
-        count += 1;
-        if (iter.next(std.testing.io).code == .NOT_FOUND_ERROR) break;
-    }
-    try std.testing.expectEqual(@as(i64, 2), count);
     try std.testing.expect(db.close(std.testing.io).isOk());
 }
 
@@ -4155,27 +4074,6 @@ test "HashDBM.TuningParameters: enum defaults compile" {
 // HashDBM lifecycle, CRUD, iterator, and UpdateLogger tests
 // ---------------------------------------------------------------------------
 
-test "HashDBM: open/close lifecycle and isOpen" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dir_path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, std.testing.io, ".", &path_buf)];
-    var full_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/lifecycle.tkh", .{dir_path});
-
-    const std_file = try file_mod.StdFile.create(alloc);
-    var db = try HashDBM.init(std_file.asFile(), 1024, alloc);
-    defer db.deinit(std.testing.io);
-
-    try std.testing.expect(!db.isOpen());
-    try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
-    try std.testing.expect(db.isOpen());
-    try std.testing.expect(db.close(std.testing.io).isOk());
-    try std.testing.expect(!db.isOpen());
-}
-
 test "HashDBM: set, get, remove, countSimple" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4205,6 +4103,10 @@ test "HashDBM: set, get, remove, countSimple" {
     try std.testing.expect(db.remove(std.testing.io, "alpha").isOk());
     try std.testing.expect(db.get(std.testing.io, "alpha", null).code == .NOT_FOUND_ERROR);
     try std.testing.expectEqual(@as(i64, 1), db.countSimple());
+    try std.testing.expect(db.remove(std.testing.io, "alpha").code == .NOT_FOUND_ERROR);
+    try std.testing.expectEqual(@as(i64, 1), db.countSimple());
+    try std.testing.expect(db.get(std.testing.io, "beta", &val).isOk());
+    try std.testing.expectEqualStrings("two", val.items);
 
     try std.testing.expect(db.close(std.testing.io).isOk());
 }
@@ -4219,8 +4121,11 @@ test "HashDBM: iterator forward traversal" {
     var full_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/iter.tkh", .{dir_path});
 
+    // 1031 buckets: upstream rounds a bucket count up to a prime
+    // (GetHashBucketSize) and the port does not, so 1031 gives both the same
+    // table and the same iteration order.
     const std_file = try file_mod.StdFile.create(alloc);
-    var db = try HashDBM.init(std_file.asFile(), 1024, alloc);
+    var db = try HashDBM.init(std_file.asFile(), 1031, alloc);
     defer db.deinit(std.testing.io);
     try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
 
@@ -4232,22 +4137,19 @@ test "HashDBM: iterator forward traversal" {
     defer iter.deinit(std.testing.io);
     try std.testing.expect(iter.first(std.testing.io).isOk());
 
-    var seen: usize = 0;
-    while (true) {
-        var key: std.ArrayList(u8) = .empty;
-        defer key.deinit(alloc);
-        var value: std.ArrayList(u8) = .empty;
-        defer value.deinit(alloc);
-
-        const st = iter.get(std.testing.io, &key, &value);
-        if (st.code == .NOT_FOUND_ERROR) break;
-        try std.testing.expect(st.isOk());
-        try std.testing.expect(key.items.len > 0);
-        try std.testing.expect(value.items.len > 0);
-        seen += 1;
-        _ = iter.next(std.testing.io);
+    // Upstream C++ visits key2, key1, key3 (tq-hash/oracle_hash2.cc).
+    const expected = [_][2][]const u8{ .{ "key2", "val2" }, .{ "key1", "val1" }, .{ "key3", "val3" } };
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(alloc);
+    var value: std.ArrayList(u8) = .empty;
+    defer value.deinit(alloc);
+    for (expected) |kv| {
+        try std.testing.expect(iter.get(std.testing.io, &key, &value).isOk());
+        try std.testing.expectEqualStrings(kv[0], key.items);
+        try std.testing.expectEqualStrings(kv[1], value.items);
+        try std.testing.expect(iter.next(std.testing.io).isOk());
     }
-    try std.testing.expectEqual(@as(usize, 3), seen);
+    try std.testing.expectEqual(lib_common.Code.NOT_FOUND_ERROR, iter.get(std.testing.io, &key, &value).code);
 
     try std.testing.expect(db.close(std.testing.io).isOk());
 }
@@ -5155,49 +5057,13 @@ test "HashDBM repairs legacy v0.1.0 bare 0xC0 void records via rebuild and impor
     try std.testing.expect(db.close(io).isOk());
 }
 
-test "HashDBM voidRecord preserves valid checksum (including 0xDD collision)" {
+test "HashDBM scanners advance past 0xDD void slots by whole_size, not align_size" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
     // Invalid magic checksum must return null, never panic.
     const bad_magic = [_]u8{ RECORD_MAGIC_VOID, 0, 0, 0, 0, 1, 1, 0 }; // checksum 0 < 3
     try std.testing.expect(readRecordHeader(&bad_magic, 4) == null);
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_len = try tmp.dir.realPathFile(io, ".", &path_buf);
-    const full_path = try std.fmt.allocPrint(alloc, "{s}/void_chk.tkh", .{path_buf[0..tmp_len]});
-    defer alloc.free(full_path);
-
-    // Find a key/value pair whose computeMagicChecksum == 29 so voided magic == 0xDD (PADDING_TOP_MAGIC).
-    var key_29: [4]u8 = .{ 'k', '0', '0', '0' };
-    while (computeMagicChecksum(&key_29, "val") != 29) {
-        key_29[3] +%= 1;
-        if (key_29[3] == 0) key_29[2] +%= 1;
-    }
-
-    const std_file = try file_mod.StdFile.create(alloc);
-    var db = try HashDBM.init(std_file.asFile(), 128, alloc);
-    defer db.deinit(io);
-    try std.testing.expect(db.openAdvanced(io, full_path, true, .{ .truncate = true }, .{ .align_pow = 4, .num_buckets = 128 }).isOk());
-    try std.testing.expect(db.set(io, &key_29, "val", true, null).isOk());
-    try std.testing.expect(db.set(io, "survivor", "ok", true, null).isOk());
-    // Delete key_29 -> writes VOID record with magic 0xC0 | 29 == 0xDD.
-    try std.testing.expect(db.remove(io, &key_29).isOk());
-    try std.testing.expect(db.validateRecords(io, 0, 0).isOk());
-    try std.testing.expect(db.rebuild(io).isOk());
-    try std.testing.expect(db.validateRecords(io, 0, 0).isOk());
-    var got = std.ArrayList(u8).empty;
-    defer got.deinit(alloc);
-    try std.testing.expect(db.get(io, "survivor", &got).isOk());
-    try std.testing.expectEqualStrings("ok", got.items);
-    try std.testing.expect(db.close(io).isOk());
-}
-
-test "HashDBM scanners advance past 0xDD void slots by whole_size, not align_size" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
