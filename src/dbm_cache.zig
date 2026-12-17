@@ -3424,49 +3424,30 @@ test "CacheDBM.*Multi: bulk set/get/remove/append" {
     try std.testing.expectEqualStrings("val3_appended", got);
 }
 
-test "CacheDBM.Iterator: basic iteration" {
+test "CacheDBM.Iterator: visits every record in upstream's order, then null" {
     const alloc = std.testing.allocator;
     var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
     defer db.deinit(std.testing.io);
 
-    _ = db.set(std.testing.io, "a", "1", true, null);
-    _ = db.set(std.testing.io, "b", "2", true, null);
-    _ = db.set(std.testing.io, "c", "3", true, null);
+    // c and j share slot 3, a and b have slots of their own.
+    _ = db.set(std.testing.io, "a", "av", true, null);
+    _ = db.set(std.testing.io, "b", "bv", true, null);
+    _ = db.set(std.testing.io, "c", "cv", true, null);
+    _ = db.set(std.testing.io, "j", "jv", true, null);
 
     var iter = try db.iterate(alloc, std.testing.io);
     defer iter.deinit(std.testing.io);
-    
-    var count: usize = 0;
+
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(alloc);
     while (try iter.next(std.testing.io)) |entry| {
-        _ = entry.key;
-        _ = entry.value;
-        count += 1;
+        try got.print(alloc, "{s}={s} ", .{ entry.key, entry.value });
     }
-    try std.testing.expectEqual(3, count);
-}
-
-test "CacheDBM.Iterator: lifetime contract" {
-    const alloc = std.testing.allocator;
-    var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
-    defer db.deinit(std.testing.io);
-
-    _ = db.set(std.testing.io, "a", "1", true, null);
-    _ = db.set(std.testing.io, "b", "2", true, null);
-
-    var iter = try db.iterate(alloc, std.testing.io);
-    defer iter.deinit(std.testing.io);
-    
-    const first = try iter.next(std.testing.io);
-    try std.testing.expect(first != null);
-    
-    // Copy before next() to demonstrate lifetime contract.
-    const key_copy = try alloc.dupe(u8, first.?.key);
-    defer alloc.free(key_copy);
-    
-    // Second next() — first.?.key is now invalid.
-    _ = try iter.next(std.testing.io);
-    // key_copy is still valid here.
-    try std.testing.expect(key_copy.len > 0);
+    // Slot by slot, each slot least recently used first: upstream C++
+    // iterates c j b a (scratch/tq-baby-cache/slots.cc).
+    try std.testing.expectEqualStrings("c=cv j=jv b=bv a=av ", got.items);
+    // Exhausted for good.
+    try std.testing.expect((try iter.next(std.testing.io)) == null);
 }
 
 /// The value an increment processor hands back is stored by the database
