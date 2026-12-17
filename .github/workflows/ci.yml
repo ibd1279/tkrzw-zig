@@ -30,4 +30,5 @@ jobs:
         run: zig build
 
       - name: Run test suite with deadlock timeout
-        run: timeout 300 zig build test --summary all
+        timeout-minutes: 5
+        run: zig build test --summary all
