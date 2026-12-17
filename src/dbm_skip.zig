@@ -4337,11 +4337,17 @@ test "SkipDBM.append concatenation with delimiter" {
     {
         var db = try openSkipDB(alloc, file_path);
         try std.testing.expect(db.append( std.testing.io,"key1", "world", " ").isOk());
+        // Upstream merges without a reducer keep every record of a key and
+        // Get returns the oldest; the port keeps the last one. ReduceToLast
+        // leaves only the new value in both, as upstream documents for
+        // replacing values.
+        try std.testing.expect(db.synchronizeAdvanced(std.testing.io, false, reduceToLast).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
 
-    // Read phase: verify concatenated value.
+    // Read phase: verify concatenated value (upstream C++: "hello world";
+    // scratch/tq-skip/oracle_crud2.cc).
     {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
@@ -4608,11 +4614,17 @@ test "SkipDBM.compareExchange: match and exchange" {
         try std.testing.expect(st.isOk());
         try std.testing.expect(found == true);
         try std.testing.expectEqualStrings("foo", actual_buf.items);
+        // Upstream merges without a reducer keep every record of a key and
+        // Get returns the oldest; the port keeps the last one. ReduceToLast
+        // leaves only the new value in both, as upstream documents for
+        // replacing values.
+        try std.testing.expect(db.synchronizeAdvanced(std.testing.io, false, reduceToLast).isOk());
 
         _ = db.close(std.testing.io);
     }
 
     {
+        // Upstream C++: "bar" (scratch/tq-skip/oracle_crud2.cc).
         var db = try openSkipDB(alloc, full_path);
         defer db.deinit(std.testing.io);
         var val_buf: std.ArrayList(u8) = .empty;
@@ -4896,6 +4908,11 @@ test "SkipDBM.increment: existing key adds delta" {
         const st = db.increment( std.testing.io,"counter", 5, &current, 0);
         try std.testing.expect(st.isOk());
         try std.testing.expectEqual(@as(i64, 15), current);
+        // Upstream merges without a reducer keep every record of a key and
+        // Get returns the oldest; the port keeps the last one. ReduceToLast
+        // leaves only the new value in both, as upstream documents for
+        // replacing values.
+        try std.testing.expect(db.synchronizeAdvanced(std.testing.io, false, reduceToLast).isOk());
 
         _ = db.close(std.testing.io);
     }
@@ -4907,8 +4924,8 @@ test "SkipDBM.increment: existing key adds delta" {
         defer val_buf.deinit(alloc);
         const st = db.get( std.testing.io,"counter", &val_buf);
         try std.testing.expect(st.isOk());
-        const decoded = @as(i64, @bitCast(str_util.strToIntBigEndian(val_buf.items)));
-        try std.testing.expectEqual(@as(i64, 15), decoded);
+        // Upstream C++: 00 00 00 00 00 00 00 0f (scratch/tq-skip/oracle_crud2.cc).
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 15 }, val_buf.items);
         _ = db.close(std.testing.io);
     }
 }
@@ -5574,6 +5591,11 @@ test "SkipDBM.*Multi: bulk set/get/remove/append" {
         var db = try openSkipDB(alloc, file_path);
         const app = [_][2][]const u8{.{ "key3", "_appended" }};
         try std.testing.expect(db.appendMulti( std.testing.io,&app, "").isOk());
+        // Upstream merges without a reducer keep every record of a key and
+        // Get returns the oldest; the port keeps the last one. ReduceToLast
+        // leaves only the new value in both, as upstream documents for
+        // replacing values.
+        try std.testing.expect(db.synchronizeAdvanced(std.testing.io, false, reduceToLast).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
