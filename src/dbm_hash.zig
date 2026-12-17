@@ -1908,7 +1908,11 @@ const HashDBMImpl = struct {
     }
 
     fn clearImpl(self: *HashDBMImpl, io: std.Io) Status {
-        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+        return self.clearImplWithPolicy(io, self.lockPolicy(io));
+    }
+
+    fn clearImplWithPolicy(self: *HashDBMImpl, io: std.Io, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
@@ -1939,7 +1943,11 @@ const HashDBMImpl = struct {
     }
 
     fn synchronizeImpl(self: *HashDBMImpl, io: std.Io, hard: bool) Status {
-        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+        return self.synchronizeImplWithPolicy(io, hard, self.lockPolicy(io));
+    }
+
+    fn synchronizeImplWithPolicy(self: *HashDBMImpl, io: std.Io, hard: bool, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
@@ -1979,7 +1987,11 @@ const HashDBMImpl = struct {
     }
 
     fn rebuildImpl(self: *HashDBMImpl, io: std.Io, params: HashDBM.TuningParameters, skip_broken_records: bool, sync_hard: bool) Status {
-        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+        return self.rebuildImplWithPolicy(io, params, skip_broken_records, sync_hard, self.lockPolicy(io));
+    }
+
+    fn rebuildImplWithPolicy(self: *HashDBMImpl, io: std.Io, params: HashDBM.TuningParameters, skip_broken_records: bool, sync_hard: bool, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
@@ -2300,7 +2312,9 @@ const HashDBMImpl = struct {
     }
 
     fn checkHashChain(self: *HashDBMImpl, io: std.Io, offset: i64, key: []const u8, bucket_index: i64) Status {
-        if (!self.record_mutex.lockOneSharedByIndex(bucket_index)) return Status.init(.SYSTEM_ERROR);
+        const locked = self.record_mutex.lockOneSharedByIndexWithPolicy(bucket_index, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
+        if (!locked) return Status.init(.SYSTEM_ERROR);
         defer self.record_mutex.unlockOneShared(bucket_index);
 
         const appending = (self.static_flags & STATIC_FLAG_UPDATE_APPENDING) != 0;
@@ -2479,15 +2493,18 @@ const HashDBMImpl = struct {
     // Records with the REMOVE operation suppress later same-key records,
     // as in the official dead_keys set.
     fn readNextBucketRecords(self: *HashDBMImpl, io: std.Io, iter: *HashDBMIteratorImpl) Status {
+        const policy = self.lockPolicy(io);
         while (true) {
             const b = iter.bucket_index;
             if (b < 0 or b >= self.num_buckets) break;
-            iter.bucket_index = b + 1;
 
             // Shared record lock while walking the bucket chain, mirroring
             // the official ScopedHashLock: a concurrent writable process()
             // cannot mutate the chain mid-walk.
-            if (!self.record_mutex.lockOneSharedByIndex(b)) return Status.init(.SYSTEM_ERROR);
+            const locked = self.record_mutex.lockOneSharedByIndexWithPolicy(b, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
+            if (!locked) return Status.init(.SYSTEM_ERROR);
+            iter.bucket_index = b + 1;
             const st = self.readBucketRecordsLocked(io, iter, b);
             self.record_mutex.unlockOneShared(b);
             if (st.code != .NOT_FOUND_ERROR) return st;
@@ -2685,11 +2702,6 @@ const HashDBMImpl = struct {
         if (!st.isOk()) return st;
         const first_key = iter.keys.items[0];
 
-        if (key_out) |ko| {
-            ko.clearRetainingCapacity();
-            ko.appendSlice(self.allocator, first_key) catch return Status.init(.SYSTEM_ERROR);
-        }
-
         var status = Status.init(.SUCCESS);
         var proc = ProcessorGet{
             .status = &status,
@@ -2706,6 +2718,11 @@ const HashDBMImpl = struct {
         const pst = self.processImpl(io, first_key, &proc, false, bucket_index);
         self.record_mutex.unlockOneShared(bucket_index);
         if (!pst.isOk()) return pst;
+        if (!status.isOk()) return status;
+        if (key_out) |ko| {
+            ko.clearRetainingCapacity();
+            ko.appendSlice(self.allocator, first_key) catch return Status.init(.SYSTEM_ERROR);
+        }
         return status;
     }
 };
@@ -2996,8 +3013,18 @@ pub const HashDBM = struct {
         return .default;
     }
 
-    /// Switches the open database to appending update mode, updating the on-disk header.
-    /// Matches C++ HashDBM::SetUpdateModeAppending().
+    pub fn clearWithPolicy(self: *HashDBM, io: std.Io, policy: thread_util.LockPolicy) Status {
+        return self.impl.clearImplWithPolicy(io, policy);
+    }
+
+    pub fn synchronizeWithPolicy(self: *HashDBM, io: std.Io, hard: bool, policy: thread_util.LockPolicy) Status {
+        return self.impl.synchronizeImplWithPolicy(io, hard, policy);
+    }
+
+    pub fn rebuildWithPolicy(self: *HashDBM, io: std.Io, policy: thread_util.LockPolicy) Status {
+        return self.impl.rebuildImplWithPolicy(io, .{}, false, false, policy);
+    }
+
     pub fn setLockTimeoutNs(self: *HashDBM, timeout_ns: i64) void {
         self.impl.lock_timeout_ns.store(timeout_ns, .monotonic);
     }
@@ -3006,6 +3033,8 @@ pub const HashDBM = struct {
         return self.impl.lock_timeout_ns.load(.monotonic);
     }
 
+    /// Switches the open database to appending update mode, updating the on-disk header.
+    /// Matches C++ HashDBM::SetUpdateModeAppending().
     pub fn setUpdateModeAppending(self: *HashDBM, io: std.Io) Status {
         thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
             return thread_util.lockErrorToStatus(err);
@@ -3385,7 +3414,10 @@ pub const HashDBM = struct {
                     }
                     return RecordAction{ .set = p.value };
                 }
-                pub fn processEmpty(_: *@This(), _: []const u8) RecordAction { return .noop; }
+                pub fn processEmpty(p: *@This(), _: []const u8) RecordAction {
+                    p.status = Status.init(.NOT_FOUND_ERROR);
+                    return .noop;
+                }
             };
             var proc = SetProc{ .value = value, .old_key = old_key, .old_value = old_value, .allocator = self.allocator };
             const st = self.process(io, &proc, true);
@@ -3461,6 +3493,7 @@ pub const HashDBM = struct {
 
     pub fn makeCursor(self: *HashDBM, io: std.Io) !Cursor {
         const iter_impl = try self.allocator.create(HashDBMIteratorImpl);
+        errdefer self.allocator.destroy(iter_impl);
         iter_impl.* = HashDBMIteratorImpl{
             .dbm = self.impl,
             .bucket_index = -1, // exhausted until first(io) called
@@ -3468,12 +3501,8 @@ pub const HashDBM = struct {
             .allocator = self.allocator,
         };
         try thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io));
-        self.impl.iterators.append(self.allocator, iter_impl) catch {
-            self.impl.mutex.unlock(io);
-            self.allocator.destroy(iter_impl);
-            return error.OutOfMemory;
-        };
-        self.impl.mutex.unlock(io);
+        defer self.impl.mutex.unlock(io);
+        try self.impl.iterators.append(self.allocator, iter_impl);
         return Cursor{ .impl = iter_impl, .allocator = self.allocator };
     }
 
@@ -4320,7 +4349,10 @@ pub const HashDBM = struct {
 
     /// Exports all records from this DBM to dest (any DBM with a set() method).
     pub fn export_(self: *HashDBM, io: std.Io, dest: anytype) Status {
-        var iter = self.makeCursor(io) catch return Status.init(.SYSTEM_ERROR);
+        var iter = self.makeCursor(io) catch |err| return switch (err) {
+            error.WouldBlock, error.TimedOut => |le| thread_util.lockErrorToStatus(le),
+            else => Status.init(.SYSTEM_ERROR),
+        };
         defer iter.deinit(io);
         var st = iter.first(io);
         if (st.code == .NOT_FOUND_ERROR) return Status.init(.SUCCESS);
@@ -4331,17 +4363,18 @@ pub const HashDBM = struct {
             var val_list: std.ArrayList(u8) = .empty;
             defer val_list.deinit(self.allocator);
             const st_get = iter.get(io, &key_list, &val_list);
-            if (!st_get.isOk()) break;
+            if (st_get.code == .NOT_FOUND_ERROR) break;
+            if (!st_get.isOk()) return st_get;
             const st_set = dest.set(io, key_list.items, val_list.items, true, null);
             if (!st_set.isOk()) return st_set;
             st = iter.next(io);
-            if (!st.isOk()) break;
+            if (st.code == .NOT_FOUND_ERROR) break;
+            if (!st.isOk()) return st;
         }
         return Status.init(.SUCCESS);
     }
 
-    /// Atomically checks multiple expected conditions then applies multiple desired changes.
-    /// Matches C++ DBM::CompareExchangeMulti().
+    /// Checks multiple expected conditions then applies multiple desired changes.
     pub fn compareExchangeMulti(
         self: *HashDBM,
         io: std.Io,
@@ -4356,12 +4389,15 @@ pub const HashDBM = struct {
             switch (cond.value) {
                 .absent => {
                     if (get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code != .NOT_FOUND_ERROR) return get_st;
                 },
                 .any => {
-                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code == .NOT_FOUND_ERROR) return Status.init(.INFEASIBLE_ERROR);
+                    if (!get_st.isOk()) return get_st;
                 },
                 .exact => |exp_val| {
-                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code == .NOT_FOUND_ERROR) return Status.init(.INFEASIBLE_ERROR);
+                    if (!get_st.isOk()) return get_st;
                     if (!std.mem.eql(u8, val_list.items, exp_val)) return Status.init(.INFEASIBLE_ERROR);
                 },
             }
@@ -6601,7 +6637,7 @@ test "HashDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB and bucket lo
     var val: std.ArrayList(u8) = .empty;
     defer val.deinit(alloc);
 
-    // 1. Contended outer DB mutex.
+    // 1. Contended outer DB mutex (including makeCursor zero-leak and compareExchangeMulti .absent safety).
     db.impl.mutex.lockUncancelable(io);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.get(io, "k1", &val).code);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k2", "v2", true, null).code);
@@ -6610,15 +6646,33 @@ test "HashDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB and bucket lo
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.rebuild(io).code);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.synchronize(io, false).code);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.validateRecords(io, -1, -1).code);
+    try std.testing.expectError(error.WouldBlock, db.makeCursor(io));
+    const exp_abs = [_]dbm_mod.CompareExpectedEntry{.{ .key = "k1", .value = .absent }};
+    const des_set = [_]dbm_mod.CompareDesiredEntry{.{ .key = "k1", .value = .{ .set = "corrupted" } }};
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.compareExchangeMulti(io, &exp_abs, &des_set).code);
     db.impl.mutex.unlock(io);
 
-    // 2. Contended bucket slot lock (HashMutex).
+    // 2. Contended bucket slot lock (HashMutex), including Cursor.get leaving key_out clean.
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try std.testing.expect(cur.first(io).isOk());
     const held_bucket = db.impl.record_mutex.lockOne("k1");
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.get(io, "k1", &val).code);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k1", "v2", true, null).code);
+    var kout: std.ArrayList(u8) = .empty;
+    defer kout.deinit(alloc);
+    try kout.appendSlice(alloc, "untouched");
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, cur.get(io, &kout, &val).code);
+    try std.testing.expectEqualStrings("untouched", kout.items);
     db.setLockTimeoutNs(2_000_000);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.remove(io, "k1").code);
     db.impl.record_mutex.unlockOne(held_bucket);
+
+    // 3. Cursor.set on concurrently deleted key must return NOT_FOUND_ERROR (not SUCCESS).
+    try std.testing.expect(db.set(io, "delme", "x", true, null).isOk());
+    try std.testing.expect(cur.jump(io, "delme").isOk());
+    try std.testing.expect(db.remove(io, "delme").isOk());
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.set(io, "y", null, null).code);
 
     // 3. Database remains healthy and untouched.
     db.setLockTimeoutNs(0);

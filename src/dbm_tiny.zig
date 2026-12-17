@@ -798,7 +798,11 @@ const TinyDBMImpl = struct {
     // -----------------------------------------------------------------------
 
     fn clear(self: *TinyDBMImpl, io: std.Io) Status {
-        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+        return self.clearWithPolicy(io, self.lockPolicy(io));
+    }
+
+    fn clearWithPolicy(self: *TinyDBMImpl, io: std.Io, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
@@ -815,9 +819,13 @@ const TinyDBMImpl = struct {
     }
 
     fn rebuild(self: *TinyDBMImpl, io: std.Io, num_buckets_req: i64) Status {
+        return self.rebuildWithPolicy(io, num_buckets_req, self.lockPolicy(io));
+    }
+
+    fn rebuildWithPolicy(self: *TinyDBMImpl, io: std.Io, num_buckets_req: i64, policy: thread_util.LockPolicy) Status {
         // No update logger call here — C++ Rebuild also skips WriteClear(). Rebuild
         // only rehashes buckets; existing WAL entries remain valid.
-        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
@@ -862,7 +870,11 @@ const TinyDBMImpl = struct {
     }
 
     fn synchronize(self: *TinyDBMImpl, io: std.Io, hard: bool) Status {
-        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+        return self.synchronizeWithPolicy(io, hard, self.lockPolicy(io));
+    }
+
+    fn synchronizeWithPolicy(self: *TinyDBMImpl, io: std.Io, hard: bool, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
@@ -1189,19 +1201,22 @@ fn iterJump(self: *TinyDBMIteratorImpl, io: std.Io, key: []const u8) Status {
         return thread_util.lockErrorToStatus(err);
     defer dbm.mutex.unlockShared(io);
 
-    self.bucket_index.store(-1, .release);
-    for (self.keys.items) |k| self.allocator.free(k);
-    self.keys.clearRetainingCapacity();
-
-    {
+    const target_bucket = blk: {
         const bucket_index = dbm.record_mutex.lockOneSharedWithPolicy(key, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer dbm.record_mutex.unlockOneShared(bucket_index);
-        self.bucket_index.store(bucket_index, .release);
-    }
+        break :blk bucket_index;
+    };
+
+    self.bucket_index.store(target_bucket, .release);
+    for (self.keys.items) |k| self.allocator.free(k);
+    self.keys.clearRetainingCapacity();
 
     const st = dbm.readNextBucketRecords(self, io, policy);
-    if (!st.isOk()) return st;
+    if (!st.isOk()) {
+        self.bucket_index.store(-1, .release);
+        return st;
+    }
 
     // Find the key in the loaded batch.
     var found_idx: ?usize = null;
@@ -1726,6 +1741,18 @@ pub const TinyDBM = struct {
 
     pub fn close(self: *TinyDBM, io: std.Io) Status {
         return self.impl.closeImpl(io);
+    }
+
+    pub fn clearWithPolicy(self: *TinyDBM, io: std.Io, policy: thread_util.LockPolicy) Status {
+        return self.impl.clearWithPolicy(io, policy);
+    }
+
+    pub fn synchronizeWithPolicy(self: *TinyDBM, io: std.Io, hard: bool, policy: thread_util.LockPolicy) Status {
+        return self.impl.synchronizeWithPolicy(io, hard, policy);
+    }
+
+    pub fn rebuildWithPolicy(self: *TinyDBM, io: std.Io, policy: thread_util.LockPolicy) Status {
+        return self.impl.rebuildWithPolicy(io, -1, policy);
     }
 
     pub fn setLockTimeoutNs(self: *TinyDBM, timeout_ns: i64) void {
@@ -2350,7 +2377,10 @@ pub const TinyDBM = struct {
 
     /// Exports all records from this DBM to dest (any DBM with a set() method).
     pub fn export_(self: *TinyDBM, io: std.Io, dest: anytype) Status {
-        var iter = self.makeCursor(io) catch return Status.init(.SYSTEM_ERROR);
+        var iter = self.makeCursor(io) catch |err| return switch (err) {
+            error.WouldBlock, error.TimedOut => |le| thread_util.lockErrorToStatus(le),
+            else => Status.init(.SYSTEM_ERROR),
+        };
         defer iter.deinit(io);
         var st = iter.first(io);
         if (st.code == .NOT_FOUND_ERROR) return Status.init(.SUCCESS);
@@ -2361,16 +2391,18 @@ pub const TinyDBM = struct {
             var val_list: std.ArrayList(u8) = .empty;
             defer val_list.deinit(self.allocator);
             const st_get = iter.get(io, &key_list, &val_list);
-            if (!st_get.isOk()) break;
+            if (st_get.code == .NOT_FOUND_ERROR) break;
+            if (!st_get.isOk()) return st_get;
             const st_set = dest.set(io, key_list.items, val_list.items, true, null);
             if (!st_set.isOk()) return st_set;
             st = iter.next(io);
-            if (!st.isOk()) break;
+            if (st.code == .NOT_FOUND_ERROR) break;
+            if (!st.isOk()) return st;
         }
         return Status.init(.SUCCESS);
     }
 
-    /// Atomically checks multiple expected conditions then applies multiple desired changes.
+    /// Checks multiple expected conditions then applies multiple desired changes.
     pub fn compareExchangeMulti(
         self: *TinyDBM,
         io: std.Io,
@@ -2384,12 +2416,15 @@ pub const TinyDBM = struct {
             switch (cond.value) {
                 .absent => {
                     if (get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code != .NOT_FOUND_ERROR) return get_st;
                 },
                 .any => {
-                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code == .NOT_FOUND_ERROR) return Status.init(.INFEASIBLE_ERROR);
+                    if (!get_st.isOk()) return get_st;
                 },
                 .exact => |exp_val| {
-                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code == .NOT_FOUND_ERROR) return Status.init(.INFEASIBLE_ERROR);
+                    if (!get_st.isOk()) return get_st;
                     if (!std.mem.eql(u8, val_list.items, exp_val)) return Status.init(.INFEASIBLE_ERROR);
                 },
             }

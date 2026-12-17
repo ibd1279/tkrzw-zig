@@ -28,7 +28,7 @@ pub const LockPolicy = union(enum) {
         if (timeout_ns < 0) return .blocking;
         if (timeout_ns == 0) return .try_once;
         const now_ns: i96 = std.Io.Clock.awake.now(io).nanoseconds;
-        return .{ .deadline_ns = now_ns + @as(i96, timeout_ns) };
+        return .{ .deadline_ns = now_ns +| @as(i96, timeout_ns) };
     }
 };
 
@@ -46,7 +46,7 @@ const MAX_BACKOFF_NS: i96 = 2_000_000; // 2 ms
 fn sleepBackoff(io: std.Io, deadline_ns: i96, backoff_ns: *i96) LockError!void {
     const now_ns: i96 = std.Io.Clock.awake.now(io).nanoseconds;
     if (now_ns >= deadline_ns) return error.TimedOut;
-    const remaining: i96 = deadline_ns - now_ns;
+    const remaining: i96 = deadline_ns -| now_ns;
     const wait_ns: i96 = @min(backoff_ns.*, remaining);
     io.sleep(std.Io.Duration.fromNanoseconds(wait_ns), .awake) catch {};
     backoff_ns.* = @min(backoff_ns.* * 2, MAX_BACKOFF_NS);
@@ -454,11 +454,14 @@ pub const HashMutex = struct {
             }
             self.slots[slot_index].unlock();
             switch (policy) {
-                .blocking => {},
+                .blocking => std.Thread.yield() catch {},
                 .try_once => return error.WouldBlock,
                 .deadline_ns => |deadline_ns| {
                     if (io) |i| {
                         if (std.Io.Clock.awake.now(i).nanoseconds >= deadline_ns) return error.TimedOut;
+                        std.Thread.yield() catch {};
+                    } else {
+                        return error.TimedOut;
                     }
                 },
             }
@@ -483,11 +486,14 @@ pub const HashMutex = struct {
             }
             self.slots[slot_index].unlockShared();
             switch (policy) {
-                .blocking => {},
+                .blocking => std.Thread.yield() catch {},
                 .try_once => return error.WouldBlock,
                 .deadline_ns => |deadline_ns| {
                     if (io) |i| {
                         if (std.Io.Clock.awake.now(i).nanoseconds >= deadline_ns) return error.TimedOut;
+                        std.Thread.yield() catch {};
+                    } else {
+                        return error.TimedOut;
                     }
                 },
             }
@@ -995,6 +1001,29 @@ test "LockPolicy: HashMutex lockOne/lockOneShared handle contention and rehash t
     hm.unlockOneShared(bs);
     hm.unlockOneShared(bs2);
     try expectSlotStates(&hm, &slotStates(16, &.{}, .free));
+
+    // Rehash-retry branch honors .try_once (WouldBlock) and expired .deadline_ns (TimedOut).
+    {
+        var hm2 = try HashMutex.init(16, 1000, RehashDuringHash.hash, std.testing.allocator);
+        defer hm2.deinit();
+        RehashDuringHash.rehash_target = &hm2;
+        RehashDuringHash.calls = 0;
+        defer RehashDuringHash.rehash_target = null;
+
+        try std.testing.expectError(error.WouldBlock, hm2.lockOneWithPolicy("key4", io, .try_once));
+        try expectSlotStates(&hm2, &slotStates(16, &.{}, .free));
+
+        hm2.rehash(1000);
+        RehashDuringHash.calls = 0;
+        const past_deadline: i96 = std.Io.Clock.awake.now(io).nanoseconds - 1;
+        try std.testing.expectError(error.TimedOut, hm2.lockOneSharedWithPolicy("key4", io, .{ .deadline_ns = past_deadline }));
+        try expectSlotStates(&hm2, &slotStates(16, &.{}, .free));
+
+        hm2.rehash(1000);
+        RehashDuringHash.calls = 0;
+        try std.testing.expectError(error.TimedOut, hm2.lockOneWithPolicy("key4", null, .{ .deadline_ns = past_deadline }));
+        try expectSlotStates(&hm2, &slotStates(16, &.{}, .free));
+    }
 }
 
 test "LockPolicy: HashMutex lockAll and lockAllShared roll back earlier slots on contention" {

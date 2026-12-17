@@ -263,6 +263,9 @@ pub export fn tkrzw_close(db: ?*anyopaque) i32 {
     const poly = polyFromHandle(db) orelse
         return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
     const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    // tkrzw_close unconditionally destroys the handle, so close must run blocking
+    // rather than failing with INFEASIBLE_ERROR and freeing `db` out from under the caller.
+    poly.setLockTimeoutNs(-1);
     const status = poly.close(io);
     poly.deinit(io);
     c_allocator.destroy(poly);
@@ -1035,8 +1038,10 @@ pub export fn tkrzw_cursor_make(db: ?*anyopaque) ?*anyopaque {
     const io = requireIo() orelse return null;
 
     const cur = c_allocator.create(PolyCursor) catch return null;
-    errdefer c_allocator.destroy(cur);
-    cur.* = PolyCursor.init(poly, io) catch return null;
+    cur.* = PolyCursor.init(poly, io) catch {
+        c_allocator.destroy(cur);
+        return null;
+    };
     return @ptrCast(cur);
 }
 
@@ -1436,8 +1441,9 @@ pub export fn tkrzw_set_lock_timeout_ns(db: ?*anyopaque, timeout_ns: i64) i32 {
 }
 
 /// Return the handle's configured lock timeout in nanoseconds (-1 if blocking or null handle).
-pub export fn tkrzw_get_lock_timeout_ns(db: ?*anyopaque) i64 {
-    const poly = polyFromHandle(db) orelse return -1;
+pub export fn tkrzw_get_lock_timeout_ns(db: ?*const anyopaque) i64 {
+    const ptr = db orelse return -1;
+    const poly: *const PolyDBM = @ptrCast(@alignCast(ptr));
     return poly.getLockTimeoutNs();
 }
 

@@ -699,6 +699,7 @@ const CacheDBMIteratorImpl = struct {
 
     fn init(dbm: *CacheDBMImpl, io: std.Io, allocator: std.mem.Allocator) !*CacheDBMIteratorImpl {
         const self = try allocator.create(CacheDBMIteratorImpl);
+        errdefer allocator.destroy(self);
         self.* = CacheDBMIteratorImpl{
             .dbm = dbm,
             .slot_index = std.atomic.Value(i64).init(-1),
@@ -706,12 +707,8 @@ const CacheDBMIteratorImpl = struct {
             .allocator = allocator,
         };
         try thread_util.acquireRwLock(&dbm.mutex, io, dbm.lockPolicy(io));
-        dbm.iterators.append(allocator, self) catch {
-            dbm.mutex.unlock(io);
-            allocator.destroy(self);
-            return error.OutOfMemory;
-        };
-        dbm.mutex.unlock(io);
+        defer dbm.mutex.unlock(io);
+        try dbm.iterators.append(allocator, self);
         return self;
     }
 
@@ -1302,7 +1299,11 @@ const CacheDBMImpl = struct {
     }
 
     fn clear(self: *CacheDBMImpl, io: std.Io) Status {
-        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+        return self.clearWithPolicy(io, self.lockPolicy(io));
+    }
+
+    fn clearWithPolicy(self: *CacheDBMImpl, io: std.Io, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
@@ -1321,7 +1322,17 @@ const CacheDBMImpl = struct {
         cap_rec_num: i64,
         cap_mem_size: i64,
     ) Status {
-        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+        return self.rebuildWithPolicy(io, cap_rec_num, cap_mem_size, self.lockPolicy(io));
+    }
+
+    fn rebuildWithPolicy(
+        self: *CacheDBMImpl,
+        io: std.Io,
+        cap_rec_num: i64,
+        cap_mem_size: i64,
+        policy: thread_util.LockPolicy,
+    ) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
@@ -1356,7 +1367,11 @@ const CacheDBMImpl = struct {
     }
 
     fn synchronize(self: *CacheDBMImpl, io: std.Io, hard: bool) Status {
-        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+        return self.synchronizeWithPolicy(io, hard, self.lockPolicy(io));
+    }
+
+    fn synchronizeWithPolicy(self: *CacheDBMImpl, io: std.Io, hard: bool, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
@@ -1667,7 +1682,8 @@ pub const CacheDBM = struct {
                     }
                 };
                 var check_proc = CheckProc{ .status = &status };
-                _ = self.impl.process(io, &check_proc, false) catch return Status.init(.SYSTEM_ERROR);
+                const proc_st = self.impl.process(io, &check_proc, false) catch return Status.init(.SYSTEM_ERROR);
+                if (!proc_st.isOk()) return proc_st;
                 if (status.isOk()) {
                     if (key_out) |ko| {
                         ko.clearRetainingCapacity();
@@ -1706,7 +1722,8 @@ pub const CacheDBM = struct {
             };
 
             var get_proc = GetProc{ .key = key, .value = value, .status = &status, .allocator = self.allocator };
-            _ = self.impl.process(io, &get_proc, false) catch return Status.init(.SYSTEM_ERROR);
+            const proc_st = self.impl.process(io, &get_proc, false) catch return Status.init(.SYSTEM_ERROR);
+            if (!proc_st.isOk()) return proc_st;
             if (status.isOk()) {
                 if (key_out) |ko| {
                     ko.clearRetainingCapacity();
@@ -1895,6 +1912,18 @@ pub const CacheDBM = struct {
         return self.impl.closeImpl(io);
     }
 
+    pub fn clearWithPolicy(self: *CacheDBM, io: std.Io, policy: thread_util.LockPolicy) Status {
+        return self.impl.clearWithPolicy(io, policy);
+    }
+
+    pub fn synchronizeWithPolicy(self: *CacheDBM, io: std.Io, hard: bool, policy: thread_util.LockPolicy) Status {
+        return self.impl.synchronizeWithPolicy(io, hard, policy);
+    }
+
+    pub fn rebuildWithPolicy(self: *CacheDBM, io: std.Io, policy: thread_util.LockPolicy) Status {
+        return self.impl.rebuildWithPolicy(io, -1, -1, policy);
+    }
+
     pub fn setLockTimeoutNs(self: *CacheDBM, timeout_ns: i64) void {
         self.impl.lock_timeout_ns.store(timeout_ns, .monotonic);
     }
@@ -1996,7 +2025,8 @@ pub const CacheDBM = struct {
             .status = &status,
             .allocator = self.allocator,
         };
-        _ = self.impl.process(io, key, &proc, true);
+        const proc_st = self.impl.process(io, key, &proc, true);
+        if (!proc_st.isOk()) return proc_st;
         return status;
     }
 
@@ -2516,7 +2546,10 @@ pub const CacheDBM = struct {
 
     /// Exports all records from this DBM to dest (any DBM with a set() method).
     pub fn export_(self: *CacheDBM, io: std.Io, dest: anytype) Status {
-        var iter = self.makeCursor(io) catch return Status.init(.SYSTEM_ERROR);
+        var iter = self.makeCursor(io) catch |err| return switch (err) {
+            error.WouldBlock, error.TimedOut => |le| thread_util.lockErrorToStatus(le),
+            else => Status.init(.SYSTEM_ERROR),
+        };
         defer iter.deinit(io);
         var st = iter.first(io);
         if (st.code == .NOT_FOUND_ERROR) return Status.init(.SUCCESS);
@@ -2527,16 +2560,18 @@ pub const CacheDBM = struct {
             var val_list: std.ArrayList(u8) = .empty;
             defer val_list.deinit(self.allocator);
             const st_get = iter.get(io, &key_list, &val_list);
-            if (!st_get.isOk()) break;
+            if (st_get.code == .NOT_FOUND_ERROR) break;
+            if (!st_get.isOk()) return st_get;
             const st_set = dest.set(io, key_list.items, val_list.items, true, null);
             if (!st_set.isOk()) return st_set;
             st = iter.next(io);
-            if (!st.isOk()) break;
+            if (st.code == .NOT_FOUND_ERROR) break;
+            if (!st.isOk()) return st;
         }
         return Status.init(.SUCCESS);
     }
 
-    /// Atomically checks multiple expected conditions then applies multiple desired changes.
+    /// Checks multiple expected conditions then applies multiple desired changes.
     pub fn compareExchangeMulti(
         self: *CacheDBM,
         io: std.Io,
@@ -2550,12 +2585,15 @@ pub const CacheDBM = struct {
             switch (cond.value) {
                 .absent => {
                     if (get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code != .NOT_FOUND_ERROR) return get_st;
                 },
                 .any => {
-                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code == .NOT_FOUND_ERROR) return Status.init(.INFEASIBLE_ERROR);
+                    if (!get_st.isOk()) return get_st;
                 },
                 .exact => |exp_val| {
-                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code == .NOT_FOUND_ERROR) return Status.init(.INFEASIBLE_ERROR);
+                    if (!get_st.isOk()) return get_st;
                     if (!std.mem.eql(u8, val_list.items, exp_val)) return Status.init(.INFEASIBLE_ERROR);
                 },
             }
@@ -3542,14 +3580,23 @@ test "CacheDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB and slot loc
     var val: std.ArrayList(u8) = .empty;
     defer val.deinit(alloc);
 
-    // 1. Contended outer DB mutex.
+    // 1. Contended outer DB mutex (including append, Cursor.get, makeCursor zero-leak, compareExchangeMulti .absent).
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try std.testing.expect(cur.first(io).isOk());
     db.impl.mutex.lockUncancelable(io);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.get(io, "k1", &val).code);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k2", "v2", true, null).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.append(io, "k1", "x", ",").code);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.remove(io, "k1").code);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.clear(io).code);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.rebuild(io).code);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.synchronize(io, false).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, cur.get(io, null, &val).code);
+    try std.testing.expectError(error.WouldBlock, db.makeCursor(io));
+    const exp_abs = [_]dbm_mod.CompareExpectedEntry{.{ .key = "k1", .value = .absent }};
+    const des_set = [_]dbm_mod.CompareDesiredEntry{.{ .key = "k1", .value = .{ .set = "corrupted" } }};
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.compareExchangeMulti(io, &exp_abs, &des_set).code);
     db.impl.mutex.unlock(io);
 
     // 2. Contended slot mutex (including multi-slot rollback in processMulti).

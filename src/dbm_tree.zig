@@ -2083,9 +2083,15 @@ const TreeDBMImpl = struct {
     // -----------------------------------------------------------------------
 
     fn clearImpl(self: *TreeDBMImpl, io: std.Io) Status {
-        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+        return self.clearImplWithPolicy(io, self.lockPolicy(io));
+    }
+
+    fn clearImplWithPolicy(self: *TreeDBMImpl, io: std.Io, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
+        const pre_st = self.checkWritable();
+        if (!pre_st.isOk()) return pre_st;
         if (self.update_logger) |ul| {
             const log_st = ul.writeClear();
             if (!log_st.isOk()) return log_st;
@@ -2133,6 +2139,8 @@ const TreeDBMImpl = struct {
             thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
             defer self.mutex.unlock(io);
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) return pre_st;
             const st = self.flushLeafCacheOne(io, false, i);
             if (!st.isOk()) return st;
         }
@@ -2142,6 +2150,8 @@ const TreeDBMImpl = struct {
             thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
             defer self.mutex.unlock(io);
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) return pre_st;
             const st = self.flushInnerCacheOne(io, false, i);
             if (!st.isOk()) return st;
         }
@@ -2151,7 +2161,10 @@ const TreeDBMImpl = struct {
     /// C++ TreeDBMImpl::Rebuild, without its rebuild_mutex_: the tree is
     /// written out under the lock, then the hash file is rebuilt.
     fn rebuildImpl(self: *TreeDBMImpl, io: std.Io, params: TuningParameters, skip_broken_records: bool, sync_hard: bool) Status {
-        const policy = self.lockPolicy(io);
+        return self.rebuildImplWithPolicy(io, params, skip_broken_records, sync_hard, self.lockPolicy(io));
+    }
+
+    fn rebuildImplWithPolicy(self: *TreeDBMImpl, io: std.Io, params: TuningParameters, skip_broken_records: bool, sync_hard: bool, policy: thread_util.LockPolicy) Status {
         {
             thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
@@ -2167,6 +2180,8 @@ const TreeDBMImpl = struct {
             thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
             defer self.mutex.unlock(io);
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) return pre_st;
             if (params.max_page_size > 0) self.max_page_size = params.max_page_size;
             if (params.max_branches > 1) self.max_branches = params.max_branches;
             if (params.max_cached_pages > 0) self.max_cached_pages = params.max_cached_pages;
@@ -2196,7 +2211,10 @@ const TreeDBMImpl = struct {
     /// call began, and the tree metadata naming them, are in the file; with
     /// `hard` the file is also synchronized to the device.
     fn synchronizeImpl(self: *TreeDBMImpl, io: std.Io, hard: bool) Status {
-        const policy = self.lockPolicy(io);
+        return self.synchronizeImplWithPolicy(io, hard, self.lockPolicy(io));
+    }
+
+    fn synchronizeImplWithPolicy(self: *TreeDBMImpl, io: std.Io, hard: bool, policy: thread_util.LockPolicy) Status {
         {
             thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
@@ -2209,6 +2227,8 @@ const TreeDBMImpl = struct {
         thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
+        const pre_st = self.checkWritable();
+        if (!pre_st.isOk()) return pre_st;
         var st = Status.init(.SUCCESS);
         if (self.update_logger) |ul| {
             st.mergeFrom(ul.synchronize(hard));
@@ -2280,6 +2300,7 @@ const TreeDBMImpl = struct {
         thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
+        if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         for (self.iterators.items) |it| it.dbm_impl = null;
         self.iterators.clearRetainingCapacity();
         var st = Status.init(.SUCCESS);
@@ -2299,7 +2320,6 @@ const TreeDBMImpl = struct {
 
     fn deinit(self: *TreeDBMImpl, io: std.Io) void {
         if (self.open) {
-            self.hash_dbm.setLockTimeoutNs(-1);
             _ = self.closeImplWithPolicy(io, .blocking);
         }
         for (self.iterators.items) |it| it.deinit();
@@ -3107,12 +3127,26 @@ pub const TreeDBM = struct {
     }
 
     pub fn setLockTimeoutNs(self: *TreeDBM, timeout_ns: i64) void {
+        // Keep private embedded hash_dbm blocking: TreeDBMImpl.mutex + leaf.mutex
+        // are the externally contended locks; failing internal page loads/flushes
+        // inside hash_dbm would abort tree reorganization or close mid-mutation.
         self.impl.lock_timeout_ns.store(timeout_ns, .monotonic);
-        self.impl.hash_dbm.setLockTimeoutNs(timeout_ns);
     }
 
     pub fn getLockTimeoutNs(self: *const TreeDBM) i64 {
         return self.impl.lock_timeout_ns.load(.monotonic);
+    }
+
+    pub fn clearWithPolicy(self: *TreeDBM, io: std.Io, policy: thread_util.LockPolicy) Status {
+        return self.impl.clearImplWithPolicy(io, policy);
+    }
+
+    pub fn synchronizeWithPolicy(self: *TreeDBM, io: std.Io, hard: bool, policy: thread_util.LockPolicy) Status {
+        return self.impl.synchronizeImplWithPolicy(io, hard, policy);
+    }
+
+    pub fn rebuildWithPolicy(self: *TreeDBM, io: std.Io, policy: thread_util.LockPolicy) Status {
+        return self.impl.rebuildImplWithPolicy(io, .{}, false, false, policy);
     }
 
     pub fn inspect(self: *TreeDBM, allocator: std.mem.Allocator, io: std.Io) !std.ArrayList([2][]u8) {
@@ -3241,6 +3275,7 @@ pub const TreeDBM = struct {
     /// Make a cursor; caller must call `cursor.deinit()` when done.
     pub fn makeCursor(self: *TreeDBM, io: std.Io) !Cursor {
         const it = try self.impl.allocator.create(TreeDBMIteratorImpl);
+        errdefer self.impl.allocator.destroy(it);
         it.* = .{
             .dbm_impl = self.impl,
             .key_buf = undefined,
@@ -3250,12 +3285,8 @@ pub const TreeDBM = struct {
             .allocator = self.impl.allocator,
         };
         try thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io));
-        self.impl.iterators.append(self.impl.allocator, it) catch {
-            self.impl.mutex.unlock(io);
-            self.impl.allocator.destroy(it);
-            return error.OutOfMemory;
-        };
-        self.impl.mutex.unlock(io);
+        defer self.impl.mutex.unlock(io);
+        try self.impl.iterators.append(self.impl.allocator, it);
         return Cursor{ .impl = it, .dbm_impl = self.impl };
     }
 
@@ -3493,7 +3524,10 @@ pub const TreeDBM = struct {
 
     /// Exports all records from this DBM to dest (any DBM with a set() method).
     pub fn export_(self: *TreeDBM, io: std.Io, dest: anytype) Status {
-        var iter = self.makeCursor(io) catch return Status.init(.SYSTEM_ERROR);
+        var iter = self.makeCursor(io) catch |err| return switch (err) {
+            error.WouldBlock, error.TimedOut => |le| thread_util.lockErrorToStatus(le),
+            else => Status.init(.SYSTEM_ERROR),
+        };
         defer iter.deinit(io);
         var st = iter.first(io);
         if (st.code == .NOT_FOUND_ERROR) return Status.init(.SUCCESS);
@@ -3503,17 +3537,19 @@ pub const TreeDBM = struct {
             defer key_list.deinit(self.impl.allocator);
             var val_list: std.ArrayList(u8) = .empty;
             defer val_list.deinit(self.impl.allocator);
-            const st_get = iter.get( io,&key_list, &val_list);
-            if (!st_get.isOk()) break;
-            const st_set = dest.set( io,key_list.items, val_list.items, true, null);
+            const st_get = iter.get(io, &key_list, &val_list);
+            if (st_get.code == .NOT_FOUND_ERROR) break;
+            if (!st_get.isOk()) return st_get;
+            const st_set = dest.set(io, key_list.items, val_list.items, true, null);
             if (!st_set.isOk()) return st_set;
             st = iter.next(io);
-            if (!st.isOk()) break;
+            if (st.code == .NOT_FOUND_ERROR) break;
+            if (!st.isOk()) return st;
         }
         return Status.init(.SUCCESS);
     }
 
-    /// Atomically checks multiple expected conditions then applies multiple desired changes.
+    /// Checks multiple expected conditions then applies multiple desired changes.
     pub fn compareExchangeMulti(
         self: *TreeDBM,
         io: std.Io,
@@ -3523,16 +3559,19 @@ pub const TreeDBM = struct {
         for (expected) |cond| {
             var val_list: std.ArrayList(u8) = .empty;
             defer val_list.deinit(self.impl.allocator);
-            const get_st = self.get( io,cond.key, &val_list);
+            const get_st = self.get(io, cond.key, &val_list);
             switch (cond.value) {
                 .absent => {
                     if (get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code != .NOT_FOUND_ERROR) return get_st;
                 },
                 .any => {
-                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code == .NOT_FOUND_ERROR) return Status.init(.INFEASIBLE_ERROR);
+                    if (!get_st.isOk()) return get_st;
                 },
                 .exact => |exp_val| {
-                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code == .NOT_FOUND_ERROR) return Status.init(.INFEASIBLE_ERROR);
+                    if (!get_st.isOk()) return get_st;
                     if (!std.mem.eql(u8, val_list.items, exp_val)) return Status.init(.INFEASIBLE_ERROR);
                 },
             }
@@ -5922,7 +5961,8 @@ test "TreeDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB and leaf lock
 
     db.setLockTimeoutNs(0);
     try std.testing.expectEqual(@as(i64, 0), db.getLockTimeoutNs());
-    try std.testing.expectEqual(@as(i64, 0), db.impl.hash_dbm.getLockTimeoutNs());
+    // Embedded hash_dbm stays blocking so internal page loads/flushes never corrupt tree state.
+    try std.testing.expectEqual(@as(i64, -1), db.impl.hash_dbm.getLockTimeoutNs());
 
     var val: std.ArrayList(u8) = .empty;
     defer val.deinit(alloc);

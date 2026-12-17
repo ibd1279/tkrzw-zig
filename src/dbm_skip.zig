@@ -1261,7 +1261,8 @@ const SkipDBMIteratorImpl = struct {
 
     fn init(dbm: *SkipDBMImpl, io: std.Io, allocator: std.mem.Allocator) !*SkipDBMIteratorImpl {
         const self = try allocator.create(SkipDBMIteratorImpl);
-        self.* = .{
+        errdefer allocator.destroy(self);
+        self.* = SkipDBMIteratorImpl{
             .dbm = dbm,
             .record_offset = -1,
             .record_index = -1,
@@ -1270,11 +1271,8 @@ const SkipDBMIteratorImpl = struct {
         };
 
         try thread_util.acquireRwLock(&dbm.mutex, io, dbm.lockPolicy(io));
-        dbm.iterators.append(allocator, self) catch {
-            dbm.mutex.unlock(io);
-            return error.OutOfMemory;
-        };
-        dbm.mutex.unlock(io);
+        defer dbm.mutex.unlock(io);
+        try dbm.iterators.append(allocator, self);
 
         return self;
     }
@@ -2887,6 +2885,7 @@ pub const SkipDBM = struct {
         impl.removed = false;
         impl.auto_restored = false;
         impl.mutex = .init;
+        impl.lock_timeout_ns = std.atomic.Value(i64).init(-1);
 
         // The C++ constructor starts from the defaults; init then applies
         // what `params` specifies, as an open would.
@@ -3254,7 +3253,11 @@ pub const SkipDBM = struct {
     }
 
     pub fn clear(self: *SkipDBM, io: std.Io) Status {
-        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+        return self.clearWithPolicy(io, self.impl.lockPolicy(io));
+    }
+
+    pub fn clearWithPolicy(self: *SkipDBM, io: std.Io, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.impl.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
 
@@ -3310,10 +3313,18 @@ pub const SkipDBM = struct {
         return self.rebuildAdvanced(io, .{}, false, false);
     }
 
+    pub fn rebuildWithPolicy(self: *SkipDBM, io: std.Io, policy: thread_util.LockPolicy) Status {
+        return self.rebuildAdvancedWithPolicy(io, .{}, false, false, policy);
+    }
+
     pub fn rebuildAdvanced(self: *SkipDBM, io: std.Io, params: TuningParameters, skip_broken: bool, sync_hard: bool) Status {
+        return self.rebuildAdvancedWithPolicy(io, params, skip_broken, sync_hard, self.impl.lockPolicy(io));
+    }
+
+    pub fn rebuildAdvancedWithPolicy(self: *SkipDBM, io: std.Io, params: TuningParameters, skip_broken: bool, sync_hard: bool, policy: thread_util.LockPolicy) Status {
         _ = skip_broken;
         {
-            thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            thread_util.acquireRwLock(&self.impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
             defer self.impl.mutex.unlock(io);
 
@@ -3385,7 +3396,7 @@ pub const SkipDBM = struct {
                 self.impl.step_unit, self.impl.max_cached_records, self.impl.num_records, self.impl.allocator,
             ) catch null;
         }
-        if (sync_hard) return self.synchronize( io,true);
+        if (sync_hard) return self.synchronizeWithPolicy(io, true, policy);
         return Status.init(.SUCCESS);
     }
 
@@ -3418,8 +3429,16 @@ pub const SkipDBM = struct {
         return self.synchronizeAdvanced( io,hard, null);
     }
 
+    pub fn synchronizeWithPolicy(self: *SkipDBM, io: std.Io, hard: bool, policy: thread_util.LockPolicy) Status {
+        return self.synchronizeAdvancedWithPolicy(io, hard, null, policy);
+    }
+
     pub fn synchronizeAdvanced(self: *SkipDBM, io: std.Io, hard: bool, reducer: ?ReducerType) Status {
-        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+        return self.synchronizeAdvancedWithPolicy(io, hard, reducer, self.impl.lockPolicy(io));
+    }
+
+    pub fn synchronizeAdvancedWithPolicy(self: *SkipDBM, io: std.Io, hard: bool, reducer: ?ReducerType, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.impl.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
 
@@ -4094,7 +4113,10 @@ pub const SkipDBM = struct {
 
     /// Exports all records from this DBM to dest (any DBM with a set() method).
     pub fn export_(self: *SkipDBM, io: std.Io, dest: anytype) Status {
-        var iter = self.makeCursor(io) catch return Status.init(.SYSTEM_ERROR);
+        var iter = self.makeCursor(io) catch |err| return switch (err) {
+            error.WouldBlock, error.TimedOut => |le| thread_util.lockErrorToStatus(le),
+            else => Status.init(.SYSTEM_ERROR),
+        };
         defer iter.deinit(io);
         var st = iter.first(io);
         if (st.code == .NOT_FOUND_ERROR) return Status.init(.SUCCESS);
@@ -4104,17 +4126,19 @@ pub const SkipDBM = struct {
             defer key_list.deinit(self.allocator);
             var val_list: std.ArrayList(u8) = .empty;
             defer val_list.deinit(self.allocator);
-            const st_get = iter.get( io,&key_list, &val_list);
-            if (!st_get.isOk()) break;
-            const st_set = dest.set( io,key_list.items, val_list.items, true, null);
+            const st_get = iter.get(io, &key_list, &val_list);
+            if (st_get.code == .NOT_FOUND_ERROR) break;
+            if (!st_get.isOk()) return st_get;
+            const st_set = dest.set(io, key_list.items, val_list.items, true, null);
             if (!st_set.isOk()) return st_set;
             st = iter.next(io);
-            if (!st.isOk()) break;
+            if (st.code == .NOT_FOUND_ERROR) break;
+            if (!st.isOk()) return st;
         }
         return Status.init(.SUCCESS);
     }
 
-    /// Atomically checks multiple expected conditions then applies multiple desired changes.
+    /// Checks multiple expected conditions then applies multiple desired changes.
     pub fn compareExchangeMulti(
         self: *SkipDBM,
         io: std.Io,
@@ -4124,16 +4148,19 @@ pub const SkipDBM = struct {
         for (expected) |cond| {
             var val_list: std.ArrayList(u8) = .empty;
             defer val_list.deinit(self.allocator);
-            const get_st = self.get( io,cond.key, &val_list);
+            const get_st = self.get(io, cond.key, &val_list);
             switch (cond.value) {
                 .absent => {
                     if (get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code != .NOT_FOUND_ERROR) return get_st;
                 },
                 .any => {
-                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code == .NOT_FOUND_ERROR) return Status.init(.INFEASIBLE_ERROR);
+                    if (!get_st.isOk()) return get_st;
                 },
                 .exact => |exp_val| {
-                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code == .NOT_FOUND_ERROR) return Status.init(.INFEASIBLE_ERROR);
+                    if (!get_st.isOk()) return get_st;
                     if (!std.mem.eql(u8, val_list.items, exp_val)) return Status.init(.INFEASIBLE_ERROR);
                 },
             }
@@ -6907,6 +6934,8 @@ test "SkipDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB lock (#13, #4
     var db = try SkipDBM.init(sf.asFile(), alloc, .{ .step_unit = 4, .max_level = 8 });
     defer db.deinit(io);
     try std.testing.expect(db.open(io, db_path, true, .{ .truncate = true }).isOk());
+    // Newly initialized SkipDBM must default to -1 (blocking), never uninitialized heap memory.
+    try std.testing.expectEqual(@as(i64, -1), db.getLockTimeoutNs());
     try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
     try std.testing.expect(db.synchronize(io, false).isOk());
 
@@ -6922,6 +6951,7 @@ test "SkipDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB lock (#13, #4
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.remove(io, "k1", null).code);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.clear(io).code);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.rebuild(io).code);
+    try std.testing.expectError(error.WouldBlock, db.makeCursor(io));
     db.setLockTimeoutNs(2_000_000);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.synchronize(io, false).code);
     db.impl.mutex.unlock(io);

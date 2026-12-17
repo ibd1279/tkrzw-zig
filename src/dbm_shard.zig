@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const lib_common = @import("lib_common.zig");
+const thread_util = @import("thread_util.zig");
 const dbm_poly_mod = @import("dbm_poly.zig");
 const dbm_mod = @import("dbm.zig");
 const hash_util = @import("hash_util.zig");
@@ -155,13 +156,8 @@ pub const ShardDBM = struct {
         return self.lock_timeout_ns.load(.monotonic);
     }
 
-    /// Compute the remaining timeout budget (in ns) for a shared cross-shard deadline.
-    fn remainingShardBudget(io: std.Io, base_timeout_ns: i64, deadline_ns: ?i96) i64 {
-        const d = deadline_ns orelse return base_timeout_ns;
-        const now_ns: i96 = std.Io.Clock.awake.now(io).nanoseconds;
-        if (now_ns >= d) return 0; // expired -> try_once
-        const rem = d - now_ns;
-        return @intCast(@min(rem, @as(i96, std.math.maxInt(i64))));
+    fn lockPolicy(self: *const Self, io: std.Io) thread_util.LockPolicy {
+        return thread_util.LockPolicy.fromTimeoutNs(io, self.lock_timeout_ns.load(.monotonic));
     }
     /// Returns the shard index for a given key using secondary hash.
     pub fn getShardIndex(self: *const Self, key: []const u8) usize {
@@ -404,26 +400,17 @@ pub const ShardDBM = struct {
     }
 
     /// Clears all records from all shards.
-    /// When a positive lock timeout is configured, all shards share one monotonic deadline
-    /// budget; if a later shard times out, earlier cleared shards are not rolled back.
+    /// Passes one shared monotonic LockPolicy across all shards without mutating
+    /// per-shard configuration atomics; if a later shard times out, earlier cleared
+    /// shards are not rolled back.
     pub fn clear(self: *Self, io: Io) Status {
         if (!self.is_open) {
             return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
         }
-        const base_timeout = self.lock_timeout_ns.load(.monotonic);
-        const deadline_ns: ?i96 = if (base_timeout > 0)
-            std.Io.Clock.awake.now(io).nanoseconds + @as(i96, base_timeout)
-        else
-            null;
-        defer if (deadline_ns != null) {
-            for (self.shards) |*shard| shard.setLockTimeoutNs(base_timeout);
-        };
+        const policy = self.lockPolicy(io);
         var status = Status.init(.SUCCESS);
         for (self.shards) |*shard| {
-            if (deadline_ns != null) {
-                shard.setLockTimeoutNs(remainingShardBudget(io, base_timeout, deadline_ns));
-            }
-            status.mergeFrom(shard.clear(io));
+            status.mergeFrom(shard.clearWithPolicy(io, policy));
         }
         return status;
     }
@@ -468,7 +455,14 @@ pub const ShardDBM = struct {
                 current_value = val;
             } else |err| {
                 if (err != PolyError.NotFound) {
-                    overall_status.mergeFrom(Status.init(.SYSTEM_ERROR));
+                    const st = switch (err) {
+                        PolyError.Infeasible => Status.init(.INFEASIBLE_ERROR),
+                        PolyError.PreconditionError => Status.init(.PRECONDITION_ERROR),
+                        PolyError.InvalidArgument => Status.init(.INVALID_ARGUMENT_ERROR),
+                        PolyError.BrokenData => Status.init(.BROKEN_DATA_ERROR),
+                        else => Status.init(.SYSTEM_ERROR),
+                    };
+                    overall_status.mergeFrom(st);
                     return overall_status;
                 }
                 // Key doesn't exist
@@ -556,14 +550,19 @@ pub const ShardDBM = struct {
         _ = proc.processEmpty("");
 
         // Process each shard
+        var status = Status.init(.SUCCESS);
         for (self.shards) |*shard| {
-            _ = try shard.processEach(io, ProxyProcessor, &proxy, writable);
+            const st = try shard.processEach(io, ProxyProcessor, &proxy, writable);
+            if (!st.isOk()) {
+                status.mergeFrom(st);
+                break;
+            }
         }
 
         // Post-loop sentinel
         _ = proc.processEmpty("");
 
-        return Status.init(.SUCCESS);
+        return status;
     }
 
     // ---------------------------------------------------------------------------
@@ -654,49 +653,29 @@ pub const ShardDBM = struct {
     // ---------------------------------------------------------------------------
 
     /// Synchronizes all shards to disk.
-    /// Shares one monotonic deadline budget across shards when `lock_timeout_ns > 0`.
+    /// Shares one monotonic LockPolicy across shards without mutating per-shard atomics.
     pub fn synchronize(self: *Self, io: Io, hard: bool) Status {
         if (!self.is_open) {
             return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
         }
-        const base_timeout = self.lock_timeout_ns.load(.monotonic);
-        const deadline_ns: ?i96 = if (base_timeout > 0)
-            std.Io.Clock.awake.now(io).nanoseconds + @as(i96, base_timeout)
-        else
-            null;
-        defer if (deadline_ns != null) {
-            for (self.shards) |*shard| shard.setLockTimeoutNs(base_timeout);
-        };
+        const policy = self.lockPolicy(io);
         var status = Status.init(.SUCCESS);
         for (self.shards) |*shard| {
-            if (deadline_ns != null) {
-                shard.setLockTimeoutNs(remainingShardBudget(io, base_timeout, deadline_ns));
-            }
-            status.mergeFrom(shard.synchronize(io, hard));
+            status.mergeFrom(shard.synchronizeWithPolicy(io, hard, policy));
         }
         return status;
     }
 
     /// Rebuilds all shards.
-    /// Shares one monotonic deadline budget across shards when `lock_timeout_ns > 0`.
+    /// Shares one monotonic LockPolicy across shards without mutating per-shard atomics.
     pub fn rebuild(self: *Self, io: Io) Status {
         if (!self.is_open) {
             return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
         }
-        const base_timeout = self.lock_timeout_ns.load(.monotonic);
-        const deadline_ns: ?i96 = if (base_timeout > 0)
-            std.Io.Clock.awake.now(io).nanoseconds + @as(i96, base_timeout)
-        else
-            null;
-        defer if (deadline_ns != null) {
-            for (self.shards) |*shard| shard.setLockTimeoutNs(base_timeout);
-        };
+        const policy = self.lockPolicy(io);
         var status = Status.init(.SUCCESS);
         for (self.shards) |*shard| {
-            if (deadline_ns != null) {
-                shard.setLockTimeoutNs(remainingShardBudget(io, base_timeout, deadline_ns));
-            }
-            status.mergeFrom(shard.rebuild(io));
+            status.mergeFrom(shard.rebuildWithPolicy(io, policy));
         }
         return status;
     }
@@ -977,19 +956,20 @@ pub const ShardCursor = struct {
             };
         }
 
-        // Initialize slots for each shard
+        // Initialize slots for each shard; clean up already-initialized slots on failure.
         const slots = try allocator.alloc(ShardSlot, db.shards.len);
-        for (db.shards, 0..) |*shard_ptr, i| {
-            slots[i] = ShardSlot.init(allocator);
-            slots[i].iter = try dbm_poly_mod.PolyCursor.init(shard_ptr, io);
-        }
+        var initialized: usize = 0;
         errdefer {
-            // Clean up already-initialized slots on failure
             var i: usize = 0;
-            while (i < slots.len) : (i += 1) {
+            while (i < initialized) : (i += 1) {
                 slots[i].deinit(io);
             }
             allocator.free(slots);
+        }
+        for (db.shards, 0..) |*shard_ptr, i| {
+            slots[i] = ShardSlot.init(allocator);
+            slots[i].iter = try dbm_poly_mod.PolyCursor.init(shard_ptr, io);
+            initialized += 1;
         }
 
         const heap = try allocator.alloc(usize, 0);

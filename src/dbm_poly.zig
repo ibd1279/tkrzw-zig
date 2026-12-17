@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const lib_common = @import("lib_common.zig");
+const thread_util = @import("thread_util.zig");
 const dbm_mod = @import("dbm.zig");
 const file_mod = @import("file.zig");
 const dbm_tiny_mod = @import("dbm_tiny.zig");
@@ -785,6 +786,39 @@ pub const PolyDBM = struct {
             BackendType.tiny => |*db| db.getUpdateLogger(),
             BackendType.baby => |*db| db.getUpdateLogger(),
             BackendType.cache => |*db| db.getUpdateLogger(),
+        };
+    }
+
+    pub fn clearWithPolicy(self: *Self, io: Io, policy: thread_util.LockPolicy) Status {
+        return switch (self.backend) {
+            BackendType.hash => |*db| db.clearWithPolicy(io, policy),
+            BackendType.tree => |*db| db.clearWithPolicy(io, policy),
+            BackendType.skip => |*db| db.clearWithPolicy(io, policy),
+            BackendType.tiny => |*db| db.clearWithPolicy(io, policy),
+            BackendType.baby => |*db| db.clearWithPolicy(io, policy),
+            BackendType.cache => |*db| db.clearWithPolicy(io, policy),
+        };
+    }
+
+    pub fn synchronizeWithPolicy(self: *Self, io: Io, hard: bool, policy: thread_util.LockPolicy) Status {
+        return switch (self.backend) {
+            BackendType.hash => |*db| db.synchronizeWithPolicy(io, hard, policy),
+            BackendType.tree => |*db| db.synchronizeWithPolicy(io, hard, policy),
+            BackendType.skip => |*db| db.synchronizeWithPolicy(io, hard, policy),
+            BackendType.tiny => |*db| db.synchronizeWithPolicy(io, hard, policy),
+            BackendType.baby => |*db| db.synchronizeWithPolicy(io, hard, policy),
+            BackendType.cache => |*db| db.synchronizeWithPolicy(io, hard, policy),
+        };
+    }
+
+    pub fn rebuildWithPolicy(self: *Self, io: Io, policy: thread_util.LockPolicy) Status {
+        return switch (self.backend) {
+            BackendType.hash => |*db| db.rebuildWithPolicy(io, policy),
+            BackendType.tree => |*db| db.rebuildWithPolicy(io, policy),
+            BackendType.skip => |*db| db.rebuildWithPolicy(io, policy),
+            BackendType.tiny => |*db| db.rebuildWithPolicy(io, policy),
+            BackendType.baby => |*db| db.rebuildWithPolicy(io, policy),
+            BackendType.cache => |*db| db.rebuildWithPolicy(io, policy),
         };
     }
 

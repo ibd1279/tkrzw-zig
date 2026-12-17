@@ -51,12 +51,10 @@ pub const MemIndex = struct {
         /// Jump to the first record with the given (key, value) pair.
         /// If exact match doesn't exist, jumps to the next entry in order.
         pub fn jump(self: *Cursor, io: std.Io, key: []const u8, value: []const u8) !void {
-
             const composite = try str_util.serializeStrPair(key, value, self.allocator);
             defer self.allocator.free(composite);
             const status = self.it.jump(io, composite);
-            // Status is returned but we discard it, matching C++ behavior.
-            _ = status;
+            try MemIndex.mapLockStatus(status);
         }
 
         /// Move iterator to next record.
@@ -79,7 +77,9 @@ pub const MemIndex = struct {
         ) !bool {
             var record_buf: std.ArrayList(u8) = .empty;
             defer record_buf.deinit(self.allocator);
-            if (!self.it.get(io, &record_buf, null).isOk()) return false;
+            const st = self.it.get(io, &record_buf, null);
+            try MemIndex.mapLockStatus(st);
+            if (!st.isOk()) return false;
 
             const pair = str_util.deserializeStrPair(record_buf.items);
             if (key_out) |k| {
@@ -166,7 +166,9 @@ pub const MemIndex = struct {
             errdefer self.allocator.free(value_copy);
             try values.append(self.allocator, value_copy);
 
-            iter.next(io);
+            const st_next = iter.it.next(io);
+            try mapLockStatus(st_next);
+            if (!st_next.isOk()) break;
         }
 
         return values;
@@ -383,6 +385,7 @@ test "MemIndex: LockPolicy forwards lock timeout to underlying BabyDBM (#13, #45
     try std.testing.expectError(error.WouldBlock, index.add(io, "k1", "v1"));
     try std.testing.expectError(error.WouldBlock, index.remove(io, "k1", "v1"));
     try std.testing.expectError(error.WouldBlock, index.check(io, "k1", "v1"));
+    try std.testing.expectError(error.WouldBlock, index.getValues(io, "k1", 0));
     index.dbm.impl.mutex.unlock(io);
 
     try index.add(io, "k1", "v1");

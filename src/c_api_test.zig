@@ -437,6 +437,8 @@ test "tkrzw_set_lock_timeout_ns returns INFEASIBLE_ERROR on contended lock (#13,
         const v = "v2";
         try std.testing.expectEqual(infeasible, c_api.tkrzw_get(db.db, k.ptr, k.len, &val_ptr, &val_len));
         try std.testing.expectEqual(infeasible, c_api.tkrzw_set(db.db, k.ptr, k.len, v.ptr, v.len, true));
+        // Contended cursor creation returns null without leaking the PolyCursor allocation.
+        try std.testing.expect(c_api.tkrzw_cursor_make(db.db) == null);
     }
 
     try db.expectValue("k1", "v1");

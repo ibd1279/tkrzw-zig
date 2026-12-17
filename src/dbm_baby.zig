@@ -1436,7 +1436,11 @@ const BabyDBMImpl = struct {
 
     /// Clear all records and reset the tree to a single empty leaf.
     pub fn clear(self: *BabyDBMImpl, io: std.Io) Status {
-        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+        return self.clearWithPolicy(io, self.lockPolicy(io));
+    }
+
+    pub fn clearWithPolicy(self: *BabyDBMImpl, io: std.Io, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
@@ -1478,7 +1482,11 @@ const BabyDBMImpl = struct {
 
     /// Synchronize changes to disk.
     pub fn synchronize(self: *BabyDBMImpl, io: std.Io, hard: bool) Status {
-        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+        return self.synchronizeWithPolicy(io, hard, self.lockPolicy(io));
+    }
+
+    pub fn synchronizeWithPolicy(self: *BabyDBMImpl, io: std.Io, hard: bool, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
@@ -2050,20 +2058,20 @@ fn iterFirst(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     clearPosition(self);
 
     var leaf: ?*BabyLeafNode = dbm.first_node;
-    while (leaf != null) {
-        thread_util.acquireRwLockShared(&leaf.?.mutex, io, policy) catch |err|
+    while (leaf) |cur| {
+        thread_util.acquireRwLockShared(&cur.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
-        defer leaf.?.mutex.unlockShared(io);
-        beforeLeafRead(dbm, leaf.?);
+        defer cur.mutex.unlockShared(io);
+        beforeLeafRead(dbm, cur);
 
-        if (leaf.?.records.items.len > 0) {
-            setPositionWithKey(self, leaf.?, leaf.?.records.items[0].key) catch {
+        if (cur.records.items.len > 0) {
+            setPositionWithKey(self, cur, cur.records.items[0].key) catch {
                 return Status.init(.SYSTEM_ERROR);
             };
             return Status.init(.SUCCESS);
         }
 
-        leaf = leaf.?.next;
+        leaf = cur.next;
     }
 
     return Status.init(.NOT_FOUND_ERROR);
@@ -2082,20 +2090,20 @@ fn iterLast(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     clearPosition(self);
 
     var leaf: ?*BabyLeafNode = dbm.last_node;
-    while (leaf != null) {
-        thread_util.acquireRwLockShared(&leaf.?.mutex, io, policy) catch |err|
+    while (leaf) |cur| {
+        thread_util.acquireRwLockShared(&cur.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
-        defer leaf.?.mutex.unlockShared(io);
-        beforeLeafRead(dbm, leaf.?);
+        defer cur.mutex.unlockShared(io);
+        beforeLeafRead(dbm, cur);
 
-        if (leaf.?.records.items.len > 0) {
-            setPositionWithKey(self, leaf.?, leaf.?.records.items[leaf.?.records.items.len - 1].key) catch {
+        if (cur.records.items.len > 0) {
+            setPositionWithKey(self, cur, cur.records.items[cur.records.items.len - 1].key) catch {
                 return Status.init(.SYSTEM_ERROR);
             };
             return Status.init(.SUCCESS);
         }
 
-        leaf = leaf.?.prev;
+        leaf = cur.prev;
     }
 
     return Status.init(.NOT_FOUND_ERROR);
@@ -2111,55 +2119,47 @@ fn iterJump(self: *BabyDBMIteratorImpl, io: std.Io, key: []const u8) Status {
         return thread_util.lockErrorToStatus(err);
     defer dbm.mutex.unlockShared(io);
 
-    clearPosition(self);
-
     // Search tree to find the leaf that would contain the key.
     const leaf = dbm.searchTree(key);
-    thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
-        return thread_util.lockErrorToStatus(err);
-    defer leaf.mutex.unlockShared(io);
-    beforeLeafRead(dbm, leaf);
-
-    // Binary search for the key in the leaf.
-    const idx = dbm.lowerBoundInLeaf(leaf.records.items, key);
-
-    // Check if we found an exact match.
-    if (idx < leaf.records.items.len and
-        std.mem.eql(u8, leaf.records.items[idx].key, key)) {
-        setPositionWithKey(self, leaf, leaf.records.items[idx].key) catch {
-            return Status.init(.SYSTEM_ERROR);
-        };
-        return Status.init(.SUCCESS);
-    }
-
-    // Not an exact match: position at the first key >= search key in the current or next leaf.
-    if (idx < leaf.records.items.len) {
-        // Found a key >= search key in current leaf.
-        setPositionWithKey(self, leaf, leaf.records.items[idx].key) catch {
-            return Status.init(.SYSTEM_ERROR);
-        };
-        return Status.init(.SUCCESS);
-    }
-
-    // Try to move to next leaf and find the first record there.
-    var next_leaf = leaf.next;
-    while (next_leaf != null) {
-        thread_util.acquireRwLockShared(&next_leaf.?.mutex, io, policy) catch |err|
+    var next_leaf: ?*BabyLeafNode = null;
+    {
+        thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
-        defer next_leaf.?.mutex.unlockShared(io);
-        beforeLeafRead(dbm, next_leaf.?);
+        defer leaf.mutex.unlockShared(io);
+        beforeLeafRead(dbm, leaf);
 
-        if (next_leaf.?.records.items.len > 0) {
-            setPositionWithKey(self, next_leaf.?, next_leaf.?.records.items[0].key) catch {
+        // Binary search for the key in the leaf.
+        const idx = dbm.lowerBoundInLeaf(leaf.records.items, key);
+
+        // Check if we found an exact match or a key >= search key in current leaf.
+        if (idx < leaf.records.items.len) {
+            setPositionWithKey(self, leaf, leaf.records.items[idx].key) catch {
+                return Status.init(.SYSTEM_ERROR);
+            };
+            return Status.init(.SUCCESS);
+        }
+        next_leaf = leaf.next;
+    }
+
+    // Try to move to next leaf (after releasing leaf.mutex to avoid holding two leaf locks).
+    while (next_leaf) |nl| {
+        thread_util.acquireRwLockShared(&nl.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
+        defer nl.mutex.unlockShared(io);
+        beforeLeafRead(dbm, nl);
+
+        if (nl.records.items.len > 0) {
+            setPositionWithKey(self, nl, nl.records.items[0].key) catch {
                 return Status.init(.SYSTEM_ERROR);
             };
             return Status.init(.SUCCESS);
         }
 
-        next_leaf = next_leaf.?.next;
+        next_leaf = nl.next;
     }
 
     // Past the last record: clear position and return SUCCESS, matching upstream C++ (#20).
+    clearPosition(self);
     return Status.init(.SUCCESS);
 }
 
@@ -2171,9 +2171,9 @@ fn iterJumpLower(self: *BabyDBMIteratorImpl, io: std.Io, key: []const u8, inclus
 
     // If jump found nothing (empty DB or all keys < search key), try positioning at last.
     if (status.code == .NOT_FOUND_ERROR or (status.isOk() and self.leaf_node == null)) {
-        // iterLast returns NOT_FOUND_ERROR only when DB is empty.
-        // Either way, return SUCCESS (R-17, C++ cc:1183-1186).
-        _ = iterLast(self, io);
+        // iterLast returns NOT_FOUND_ERROR only when DB is empty; propagate lock/other errors.
+        const last_st = iterLast(self, io);
+        if (!last_st.isOk() and last_st.code != .NOT_FOUND_ERROR) return last_st;
         return Status.init(.SUCCESS);
     }
 
@@ -3184,6 +3184,18 @@ pub const BabyDBM = struct {
     // Batch Operations
     // -----------------------------------------------------------------------
 
+    pub fn clearWithPolicy(self: *BabyDBM, io: std.Io, policy: thread_util.LockPolicy) Status {
+        return self.impl.clearWithPolicy(io, policy);
+    }
+
+    pub fn synchronizeWithPolicy(self: *BabyDBM, io: std.Io, hard: bool, policy: thread_util.LockPolicy) Status {
+        return self.impl.synchronizeWithPolicy(io, hard, policy);
+    }
+
+    pub fn rebuildWithPolicy(self: *BabyDBM, _: std.Io, _: thread_util.LockPolicy) Status {
+        return self.impl.rebuild();
+    }
+
     pub fn setLockTimeoutNs(self: *BabyDBM, timeout_ns: i64) void {
         self.impl.lock_timeout_ns.store(timeout_ns, .monotonic);
     }
@@ -3507,8 +3519,10 @@ pub const BabyDBM = struct {
 
     /// Exports all records from this DBM to dest (any DBM with a set() method).
     pub fn export_(self: *BabyDBM, io: std.Io, dest: anytype) Status {
-
-        var iter = self.makeCursor(io) catch return Status.init(.SYSTEM_ERROR);
+        var iter = self.makeCursor(io) catch |err| return switch (err) {
+            error.WouldBlock, error.TimedOut => |le| thread_util.lockErrorToStatus(le),
+            else => Status.init(.SYSTEM_ERROR),
+        };
         defer iter.deinit(io);
         var st = iter.first(io);
         if (st.code == .NOT_FOUND_ERROR) return Status.init(.SUCCESS);
@@ -3519,16 +3533,18 @@ pub const BabyDBM = struct {
             var val_list: std.ArrayList(u8) = .empty;
             defer val_list.deinit(self.allocator);
             const st_get = iter.get(io, &key_list, &val_list);
-            if (!st_get.isOk()) break;
+            if (st_get.code == .NOT_FOUND_ERROR) break;
+            if (!st_get.isOk()) return st_get;
             const st_set = dest.set(io, key_list.items, val_list.items, true, null);
             if (!st_set.isOk()) return st_set;
             st = iter.next(io);
-            if (!st.isOk()) break;
+            if (st.code == .NOT_FOUND_ERROR) break;
+            if (!st.isOk()) return st;
         }
         return Status.init(.SUCCESS);
     }
 
-    /// Atomically checks multiple expected conditions then applies multiple desired changes.
+    /// Checks multiple expected conditions then applies multiple desired changes.
     pub fn compareExchangeMulti(
         self: *BabyDBM,
         io: std.Io,
@@ -3542,12 +3558,15 @@ pub const BabyDBM = struct {
             switch (cond.value) {
                 .absent => {
                     if (get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code != .NOT_FOUND_ERROR) return get_st;
                 },
                 .any => {
-                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code == .NOT_FOUND_ERROR) return Status.init(.INFEASIBLE_ERROR);
+                    if (!get_st.isOk()) return get_st;
                 },
                 .exact => |exp_val| {
-                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (get_st.code == .NOT_FOUND_ERROR) return Status.init(.INFEASIBLE_ERROR);
+                    if (!get_st.isOk()) return get_st;
                     if (!std.mem.eql(u8, val_list.items, exp_val)) return Status.init(.INFEASIBLE_ERROR);
                 },
             }
