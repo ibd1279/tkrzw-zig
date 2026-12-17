@@ -682,7 +682,9 @@ test "searchSimilar handles empty db, k=0, k>N, and invalid query; findByVector 
     const db_path = try std.fmt.allocPrint(alloc, "{s}/edge.tkmt", .{tmp_path});
     defer alloc.free(db_path);
 
-    var db = try PolyDBM.open(db_path, .{ .writable = true, .backend = .tiny }, io, alloc);
+    // 13 buckets instead of the default ~10^6: the bucket array dominated
+    // the test's run time.
+    var db = try PolyDBM.open(db_path, .{ .writable = true, .backend = .tiny, .num_buckets = 13 }, io, alloc);
     defer db.deinit(io);
 
     const query = [_]f32{ 1.0, 2.0 };
@@ -795,7 +797,9 @@ test "searchSimilar and findByVector read TinyDBM and SkipDBM records under shar
     inline for (.{ "scan.tkmt", "scan.tks" }) |name| {
         const db_path = try std.fmt.allocPrint(alloc, "{s}/" ++ name, .{tmp_path});
         defer alloc.free(db_path);
-        var db = try PolyDBM.open(db_path, .{ .writable = true }, io, alloc);
+        // 13 TinyDBM buckets instead of the default ~10^6: the bucket array
+        // dominated the test's run time.
+        var db = try PolyDBM.open(db_path, .{ .writable = true, .num_buckets = 13 }, io, alloc);
         defer db.deinit(io);
         try testing.expectEqual(Code.SUCCESS, db.set(io, "a", v, true).code);
         try testing.expectEqual(Code.SUCCESS, db.set(io, "b", v, true).code);
