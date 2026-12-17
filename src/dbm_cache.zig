@@ -2851,7 +2851,7 @@ test "CacheDBM.append creates new record when missing" {
     try std.testing.expectEqualStrings("value", result_buf.items);
 }
 
-test "CacheDBM.inspect returns all 8 metadata keys" {
+test "CacheDBM.inspect returns upstream's metadata for an unopened database" {
     const alloc = std.testing.allocator;
     var db = try CacheDBM.init(file_mod.NullFile, 100, 100000, alloc);
     defer db.deinit(std.testing.io);
@@ -2868,48 +2868,24 @@ test "CacheDBM.inspect returns all 8 metadata keys" {
         inspect_result.deinit(alloc);
     }
 
-    // Expect all required keys: class, num_records, eff_data_size, mem_usage, cap_rec_num, cap_mem_size
-    // (path and timestamp are optional depending on open state)
-    try std.testing.expect(inspect_result.items.len >= 6);
-
-    // Verify each required key exists
-    var found_class = false;
-    var found_num_records = false;
-    var found_eff_data_size = false;
-    var found_mem_usage = false;
-    var found_cap_rec_num = false;
-    var found_cap_mem_size = false;
-
+    // Upstream C++ CacheDBM(100, 100000) gives, in this order: class=CacheDBM
+    // num_records=2 eff_data_size=8 mem_usage=1100 cap_rec_num=100
+    // cap_mem_size=100000; no path or timestamp while unopened
+    // (scratch/tq-baby-cache/oracle.cc). mem_usage is not compared: the port's
+    // differs from upstream; see #24.
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(alloc);
     for (inspect_result.items) |pair| {
-        if (std.mem.eql(u8, pair[0], "class")) {
-            found_class = true;
-            try std.testing.expectEqualStrings("CacheDBM", pair[1]);
-        } else if (std.mem.eql(u8, pair[0], "num_records")) {
-            found_num_records = true;
-            try std.testing.expectEqualStrings("2", pair[1]);
-        } else if (std.mem.eql(u8, pair[0], "eff_data_size")) {
-            found_eff_data_size = true;
-            // Should be at least 4 (k1 + v1 + k2 + v2)
-            const size = try std.fmt.parseInt(i64, pair[1], 10);
-            try std.testing.expect(size >= 4);
-        } else if (std.mem.eql(u8, pair[0], "mem_usage")) {
-            found_mem_usage = true;
-            // mem_usage should be > 0
-            const size = try std.fmt.parseInt(i64, pair[1], 10);
-            try std.testing.expect(size > 0);
-        } else if (std.mem.eql(u8, pair[0], "cap_rec_num")) {
-            found_cap_rec_num = true;
-        } else if (std.mem.eql(u8, pair[0], "cap_mem_size")) {
-            found_cap_mem_size = true;
+        if (std.mem.eql(u8, pair[0], "mem_usage")) {
+            try got.appendSlice(alloc, "mem_usage=* ");
+        } else {
+            try got.print(alloc, "{s}={s} ", .{ pair[0], pair[1] });
         }
     }
-
-    try std.testing.expect(found_class);
-    try std.testing.expect(found_num_records);
-    try std.testing.expect(found_eff_data_size);
-    try std.testing.expect(found_mem_usage);
-    try std.testing.expect(found_cap_rec_num);
-    try std.testing.expect(found_cap_mem_size);
+    try std.testing.expectEqualStrings(
+        "class=CacheDBM num_records=2 eff_data_size=8 mem_usage=* cap_rec_num=100 cap_mem_size=100000 ",
+        got.items,
+    );
 }
 
 test "CacheDBM.processMulti reads multiple keys" {
@@ -2917,36 +2893,40 @@ test "CacheDBM.processMulti reads multiple keys" {
     var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
     defer db.deinit(std.testing.io);
 
-    // Set up test data
     _ = db.set(std.testing.io, "key1", "value1", true, null);
     _ = db.set(std.testing.io, "key2", "value2", true, null);
 
-    // Read-only processor that counts calls
-    var call_count: i32 = 0;
+    // Read-only processor that records what it is shown.
     const TestProcessor = struct {
-        count: *i32,
-        pub fn processFull(self: @This(), _key: []const u8, _old_val: []const u8) RecordAction {
-            _ = _key;
-            _ = _old_val;
-            self.count.* += 1;
+        seen: std.ArrayList(u8) = .empty,
+        alloc: std.mem.Allocator,
+        pub fn processFull(self: *@This(), key: []const u8, value: []const u8) RecordAction {
+            self.seen.print(self.alloc, "{s}={s};", .{ key, value }) catch {};
             return .noop;
         }
-        pub fn processEmpty(self: @This(), _key: []const u8) RecordAction {
-            _ = self;
-            _ = _key;
+        pub fn processEmpty(self: *@This(), key: []const u8) RecordAction {
+            self.seen.print(self.alloc, "{s}=<none>;", .{key}) catch {};
             return .noop;
         }
     };
 
-    var proc1: TestProcessor = .{ .count = &call_count };
-    var proc2: TestProcessor = .{ .count = &call_count };
+    var proc1: TestProcessor = .{ .alloc = alloc };
+    defer proc1.seen.deinit(alloc);
+    var proc2: TestProcessor = .{ .alloc = alloc };
+    defer proc2.seen.deinit(alloc);
+    var proc3: TestProcessor = .{ .alloc = alloc };
+    defer proc3.seen.deinit(alloc);
 
-    const keys = [_][]const u8{ "key1", "key2" };
-    const procs = [_]*TestProcessor{ &proc1, &proc2 };
+    const keys = [_][]const u8{ "key1", "key2", "missing" };
+    const procs = [_]*TestProcessor{ &proc1, &proc2, &proc3 };
 
     const status = db.processMulti(std.testing.io, TestProcessor, &keys, &procs, false);
     try std.testing.expect(status.isOk());
-    try std.testing.expectEqual(@as(i32, 2), call_count);
+    // Upstream C++ shows each processor its own record once
+    // (scratch/tq-baby-cache/oracle.cc).
+    try std.testing.expectEqualStrings("key1=value1;", proc1.seen.items);
+    try std.testing.expectEqualStrings("key2=value2;", proc2.seen.items);
+    try std.testing.expectEqualStrings("missing=<none>;", proc3.seen.items);
 }
 
 test "CacheDBM.processMulti with writable removes records" {
@@ -3191,6 +3171,9 @@ test "CacheDBM.compareExchange: desired remove deletes record" {
     var found: bool = undefined;
     const st = db.compareExchange(std.testing.io, "key", .{ .exact = "foo" }, .remove, &actual, &found);
     try std.testing.expect(st.isOk());
+    // Upstream C++ gives found=true, actual "foo" (scratch/tq-baby-cache/oracle.cc).
+    try std.testing.expect(found);
+    try std.testing.expectEqualSlices(u8, "foo", actual.items);
 
     actual.clearRetainingCapacity();
     const get_st = db.get(std.testing.io, "key", &actual);
@@ -3300,8 +3283,11 @@ test "CacheDBM.popFirst: returns and removes first record" {
 
     const st = db.popFirst(std.testing.io, &key, &value);
     try std.testing.expect(st.isOk());
-    try std.testing.expect(key.items.len > 0);
-    try std.testing.expect(value.items.len > 0);
+    // The first record of the first non-empty slot: upstream C++ pops
+    // key2/value2 (scratch/tq-baby-cache/oracle.cc).
+    try std.testing.expectEqualStrings("key2", key.items);
+    try std.testing.expectEqualStrings("value2", value.items);
+    try std.testing.expect(db.get(std.testing.io, "key2", null).code == .NOT_FOUND_ERROR);
 
     const count = db.countSimple(std.testing.io);
     try std.testing.expectEqual(@as(i64, 2), count);
@@ -3330,7 +3316,10 @@ test "CacheDBM.pushLast: creates record with key_out" {
     defer key.deinit(alloc);
     const st = db.pushLast(std.testing.io, "hello", 1.0, &key);
     try std.testing.expect(st.isOk());
-    try std.testing.expect(key.items.len > 0);
+    // The key is wtime * 10^8 as 8 big-endian bytes: upstream C++ gives
+    // StrToIntBigEndian(key) == 100000000 (scratch/tq-baby-cache/oracle.cc).
+    var want: [8]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, str_util.intToStrBigEndian(100000000, 8, &want), key.items);
 
     var val: std.ArrayList(u8) = .empty;
     defer val.deinit(alloc);
@@ -3355,9 +3344,9 @@ test "CacheDBM.pushLast: two pushes at same wtime produce sequential keys" {
     try std.testing.expectEqual(@as(usize, 8), key1.items.len);
     try std.testing.expectEqual(@as(usize, 8), key2.items.len);
 
-    const k1 = str_util.strToIntBigEndian(key1.items);
-    const k2 = str_util.strToIntBigEndian(key2.items);
-    try std.testing.expectEqual(k1 + 1, k2);
+    // Upstream C++ gives 100000000 then 100000001 (scratch/tq-baby-cache/oracle.cc).
+    try std.testing.expectEqual(@as(u64, 100000000), str_util.strToIntBigEndian(key1.items));
+    try std.testing.expectEqual(@as(u64, 100000001), str_util.strToIntBigEndian(key2.items));
 }
 
 test "CacheDBM.pushLast: pop-after-push round-trips value" {
@@ -3418,10 +3407,14 @@ test "CacheDBM.*Multi: bulk set/get/remove/append" {
     }
     const get_st = db.getMulti(std.testing.io, &.{ "key1", "key2", "missing" }, &records);
     try std.testing.expectEqual(lib_common.Code.NOT_FOUND_ERROR, get_st.code);
+    // Upstream C++ gives these two records (scratch/tq-baby-cache/oracle.cc).
     try std.testing.expectEqual(@as(usize, 2), records.count());
+    try std.testing.expectEqualStrings("val1", records.get("key1").?);
+    try std.testing.expectEqualStrings("val2", records.get("key2").?);
 
-    // removeMulti: remove 2 existing keys
+    // removeMulti: remove 2 existing keys, leaving 1 record (upstream: 1).
     try std.testing.expect(db.removeMulti(std.testing.io, &.{ "key1", "key2" }).isOk());
+    try std.testing.expectEqual(@as(i64, 1), db.countSimple(std.testing.io));
 
     // appendMulti: append to remaining key3
     const app = [_][2][]const u8{ .{ "key3", "_appended" } };
