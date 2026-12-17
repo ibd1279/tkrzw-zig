@@ -420,6 +420,39 @@ test "dot, l2Distance, and cosineDistance match scalar oracle bit-for-bit" {
     }
 }
 
+test "dot, l2Distance and cosineDistance match hand-computed values" {
+    // The bit-for-bit test above compares against oracles that use the
+    // same formulas as the kernels, so it cannot catch a wrong formula.
+    // These values are worked out by hand.
+    const testing = std.testing;
+    try testing.expectEqual(@as(f64, 32.0), try dot(&[_]f32{ 1, 2, 3 }, &[_]f32{ 4, 5, 6 }));
+    try testing.expectEqual(@as(f64, 5.0), try l2Distance(&[_]f32{ 0, 0 }, &[_]f32{ 3, 4 }));
+
+    // Orthogonal: 1. Opposite: 2. Parallel at any scale: 0.
+    try testing.expectEqual(@as(f64, 1.0), try cosineDistance(&[_]f32{ 1, 0 }, &[_]f32{ 0, 1 }));
+    try testing.expectEqual(@as(f64, 2.0), try cosineDistance(&[_]f32{ 1, 0 }, &[_]f32{ -1, 0 }));
+    try testing.expectEqual(@as(f64, 0.0), try cosineDistance(&[_]f32{ 2, 0 }, &[_]f32{ 5, 0 }));
+    // 1 - 24/25.
+    try testing.expectApproxEqAbs(@as(f64, 0.04), try cosineDistance(&[_]f32{ 3, 4 }, &[_]f32{ 4, 3 }), 1e-15);
+    // 1 - 1/sqrt(2).
+    try testing.expectApproxEqAbs(@as(f64, 0.29289321881345248), try cosineDistance(&[_]f32{ 1, 1 }, &[_]f32{ 1, 0 }), 1e-15);
+    // Obtuse: 1 + 10/14 = 12/7.
+    try testing.expectApproxEqAbs(@as(f64, 12.0 / 7.0), try cosineDistance(&[_]f32{ 1, 2, 3 }, &[_]f32{ -3, -2, -1 }), 1e-15);
+
+    // Longer than a SIMD chunk: e_0 vs e_8 is orthogonal, all-ones vs
+    // all-minus-ones is opposite.
+    var e0: [9]f32 = @splat(0);
+    var e8: [9]f32 = @splat(0);
+    e0[0] = 1;
+    e8[8] = 1;
+    try testing.expectEqual(@as(f64, 1.0), try cosineDistance(&e0, &e8));
+    const ones: [9]f32 = @splat(1);
+    const minus: [9]f32 = @splat(-1);
+    try testing.expectEqual(@as(f64, 2.0), try cosineDistance(&ones, &minus));
+    try testing.expectEqual(@as(f64, -9.0), try dot(&ones, &minus));
+    try testing.expectEqual(@as(f64, 6.0), try l2Distance(&ones, &minus));
+}
+
 test "dot preserves scalar cancellation order across SIMD lanes" {
     const testing = std.testing;
     const big: f32 = std.math.ldexp(@as(f32, 1.0), 60);
