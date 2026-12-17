@@ -11,8 +11,8 @@ hash-ow3-ap0.tkh read HashDBM, 3-byte offsets, no alignment
 hash-ow5-ap8.tkh read HashDBM, 5-byte offsets, 256-byte alignment
 hash-rebuilt.tkh read HashDBM after the history, rebuilt with 31 buckets
 hash-unclosed.tkh read HashDBM copied after Synchronize while still open (not closed cleanly)
-hash-crc32.tkh parked #26 HashDBM with 32-bit record checksums
-hash-zlib.tkh parked #26 HashDBM with zlib-compressed records
+hash-crc32.tkh read HashDBM with 32-bit record checksums
+hash-zlib.tkh read HashDBM with zlib-compressed records
 tree-history.tkt read TreeDBM, removals and overwrites
 tree-deep.tkt read TreeDBM, 512-byte pages, 4 branches: several levels, a third removed so pages merge
 tree-decimal.tkt read TreeDBM ordered by DecimalKeyComparator

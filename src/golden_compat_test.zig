@@ -111,8 +111,7 @@ fn digestOf(key: []const u8, value: []const u8) RecordDigest {
 fn inspectBackend(db: *PolyDBM, alloc: std.mem.Allocator, io: std.Io) !?std.ArrayList([2][]u8) {
     return switch (db.backend) {
         .hash => |*b| try b.inspect(alloc, io),
-        // TreeDBM.inspect does not compile; see #27.
-        .tree => null,
+        .tree => |*b| try b.inspect(alloc, io),
         .skip => |*b| try b.inspect(alloc, io),
         .tiny => |*b| try b.inspect(alloc, io),
         .baby => |*b| try b.inspect(alloc, io),
@@ -125,12 +124,7 @@ fn inspectBackend(db: *PolyDBM, alloc: std.mem.Allocator, io: std.Io) !?std.Arra
 /// still differ: once the issue is fixed the test fails until the entry is
 /// removed.
 const Known = struct { fixture: []const u8, check: []const u8, issue: []const u8 };
-const known_divergences = [_]Known{
-    .{ .fixture = "hash-appending.tkh", .check = "absent", .issue = "#28" },
-    .{ .fixture = "hash-unclosed.tkh", .check = "healthy", .issue = "#29" },
-    .{ .fixture = "hash-unclosed.tkh", .check = "inspect auto_restored", .issue = "#29" },
-    .{ .fixture = "skip-history.tks", .check = "get", .issue = "#30" },
-};
+const known_divergences = [_]Known{};
 
 fn isKnown(fixture: []const u8, check: []const u8) bool {
     for (known_divergences) |k| {
@@ -215,6 +209,15 @@ fn checkFixture(arena: std.mem.Allocator, alloc: std.mem.Allocator, io: std.Io, 
         }
     }
 
+    // Structural validation on every HashDBM golden fixture (#25).
+    switch (db.backend) {
+        .hash => |*b| {
+            const vst = b.validateRecords(io, -1, -1);
+            if (!vst.isOk()) try mism.add(arena, "validate", "validateRecords(-1, -1) = {t}", .{vst.code});
+        },
+        else => {},
+    }
+
     // Inspect values the port reports must equal upstream's.
     if (exp.inspectValue("healthy")) |healthy| {
         const want = std.mem.eql(u8, healthy, "true");
@@ -283,7 +286,7 @@ test "files written by upstream tkrzw read back as upstream reads them" {
         checked += 1;
     }
     // INDEX must not silently shrink.
-    try std.testing.expectEqual(@as(usize, 22), checked);
-    try std.testing.expectEqual(@as(usize, 2), parked);
+    try std.testing.expectEqual(@as(usize, 24), checked);
+    try std.testing.expectEqual(@as(usize, 0), parked);
     try std.testing.expectEqual(@as(usize, 0), failed);
 }

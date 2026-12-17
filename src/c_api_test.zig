@@ -394,3 +394,20 @@ test "tkrzw_process with null callback returns INVALID_ARGUMENT_ERROR" {
     try std.testing.expectEqual(@as(i32, 5), rc); // INVALID_ARGUMENT_ERROR
     try db.close();
 }
+
+test "tkrzw_cursor_free deregisters cursor from parent DBM (#38)" {
+    var db = try TestDb.open("cur_dereg.tkmb");
+    defer db.deinit();
+
+    try db.set("a", "1");
+    const tkrzw_mod = @import("tkrzw_zig");
+    const poly: *tkrzw_mod.PolyDBM = @ptrCast(@alignCast(db.db));
+    try std.testing.expectEqual(@as(usize, 0), poly.backend.baby.impl.iterators.items.len);
+
+    const cur = c_api.tkrzw_cursor_make(db.db) orelse return error.NullCursor;
+    try std.testing.expectEqual(@as(usize, 1), poly.backend.baby.impl.iterators.items.len);
+
+    c_api.tkrzw_cursor_free(cur);
+    try std.testing.expectEqual(@as(usize, 0), poly.backend.baby.impl.iterators.items.len);
+    try db.close();
+}

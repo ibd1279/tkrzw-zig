@@ -7,9 +7,9 @@ pub fn getWallTime(io: std.Io) f64 {
     return @as(f64, @floatFromInt(ts.nanoseconds)) / 1_000_000_000.0;
 }
 
-/// Computes the 100-nanosecond-granularity timestamp base used by pushLast key
-/// generation. Returns the number of 100ns units since the Unix epoch, derived
-/// from wtime if non-negative or from the wall clock otherwise.
+/// Computes the 10-nanosecond-granularity timestamp base used by pushLast key
+/// generation. Returns the number of 10ns units (1e-8 s) since the Unix epoch,
+/// derived from wtime if non-negative or from the wall clock otherwise.
 /// Faithful port of tkrzw's pushLast key quantization (WTIME_UNIT = 1e-8 s).
 pub fn pushLastKeyBase(wtime: f64, io: std.Io) u64 {
     const t = if (wtime < 0) getWallTime(io) else wtime;

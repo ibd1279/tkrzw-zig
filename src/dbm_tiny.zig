@@ -3762,3 +3762,31 @@ test "TinyDBM.ProcessorIncrement: the set value outlives the processor call" {
     const full_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(full.set)));
     try std.testing.expectEqual(@as(i64, 13), full_stored);
 }
+
+test "TinyDBM.append updates a key sharing its bucket chain in place (#38)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // 1 bucket forces all keys onto the same collision chain.
+    var db = try TinyDBM.init(file_mod.NullFile, 1, alloc);
+    defer db.deinit(io);
+
+    try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+    try std.testing.expect(db.set(io, "k2", "v2", true, null).isOk());
+    try std.testing.expect(db.set(io, "k3", "v3", true, null).isOk());
+
+    // Append to the oldest/tail key and middle key in the shared chain.
+    try std.testing.expect(db.append(io, "k1", "tail", ":").isOk());
+    try std.testing.expect(db.append(io, "k2", "mid", ":").isOk());
+    try std.testing.expectEqual(@as(i64, 3), db.countSimple());
+
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+    try std.testing.expect(db.get(io, "k1", &val).isOk());
+    try std.testing.expectEqualStrings("v1:tail", val.items);
+    val.clearRetainingCapacity();
+    try std.testing.expect(db.get(io, "k2", &val).isOk());
+    try std.testing.expectEqualStrings("v2:mid", val.items);
+    val.clearRetainingCapacity();
+    try std.testing.expect(db.get(io, "k3", &val).isOk());
+    try std.testing.expectEqualStrings("v3", val.items);
+}
