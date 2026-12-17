@@ -2874,67 +2874,98 @@ test "BabyDBMImpl: next moves past the iterator's record after it is removed" {
     try std.testing.expectEqual(Code.NOT_FOUND_ERROR, iterGet(iter, alloc, std.testing.io, &key_out, null).code);
 }
 
-test "ordered iteration: 100 keys out of order, forward and backward" {
+/// Walks a cursor over the whole database, forward from first() or backward
+/// from last(), and returns "key=value," for every record it visits.
+fn collectCursorWalk(db: *BabyDBM, alloc: std.mem.Allocator, forward: bool) ![]u8 {
+    const io = std.testing.io;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(alloc);
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+    try std.testing.expect((if (forward) cur.first(io) else cur.last(io)).isOk());
+    while (cur.get(io, &key, &val).isOk()) {
+        try out.print(alloc, "{s}={s},", .{ key.items, val.items });
+        try std.testing.expect((if (forward) cur.next(io) else cur.previous(io)).isOk());
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "BabyDBM.Cursor: walks across leaves, also past an emptied leaf" {
+    // 400 keys inserted in reverse order fill three leaves (a leaf splits
+    // above 256 records). Walking forward and backward must cross both leaf
+    // boundaries; after the middle leaf's records are all removed (without a
+    // write to merge it away), the walk must step over the empty leaf.
+    // Upstream C++ walks give the stored records in key order
+    // (scratch/tq-baby-cache/oracle.cc, baby_*_forward/backward.txt). It
+    // cannot run the emptied-leaf case: its ProcessImpl reads
+    // records.front() of the emptied leaf (SIGILL), so the oracle leaves one
+    // record there.
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
     const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    var buf: [16]u8 = undefined;
-
-    // Insert 100 keys out of order: 99, 98, 97, ..., 1, 0
-    for (0..100) |i| {
-        const idx = 99 - i;
-        const key = try std.fmt.bufPrint(&buf, "k{d:0>3}", .{idx});
-        const value = try std.fmt.bufPrint(buf[8..], "v{d:0>3}", .{idx});
-        _ = impl.set(alloc, std.testing.io, key, value, true, null);
+    var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
+    defer db.deinit(io);
+    const n = 400;
+    var kb: [8]u8 = undefined;
+    var vb: [8]u8 = undefined;
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>3}", .{n - 1 - i});
+        const v = try std.fmt.bufPrint(&vb, "v{d:0>3}", .{n - 1 - i});
+        try std.testing.expect(db.set(io, k, v, true, null).isOk());
     }
+    // Precondition: three leaves.
+    const middle = db.impl.first_node.next.?;
+    try std.testing.expect(middle.next != null and middle.next.?.next == null);
+    const lo = try std.fmt.parseInt(usize, middle.records.items[0].key[1..], 10);
+    const hi = try std.fmt.parseInt(usize, middle.records.items[middle.records.items.len - 1].key[1..], 10);
 
-    const iter = try iterInit(impl, std.testing.io, alloc);
-    defer iterDeinit(iter, std.testing.io);
-
-    // Forward pass: collect all keys.
-    var forward_keys: std.ArrayList(u32) = .empty;
-    defer forward_keys.deinit(alloc);
-
-    var status = iterFirst(iter, std.testing.io);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-
-    while (getCurrentKey(iter) != null) {
-        const key_str = getCurrentKey(iter).?;
-        const num = try std.fmt.parseInt(u32, key_str[1..], 10);
-        try forward_keys.append(alloc, num);
-
-        status = iterNext(iter, std.testing.io);
-        if (status.code == .NOT_FOUND_ERROR) break;
-    }
-
-    // Verify forward pass is sorted.
-    try std.testing.expectEqual(@as(usize, 100), forward_keys.items.len);
-    for (0..99) |i| {
-        try std.testing.expect(forward_keys.items[i] < forward_keys.items[i + 1]);
-    }
-
-    // Backward pass: collect all keys from last to first.
-    var backward_keys: std.ArrayList(u32) = .empty;
-    defer backward_keys.deinit(alloc);
-
-    status = iterLast(iter, std.testing.io);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-
-    while (getCurrentKey(iter) != null) {
-        const key_str = getCurrentKey(iter).?;
-        const num = try std.fmt.parseInt(u32, key_str[1..], 10);
-        try backward_keys.append(alloc, num);
-
-        status = iterPrevious(iter, std.testing.io);
-        if (status.code == .NOT_FOUND_ERROR) break;
-    }
-
-    // Verify backward pass is reverse sorted.
-    try std.testing.expectEqual(@as(usize, 100), backward_keys.items.len);
-    for (0..99) |i| {
-        try std.testing.expect(backward_keys.items[i] > backward_keys.items[i + 1]);
+    for ([_]bool{ false, true }) |emptied| {
+        if (emptied) {
+            const RemoveMiddle = struct {
+                lo: []const u8,
+                hi: []const u8,
+                pub fn processFull(self: *@This(), key: []const u8, _: []const u8) RecordAction {
+                    const inside = std.mem.order(u8, key, self.lo) != .lt and std.mem.order(u8, key, self.hi) != .gt;
+                    return if (inside) .remove else .noop;
+                }
+                pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+                    return .noop;
+                }
+            };
+            var lo_buf: [8]u8 = undefined;
+            var hi_buf: [8]u8 = undefined;
+            var proc = RemoveMiddle{
+                .lo = try std.fmt.bufPrint(&lo_buf, "k{d:0>3}", .{lo}),
+                .hi = try std.fmt.bufPrint(&hi_buf, "k{d:0>3}", .{hi}),
+            };
+            try std.testing.expect(db.processEach(io, RemoveMiddle, &proc, true).isOk());
+            // Precondition: the middle leaf is still linked, and empty.
+            try std.testing.expect(db.impl.first_node.next.? == middle);
+            try std.testing.expectEqual(@as(usize, 0), middle.records.items.len);
+        }
+        var want_fwd: std.ArrayList(u8) = .empty;
+        defer want_fwd.deinit(alloc);
+        var want_bwd: std.ArrayList(u8) = .empty;
+        defer want_bwd.deinit(alloc);
+        for (0..n) |i| {
+            if (emptied and i >= lo and i <= hi) continue;
+            try want_fwd.print(alloc, "k{d:0>3}=v{d:0>3},", .{ i, i });
+        }
+        for (0..n) |i| {
+            const j = n - 1 - i;
+            if (emptied and j >= lo and j <= hi) continue;
+            try want_bwd.print(alloc, "k{d:0>3}=v{d:0>3},", .{ j, j });
+        }
+        const fwd = try collectCursorWalk(&db, alloc, true);
+        defer alloc.free(fwd);
+        try std.testing.expectEqualStrings(want_fwd.items, fwd);
+        const bwd = try collectCursorWalk(&db, alloc, false);
+        defer alloc.free(bwd);
+        try std.testing.expectEqualStrings(want_bwd.items, bwd);
     }
 }
 
