@@ -6144,7 +6144,6 @@ test "SkipDBM: rebuild with new tuning keeps the records not yet merged" {
         count_reopened[m] = re.countSimple();
         wrong_reopened[m] = try Check.wrongReads(&re, &got);
         _ = re.close(io);
-        std.debug.print("insert_in_order={}: rebuild {any}, count {d}, wrong reads {d}; reopened count {d}, wrong reads {d}\n", .{ in_order, statuses[m], count_after[m], wrong_after[m], count_reopened[m], wrong_reopened[m] });
     }
     for (statuses) |c| try std.testing.expectEqual(@as(@TypeOf(c), .SUCCESS), c);
     try std.testing.expectEqualSlices(i64, &.{ n, n }, &count_after);
@@ -6190,7 +6189,6 @@ test "SkipDBM: rebuild clears the position of open cursors" {
     try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, false, false).isOk());
     key.clearRetainingCapacity();
     const after = cur.get(io, &key, null);
-    std.debug.print("cursor after rebuild: {any} '{s}'\n", .{ after.code, key.items });
     try std.testing.expectEqual(@as(@TypeOf(after.code), .NOT_FOUND_ERROR), after.code);
     try std.testing.expect(cur.first(io).isOk());
     key.clearRetainingCapacity();
@@ -6285,7 +6283,7 @@ test "SkipDBM: rebuild resolves out-of-range tuning as C++ does" {
         const ok = st.isOk() and std.mem.eql(u8, &c.want, &got) and wrong == 0 and
             ost.isOk() and re_count == n and re_wrong == 0 and std.mem.eql(u8, &c.want, &re_got);
         if (!ok) failures += 1;
-        std.debug.print("{d}/{d}/{d}: rebuild {any} tuning {d}/{d}/{d} (C++ {d}/{d}/{d}) wrong {d}; reopen {any} count {d} wrong {d}{s}\n", .{
+        if (!ok) std.debug.print("{d}/{d}/{d}: rebuild {any} tuning {d}/{d}/{d} (C++ {d}/{d}/{d}) wrong {d}; reopen {any} count {d} wrong {d}{s}\n", .{
             c.req[0], c.req[1], c.req[2], st.code, got[0], got[1], got[2], c.want[0], c.want[1], c.want[2],
             wrong, ost.code, re_count, re_wrong, if (ok) "" else "  <-- differs",
         });
@@ -6311,7 +6309,6 @@ test "SkipDBM: rebuild resolves out-of-range tuning as C++ does" {
         }
         try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = -1, .step_unit = 2, .max_level = -1 }, false, false).isOk());
         const got = [3]u8{ db.impl.offset_width, db.impl.step_unit, db.impl.max_level };
-        std.debug.print("-1/2/-1 with half pending: tuning {d}/{d}/{d} (C++ 3/2/5) count {d}\n", .{ got[0], got[1], got[2], db.countSimple() });
         try std.testing.expectEqualSlices(u8, &.{ 3, 2, 5 }, &got);
         try std.testing.expectEqual(@as(i64, n), db.countSimple());
         try std.testing.expectEqual(@as(usize, 0), try countWrongFixtureReads(&db, n));
@@ -6332,7 +6329,6 @@ test "SkipDBM: rebuild resolves out-of-range tuning as C++ does" {
         try std.testing.expect(db.set(io, "k000000", value, true, null).isOk());
         try std.testing.expect(db.synchronize(io, false).isOk());
         try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = -1, .step_unit = 4, .max_level = -1 }, false, false).isOk());
-        std.debug.print("one record of {d} bytes: offset width {d} (C++ {d})\n", .{ c[0], db.impl.offset_width, c[1] });
         try std.testing.expectEqual(@as(u8, @intCast(c[1])), db.impl.offset_width);
         try std.testing.expect(db.close(io).isOk());
     }
@@ -6406,10 +6402,11 @@ test "SkipDBM: unspecified tuning takes the defaults on open and is computed by 
     const want = [6][3]u8{ .{ 4, 4, 14 }, .{ 4, 2, 14 }, .{ 3, 4, 3 }, .{ 3, 2, 5 }, .{ 5, 4, 3 }, .{ 3, 4, 3 } };
     const labels = [6][]const u8{ "open, defaults", "open, step_unit 2", "rebuildAdvanced, defaults", "rebuildAdvanced, step_unit 2", "rebuildAdvanced, offset_width 5", "rebuild() of 5/2/12" };
     for (steps, want, labels) |got, w, label| {
-        std.debug.print("{s}: {d}/{d}/{d} (C++ {d}/{d}/{d})\n", .{ label, got[0], got[1], got[2], w[0], w[1], w[2] });
+        std.testing.expectEqualSlices(u8, &w, &got) catch |err| {
+            std.debug.print("{s}: {d}/{d}/{d} (C++ {d}/{d}/{d})\n", .{ label, got[0], got[1], got[2], w[0], w[1], w[2] });
+            return err;
+        };
     }
-    std.debug.print("reopened after rebuild(): {d}/{d}/{d}, count {d}, wrong reads {d}\n", .{ reopened[0], reopened[1], reopened[2], re_count, re_wrong });
-    for (steps, want) |got, w| try std.testing.expectEqualSlices(u8, &w, &got);
     try std.testing.expectEqualSlices(u8, &.{ 3, 4, 3 }, &reopened);
     try std.testing.expectEqual(@as(i64, n), re_count);
     try std.testing.expectEqual(@as(usize, 0), re_wrong);
@@ -6450,7 +6447,6 @@ test "SkipDBM: rebuild leaves the file marked open until close" {
     const after_plain = try Flags.read(tmp.dir);
     try std.testing.expect(db.close(io).isOk());
     const after_close = try Flags.read(tmp.dir);
-    std.debug.print("closure flags: after synchronize {d}, after tuned rebuild {d}, after rebuild {d}, after close {d} (C++ 0, 0, 0, 1)\n", .{ after_sync, after_tuned, after_plain, after_close });
     try std.testing.expectEqual(@as(u8, 0), after_sync);
     try std.testing.expectEqual(@as(u8, 0), after_tuned);
     try std.testing.expectEqual(@as(u8, 0), after_plain);
