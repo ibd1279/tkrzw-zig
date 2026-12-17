@@ -541,6 +541,17 @@ fn afterInnerMerge(with_next: bool) void {
     }
 }
 
+/// Test hook, null outside tests. flushLeafCacheOne and flushInnerCacheOne
+/// call it on entry, with whether the slot is a leaf slot, so a test can check
+/// that every flush runs under the exclusive database lock.
+var cache_flush_hook: ?*const fn (impl: *TreeDBMImpl, leaf: bool) void = null;
+
+fn beforeCacheFlush(self: *TreeDBMImpl, leaf: bool) void {
+    if (@import("builtin").is_test) {
+        if (cache_flush_hook) |hook| hook(self, leaf);
+    }
+}
+
 const TreeDBMImpl = struct {
     allocator: Allocator,
     hash_dbm: *HashDBM,
@@ -934,6 +945,7 @@ const TreeDBMImpl = struct {
     /// referenced page safe and what keeps reorganizeTree, which uses pages
     /// after releasing them, from running concurrently.
     fn flushLeafCacheOne(self: *TreeDBMImpl, io: std.Io, empty: bool, slot_idx: usize) Status {
+        beforeCacheFlush(self, true);
         const slot = &self.leaf_slots[slot_idx];
         slot.mutex.lockUncancelable(io);
         defer slot.mutex.unlock(io);
@@ -1086,6 +1098,7 @@ const TreeDBMImpl = struct {
 
     /// Inner-page counterpart of flushLeafCacheOne (C++ FlushInnerCacheOne).
     fn flushInnerCacheOne(self: *TreeDBMImpl, io: std.Io, empty: bool, slot_idx: usize) Status {
+        beforeCacheFlush(self, false);
         const slot = &self.inner_slots[slot_idx];
         slot.mutex.lockUncancelable(io);
         defer slot.mutex.unlock(io);
@@ -4805,53 +4818,64 @@ test "TreeDBM: synchronize writes a referenced page; close reports the reference
     try testing.expectEqualStrings("value-b-000000-padding-padding", val.items);
 }
 
-test "TreeDBM: synchronize writes nothing while another thread holds the database lock" {
+test "TreeDBM: synchronize, rebuild and close flush every page slot under the exclusive database lock" {
+    // reorganizeTree uses inner pages after releasing them, which is safe only
+    // while no page is flushed and evicted under it. C++ Synchronize, Rebuild
+    // and Close (tkrzw_dbm_tree.cc:919-955, 846-890, 511-530) hold mutex_
+    // exclusively around every FlushLeafCacheOne and FlushInnerCacheOne. A
+    // hook on entry to each flush tries the database lock shared from the same
+    // thread: that must fail. Single-threaded, no waiting. With the hook test
+    // on queued reorganisations below, this proves that a flush and a
+    // reorganisation exclude each other.
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try tmpDbPath(&tmp, &pb, "sync-locked.tkt");
-    var w = try openTestDB(path, .{});
-    defer w.deinit(io);
-    try writeGeneration(&w, 1, 'a');
-    const root_id = w.impl.root_id;
-
-    // Stand in for reorganizeTree, which uses pages after releasing them and
-    // relies on no page being evicted while it holds the exclusive lock.
-    w.impl.mutex.lockUncancelable(io);
-    const Sync = struct {
-        fn run(db: *TreeDBM, started: *std.atomic.Value(bool), out: *Status) void {
-            started.store(true, .release);
-            out.* = db.synchronize(std.testing.io, false);
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "flush-lock.tkt"), .{});
+    defer db.deinit(io);
+    const Probe = struct {
+        var leaf_flushes: usize = 0;
+        var inner_flushes: usize = 0;
+        var unlocked: usize = 0;
+        fn check(impl: *TreeDBMImpl, leaf: bool) void {
+            if (leaf) leaf_flushes += 1 else inner_flushes += 1;
+            if (impl.mutex.tryLockShared(std.testing.io)) {
+                unlocked += 1;
+                impl.mutex.unlockShared(std.testing.io);
+            }
         }
     };
-    var started = std.atomic.Value(bool).init(false);
-    var sync_st = Status.init(.UNKNOWN_ERROR);
-    const thread = std.Thread.spawn(.{}, Sync.run, .{ &w, &started, &sync_st }) catch |err| {
-        w.impl.mutex.unlock(io);
-        return err;
-    };
-    // Give synchronize time to do whatever it can without the lock. If the
-    // thread is descheduled for the whole window this passes without having
-    // tested anything; it cannot fail spuriously.
-    while (!started.load(.acquire)) std.Thread.yield() catch {};
-    io.sleep(std.Io.Duration.fromMilliseconds(200), .awake) catch {};
-    var still_cached = false;
-    var still_dirty = false;
-    {
-        const slot = &w.impl.leaf_slots[TreeDBMImpl.leafSlotIndex(root_id)];
-        slot.mutex.lockUncancelable(io);
-        defer slot.mutex.unlock(io);
-        if (slot.cache.get(root_id, false)) |node| {
-            still_cached = true;
-            still_dirty = node.dirty;
-        }
+    const Op = enum { synchronize, rebuild, close };
+    var statuses: [3]Code = undefined;
+    var leaf_flushes: [3]usize = undefined;
+    var inner_flushes: [3]usize = undefined;
+    var unlocked: [3]usize = undefined;
+    inline for (@typeInfo(Op).@"enum".field_values, 0..) |value, i| {
+        const op: Op = @enumFromInt(value);
+        try writeGeneration(&db, 10, 'a' + @as(u8, i));
+        Probe.leaf_flushes = 0;
+        Probe.inner_flushes = 0;
+        Probe.unlocked = 0;
+        cache_flush_hook = &Probe.check;
+        const st = switch (op) {
+            .synchronize => db.synchronize(io, false),
+            .rebuild => db.rebuild(io),
+            .close => db.close(io),
+        };
+        cache_flush_hook = null;
+        statuses[i] = st.code;
+        leaf_flushes[i] = Probe.leaf_flushes;
+        inner_flushes[i] = Probe.inner_flushes;
+        unlocked[i] = Probe.unlocked;
     }
-    w.impl.mutex.unlock(io);
-    thread.join();
-    try testing.expect(still_cached and still_dirty);
-    try testing.expect(sync_st.isOk());
-    try expectSecondHandleSees(path, 1, 'a');
+    try testing.expectEqualSlices(Code, &.{ .SUCCESS, .SUCCESS, .SUCCESS }, &statuses);
+    // Precondition: every flush was seen. Synchronize and Rebuild flush each
+    // slot once in the pass slot by slot and once in Flush*CacheAll; Close
+    // only in Flush*CacheAll.
+    const n = NUM_PAGE_SLOTS;
+    try testing.expectEqualSlices(usize, &.{ 2 * n, 2 * n, n }, &leaf_flushes);
+    try testing.expectEqualSlices(usize, &.{ 2 * n, 2 * n, n }, &inner_flushes);
+    try testing.expectEqualSlices(usize, &.{ 0, 0, 0 }, &unlocked);
 }
 
 test "TreeDBM: synchronize refuses a read-only database (C++ Synchronize)" {
@@ -5346,70 +5370,64 @@ test "TreeDBM: merging inner pages releases only page ids" {
     try testing.expect(db.close(io).isOk());
 }
 
-test "TreeDBM: a synchronizer waits for a running reorganisation" {
+test "TreeDBM: queued reorganisations run under the exclusive database lock" {
+    // divideNodes and mergeNodes use an inner page after releasing it, which
+    // is safe only while the exclusive lock keeps every flush and eviction
+    // out. C++ runs ReorganizeTree under std::lock_guard on mutex_ in Process,
+    // ProcessFirst, ProcessEach, Synchronize and Close (tkrzw_dbm_tree.cc:553,
+    // 657, 714, 919, 511). reorg_release_hook
+    // runs right after such a release and tries the database lock shared from
+    // the same thread: that must fail. Single-threaded, no waiting.
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "reorg-flush.tkt"), .{ .max_page_size = 512 });
-    defer db.deinit(io);
-
-    const Gate = struct {
-        var parked: std.atomic.Value(bool) = .init(false);
-        var go: std.atomic.Value(bool) = .init(false);
-        var hits: std.atomic.Value(usize) = .init(0);
-
-        /// Runs on the writer thread, inside the reorganisation.
-        fn hook(_: *TreeDBMImpl) void {
-            _ = hits.fetchAdd(1, .monotonic);
-            parked.store(true, .release);
-            while (!go.load(.acquire)) std.Thread.yield() catch {};
-        }
-    };
-    const Writer = struct {
-        db: *TreeDBM,
-        failures: usize = 0,
-        fn run(w: *@This()) void {
-            var kb: [16]u8 = undefined;
-            for (0..4000) |i| {
-                if (!w.db.set(std.testing.io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk()) w.failures += 1;
+    const Probe = struct {
+        var hits: usize = 0;
+        var unlocked: usize = 0;
+        fn check(impl: *TreeDBMImpl) void {
+            hits += 1;
+            if (impl.mutex.tryLockShared(std.testing.io)) {
+                unlocked += 1;
+                impl.mutex.unlockShared(std.testing.io);
             }
         }
     };
-    const Synchronizer = struct {
-        db: *TreeDBM,
-        done: std.atomic.Value(bool) = .init(false),
-        status: Status = undefined,
-        fn run(s: *@This()) void {
-            s.status = s.db.synchronize(std.testing.io, false);
-            s.done.store(true, .release);
+    const Op = enum { set, process_first, process_each, synchronize, close };
+    var statuses: [5]Code = undefined;
+    var hits: [5]usize = undefined;
+    var unlocked: [5]usize = undefined;
+    inline for (@typeInfo(Op).@"enum".field_values, 0..) |value, op_index| {
+        const op: Op = @enumFromInt(value);
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var db = try openTestDB(try tmpDbPath(&tmp, &pb, "reorg-lock.tkt"), .{ .max_page_size = 512, .max_branches = 8 });
+        defer db.deinit(io);
+        // Write until a leaf under an inner page is queued for division; the
+        // next writing call runs the queue.
+        var kb: [16]u8 = undefined;
+        var i: usize = 0;
+        while (db.impl.tree_level < 1 or db.impl.reorg_ids.count() == 0) : (i += 1) {
+            try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
         }
-    };
-
-    reorg_release_hook = Gate.hook;
-    defer reorg_release_hook = null;
-    var writer = Writer{ .db = &db };
-    const writer_thread = try std.Thread.spawn(.{}, Writer.run, .{&writer});
-    // Wait for the writer to park inside its first reorganisation.
-    while (!Gate.parked.load(.acquire)) std.Thread.yield() catch {};
-
-    var sync = Synchronizer{ .db = &db };
-    const sync_thread = try std.Thread.spawn(.{}, Synchronizer.run, .{&sync});
-    // Whether the synchronizer thread is scheduled in this window is luck: if
-    // it is not, the test passes without having tested anything. It cannot
-    // fail spuriously.
-    io.sleep(std.Io.Duration.fromMilliseconds(200), .awake) catch {};
-    const synced_during_reorg = sync.done.load(.acquire);
-    Gate.go.store(true, .release);
-    writer_thread.join();
-    sync_thread.join();
-
-    try testing.expect(Gate.hits.load(.acquire) > 0);
-    try testing.expectEqual(@as(usize, 0), writer.failures);
-    try testing.expect(!synced_during_reorg);
-    try testing.expect(sync.status.isOk());
-    try testing.expect((try auditTree(&db)).isConsistent());
-    try testing.expectEqual(@as(i64, 4000), db.countSimple());
+        Probe.hits = 0;
+        Probe.unlocked = 0;
+        reorg_release_hook = &Probe.check;
+        var noop = NoopProc{};
+        const st = switch (op) {
+            .set => db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null),
+            .process_first => db.processFirst(io, &noop, true),
+            .process_each => db.processEach(io, &noop, true),
+            .synchronize => db.synchronize(io, false),
+            .close => db.close(io),
+        };
+        reorg_release_hook = null;
+        statuses[op_index] = st.code;
+        hits[op_index] = Probe.hits;
+        unlocked[op_index] = Probe.unlocked;
+    }
+    try testing.expectEqualSlices(Code, &.{ .SUCCESS, .SUCCESS, .SUCCESS, .SUCCESS, .SUCCESS }, &statuses);
+    // Precondition: each call ran a reorganisation that reached the hook.
+    for (hits) |h| try testing.expect(h > 0);
+    try testing.expectEqualSlices(usize, &.{ 0, 0, 0, 0, 0 }, &unlocked);
 }
 
 test "TreeDBM: processFirst over emptied leaves releases each page once" {
