@@ -474,6 +474,24 @@ test "SpinSharedMutex: tryLock succeeds on unlocked, fails on locked" {
     mu.unlock();
 }
 
+test "SpinSharedMutex: tryLockShared succeeds unless a writer holds the lock" {
+    var mu: SpinSharedMutex = .{};
+    try std.testing.expect(mu.tryLockShared());
+    try std.testing.expect(mu.tryLockShared());
+    try std.testing.expectEqual(@as(u32, 2), mu.count.load(.monotonic));
+    try std.testing.expect(!mu.tryLock());
+    mu.unlockShared();
+    mu.unlockShared();
+    mu.lock();
+    try std.testing.expect(!mu.tryLockShared());
+    // The failed attempt takes back its increment.
+    try std.testing.expectEqual(WRITER_LOCK, mu.count.load(.monotonic));
+    mu.unlock();
+    try std.testing.expect(mu.tryLockShared());
+    mu.unlockShared();
+    try std.testing.expectEqual(@as(u32, 0), mu.count.load(.monotonic));
+}
+
 test "SpinSharedMutex: tryUpgrade and downgrade" {
     var mu: SpinSharedMutex = .{};
     // Acquire a shared lock first.
@@ -507,26 +525,6 @@ test "HashMutex: init and basic properties" {
     try std.testing.expectEqual(@as(i64, 1000), hm.getNumBuckets());
 }
 
-test "HashMutex: getBucketIndex is in range" {
-    var hm = try HashMutex.init(16, 1000, hash_util.primaryHash, std.testing.allocator);
-    defer hm.deinit();
-    const idx = hm.getBucketIndex("hello");
-    try std.testing.expect(idx >= 0);
-    try std.testing.expect(idx < 1000);
-}
-
-test "HashMutex: lockOne and unlockOne round-trip" {
-    var hm = try HashMutex.init(16, 1000, hash_util.primaryHash, std.testing.allocator);
-    defer hm.deinit();
-    const bucket = hm.lockOne("mykey");
-    try std.testing.expect(bucket >= 0 and bucket < 1000);
-    hm.unlockOne(bucket);
-    // Verify all slots are back to unlocked.
-    for (hm.slots) |s| {
-        try std.testing.expectEqual(@as(u32, 0), s.count.load(.monotonic));
-    }
-}
-
 test "HashMutex: lockAll and unlockAll round-trip" {
     var hm = try HashMutex.init(8, 500, hash_util.primaryHash, std.testing.allocator);
     defer hm.deinit();
@@ -540,29 +538,154 @@ test "HashMutex: lockAll and unlockAll round-trip" {
     }
 }
 
-test "HashMutex: lockMulti deduplicates slots" {
-    // Use a small number of slots to force collisions.
-    var hm = try HashMutex.init(2, 1000, hash_util.primaryHash, std.testing.allocator);
-    defer hm.deinit();
+// The HashMutex tests below probe every slot from the test's own thread:
+// tryLock fails on a slot held in either mode, tryLockShared fails only on
+// one held exclusively. Bucket indices are upstream PrimaryHash values
+// (scratch/tq-small/slots.cc): with 1000 buckets "key0" -> 152, "key1" ->
+// 390, "key2" -> 255, "key4" -> 406, "somekey" -> 83; with 2000 buckets
+// "key4" -> 1406.
 
-    // Two keys that we don't know will hit the same slot, but with only 2
-    // slots the maximum number of distinct slots is 2.  We verify that after
-    // lockMulti every locked slot is locked exactly once (WRITER_LOCK, not
-    // 2*WRITER_LOCK or similar).
-    const keys = [_][]const u8{ "alpha", "beta", "gamma" };
-    const bucket_indices = try hm.lockMulti(&keys, std.testing.allocator);
-    defer std.testing.allocator.free(bucket_indices);
+const SlotState = enum { free, shared, exclusive };
 
-    try std.testing.expectEqual(@as(usize, 3), bucket_indices.len);
-
-    // Each locked slot must be in exactly the writer-lock state.
-    for (hm.slots) |s| {
-        const v = s.count.load(.monotonic);
-        try std.testing.expect(v == 0 or v == WRITER_LOCK);
+/// Reads each slot's state with tryLock/tryLockShared, undoing whatever the
+/// probe acquires, and compares it with `want`.
+fn expectSlotStates(hm: *HashMutex, want: []const SlotState) !void {
+    try std.testing.expectEqual(want.len, hm.slots.len);
+    var ok = true;
+    for (hm.slots, want, 0..) |*s, w, i| {
+        const got: SlotState = if (s.tryLock()) blk: {
+            s.unlock();
+            break :blk .free;
+        } else if (s.tryLockShared()) blk: {
+            s.unlockShared();
+            break :blk .shared;
+        } else .exclusive;
+        if (got != w) {
+            std.debug.print("slot {d}: want {s}, got {s}\n", .{ i, @tagName(w), @tagName(got) });
+            ok = false;
+        }
     }
+    try std.testing.expect(ok);
+}
 
-    hm.unlockMulti(bucket_indices);
-    for (hm.slots) |s| {
-        try std.testing.expectEqual(@as(u32, 0), s.count.load(.monotonic));
+/// Slot states with every slot free except those listed.
+fn slotStates(comptime n: usize, held: []const usize, state: SlotState) [n]SlotState {
+    var out: [n]SlotState = @splat(.free);
+    for (held) |i| out[i] = state;
+    return out;
+}
+
+test "HashMutex: getBucketIndex follows rehash" {
+    var hm = try HashMutex.init(16, 1000, hash_util.primaryHash, std.testing.allocator);
+    defer hm.deinit();
+    try std.testing.expectEqual(@as(i64, 83), hm.getBucketIndex("somekey"));
+    try std.testing.expectEqual(@as(i64, 406), hm.getBucketIndex("key4"));
+    hm.rehash(2000);
+    try std.testing.expectEqual(@as(i64, 2000), hm.getNumBuckets());
+    try std.testing.expectEqual(@as(i64, 1406), hm.getBucketIndex("key4"));
+}
+
+test "HashMutex: lockOne holds only the key's slot, exclusively" {
+    var hm = try HashMutex.init(16, 1000, hash_util.primaryHash, std.testing.allocator);
+    defer hm.deinit();
+    const bucket = hm.lockOne("somekey");
+    try std.testing.expectEqual(@as(i64, 83), bucket);
+    try expectSlotStates(&hm, &slotStates(16, &.{83 % 16}, .exclusive));
+    hm.unlockOne(bucket);
+    try expectSlotStates(&hm, &slotStates(16, &.{}, .free));
+}
+
+test "HashMutex: lockOneShared holds only the key's slot, shared" {
+    var hm = try HashMutex.init(16, 1000, hash_util.primaryHash, std.testing.allocator);
+    defer hm.deinit();
+    const bucket = hm.lockOneShared("somekey");
+    try std.testing.expectEqual(@as(i64, 83), bucket);
+    try expectSlotStates(&hm, &slotStates(16, &.{83 % 16}, .shared));
+    hm.unlockOneShared(bucket);
+    try expectSlotStates(&hm, &slotStates(16, &.{}, .free));
+}
+
+test "HashMutex: ByIndex locks check the bucket range" {
+    var hm = try HashMutex.init(16, 1000, hash_util.primaryHash, std.testing.allocator);
+    defer hm.deinit();
+    try std.testing.expect(!hm.lockOneByIndex(1000));
+    try std.testing.expect(!hm.lockOneSharedByIndex(1000));
+    try expectSlotStates(&hm, &slotStates(16, &.{}, .free));
+
+    try std.testing.expect(hm.lockOneByIndex(999));
+    try expectSlotStates(&hm, &slotStates(16, &.{999 % 16}, .exclusive));
+    hm.unlockOne(999);
+    try std.testing.expect(hm.lockOneSharedByIndex(999));
+    try expectSlotStates(&hm, &slotStates(16, &.{999 % 16}, .shared));
+    hm.unlockOneShared(999);
+    try expectSlotStates(&hm, &slotStates(16, &.{}, .free));
+}
+
+/// Test double for HashMutex.hash_func: rehashes `rehash_target` to 2000
+/// buckets during its first call, i.e. between lockOne's read of
+/// num_buckets and its lock, then behaves as primaryHash.
+const RehashDuringHash = struct {
+    var rehash_target: ?*HashMutex = null;
+    var calls: usize = 0;
+
+    fn hash(data: []const u8, num_buckets: u64) u64 {
+        calls += 1;
+        if (calls == 1) rehash_target.?.rehash(2000);
+        return hash_util.primaryHash(data, num_buckets);
+    }
+};
+
+test "HashMutex: lockOne and lockOneShared retry after a concurrent rehash" {
+    inline for (.{ false, true }) |shared| {
+        var hm = try HashMutex.init(16, 1000, RehashDuringHash.hash, std.testing.allocator);
+        defer hm.deinit();
+        RehashDuringHash.rehash_target = &hm;
+        RehashDuringHash.calls = 0;
+        defer RehashDuringHash.rehash_target = null;
+
+        // "key4": bucket 406 (slot 6) before the rehash, 1406 (slot 14) after.
+        const bucket = if (shared) hm.lockOneShared("key4") else hm.lockOne("key4");
+        try std.testing.expectEqual(@as(usize, 2), RehashDuringHash.calls);
+        try std.testing.expectEqual(@as(i64, 1406), bucket);
+        // The slot taken for the stale bucket was given back.
+        try expectSlotStates(&hm, &slotStates(16, &.{14}, if (shared) .shared else .exclusive));
+        if (shared) hm.unlockOneShared(bucket) else hm.unlockOne(bucket);
+        try expectSlotStates(&hm, &slotStates(16, &.{}, .free));
+    }
+}
+
+test "HashMutex: deduplicateSorted keeps one of each value" {
+    var values = [_]i64{ 0, 2, 2, 3, 3, 3, 7 };
+    try std.testing.expectEqualSlices(i64, &.{ 0, 2, 3, 7 }, deduplicateSorted(i64, &values));
+    var single = [_]i64{5};
+    try std.testing.expectEqualSlices(i64, &.{5}, deduplicateSorted(i64, &single));
+}
+
+test "HashMutex: lockMulti and lockMultiShared hold each key's slot once" {
+    // 4 slots, 1000 buckets: "key1" -> slot 2, "key4" -> slot 2 (same slot
+    // twice), "key2" -> slot 3, "key0" -> slot 0.
+    const Case = struct { keys: []const []const u8, buckets: []const i64, slots: []const usize };
+    const cases = [_]Case{
+        // Slot 0 not among the keys: the slot-0 guard must be released.
+        .{ .keys = &.{ "key1", "key4", "key2" }, .buckets = &.{ 390, 406, 255 }, .slots = &.{ 2, 3 } },
+        // Slot 0 among the keys: the guard is kept as the key's lock.
+        .{ .keys = &.{ "key0", "key1", "key4" }, .buckets = &.{ 152, 390, 406 }, .slots = &.{ 0, 2 } },
+    };
+    // Shared first: a lockMulti that locks a slot twice spins forever on
+    // its own lock, while lockMultiShared fails the slot check instead.
+    inline for (.{ true, false }) |shared| {
+        for (cases) |c| {
+            var hm = try HashMutex.init(4, 1000, hash_util.primaryHash, std.testing.allocator);
+            defer hm.deinit();
+            const buckets = if (shared)
+                try hm.lockMultiShared(c.keys, std.testing.allocator)
+            else
+                try hm.lockMulti(c.keys, std.testing.allocator);
+            defer std.testing.allocator.free(buckets);
+            try std.testing.expectEqualSlices(i64, c.buckets, buckets);
+            try expectSlotStates(&hm, &slotStates(4, c.slots, if (shared) .shared else .exclusive));
+            if (shared) hm.unlockMultiShared(buckets) else hm.unlockMulti(buckets);
+            try expectSlotStates(&hm, &slotStates(4, &.{}, .free));
+        }
     }
 }
