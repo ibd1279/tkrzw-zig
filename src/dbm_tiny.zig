@@ -2593,6 +2593,28 @@ const SeenRecords = struct {
     }
 };
 
+/// Checks the name/value pairs inspect() returns, in order.
+fn expectInspect(db: *TinyDBM, expected: []const [2][]const u8) !void {
+    const alloc = std.testing.allocator;
+    var pairs = try db.inspect(alloc, std.testing.io);
+    defer {
+        for (pairs.items) |p| {
+            alloc.free(p[0]);
+            alloc.free(p[1]);
+        }
+        pairs.deinit(alloc);
+    }
+    const same = pairs.items.len == expected.len and for (expected, pairs.items) |e, got| {
+        if (!std.mem.eql(u8, e[0], got[0]) or !std.mem.eql(u8, e[1], got[1])) break false;
+    } else true;
+    if (!same) {
+        std.debug.print("inspect gave:", .{});
+        for (pairs.items) |p| std.debug.print(" {s}={s}", .{ p[0], p[1] });
+        std.debug.print("\n", .{});
+        return error.TestExpectedEqual;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -2852,9 +2874,14 @@ test "clear: count drops to zero" {
     try std.testing.expectEqual(@as(i64, 0), db.countSimple());
 }
 
-test "rebuild: all records survive" {
+test "rebuildAdvanced: rehashes every record into the requested buckets" {
+    // Upstream C++: TinyDBM(7) holding these 30 records, RebuildAdvanced(64)
+    // returns SUCCESS with num_buckets 64 (GetHashBucketSize(64)) and 30
+    // records (scratch/tq-tiny-shard-poly/oracle.cc). 30 records in 7
+    // buckets means every bucket holds a chain to move.
     const alloc = std.testing.allocator;
-    var db = try makeInMemoryDB(alloc);
+    const std_file = try file_mod.StdFile.create(alloc);
+    var db = try TinyDBM.init(std_file.asFile(), 7, alloc);
     defer db.deinit(std.testing.io);
 
     var key_buf: [16]u8 = undefined;
@@ -2862,49 +2889,33 @@ test "rebuild: all records survive" {
     for (0..30) |i| {
         const k = try std.fmt.bufPrint(&key_buf, "rkey{d}", .{i});
         const v = try std.fmt.bufPrint(&val_buf, "rval{d}", .{i});
-        _ = db.set(std.testing.io, k, v, true, null);
+        try std.testing.expect(db.set(std.testing.io, k, v, false, null).isOk());
     }
+    try expectInspect(&db, &.{ .{ "class", "TinyDBM" }, .{ "num_records", "30" }, .{ "num_buckets", "7" } });
 
-    _ = db.rebuildAdvanced(std.testing.io, 64);
-    try std.testing.expectEqual(@as(i64, 30), db.countSimple());
+    try std.testing.expect(db.rebuildAdvanced(std.testing.io, 64).isOk());
+    try expectInspect(&db, &.{ .{ "class", "TinyDBM" }, .{ "num_records", "30" }, .{ "num_buckets", "64" } });
 
-    // Spot-check a few records.
-    for ([_]usize{ 0, 14, 29 }) |i| {
+    for (0..30) |i| {
         const k = try std.fmt.bufPrint(&key_buf, "rkey{d}", .{i});
         const expected_v = try std.fmt.bufPrint(&val_buf, "rval{d}", .{i});
         var value_list: std.ArrayList(u8) = .empty;
         defer value_list.deinit(alloc);
-        const st = db.get(std.testing.io, k, &value_list);
-        try std.testing.expect(st.isOk());
+        try std.testing.expect(db.get(std.testing.io, k, &value_list).isOk());
         try std.testing.expectEqualStrings(expected_v, value_list.items);
     }
 }
 
-test "inspect: returns expected keys" {
+test "inspect: an unopened database reports class, records and buckets" {
+    // Upstream C++ TinyDBM(64) with one record, not opened, inspects to
+    // exactly class=TinyDBM, num_records=1, num_buckets=64 (no path or
+    // timestamp before open; scratch/tq-tiny-shard-poly/oracle.cc).
     const alloc = std.testing.allocator;
     var db = try makeInMemoryDB(alloc);
     defer db.deinit(std.testing.io);
 
-    _ = db.set(std.testing.io, "ikey", "ival", true, null);
-
-    var pairs = try db.inspect(alloc, std.testing.io);
-    defer {
-        for (pairs.items) |p| {
-            alloc.free(p[0]);
-            alloc.free(p[1]);
-        }
-        pairs.deinit(alloc);
-    }
-
-    // Should have class and num_records at minimum.
-    var found_class = false;
-    var found_nr = false;
-    for (pairs.items) |p| {
-        if (std.mem.eql(u8, p[0], "class")) found_class = true;
-        if (std.mem.eql(u8, p[0], "num_records")) found_nr = true;
-    }
-    try std.testing.expect(found_class);
-    try std.testing.expect(found_nr);
+    try std.testing.expect(db.set(std.testing.io, "ikey", "ival", false, null).isOk());
+    try expectInspect(&db, &.{ .{ "class", "TinyDBM" }, .{ "num_records", "1" }, .{ "num_buckets", "64" } });
 }
 
 test "remove: NOT_FOUND_ERROR on missing key" {
@@ -2927,22 +2938,35 @@ test "processFirst: returns NOT_FOUND_ERROR on empty db" {
     try std.testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
 }
 
-test "processFirst: read-only visits one record" {
+test "processFirst: read-only visits the first record of the bucket scan" {
+    // With 64 buckets "beta" (bucket 45) comes before "alpha" (bucket 50);
+    // upstream C++ ProcessFirst visits exactly beta=2
+    // (scratch/tq-tiny-shard-poly/oracle.cc).
     const alloc = std.testing.allocator;
     var db = try makeInMemoryDB(alloc);
     defer db.deinit(std.testing.io);
 
-    _ = db.set(std.testing.io, "alpha", "1", true, null);
-    _ = db.set(std.testing.io, "beta", "2", true, null);
+    try std.testing.expect(db.set(std.testing.io, "alpha", "1", false, null).isOk());
+    try std.testing.expect(db.set(std.testing.io, "beta", "2", false, null).isOk());
 
-    var status = Status.init(.SUCCESS);
-    var value_buf: std.ArrayList(u8) = .empty;
-    defer value_buf.deinit(alloc);
-    var getter = ProcessorGet{ .status = &status, .value = &value_buf, .allocator = alloc };
-    const st = db.processFirst(std.testing.io, ProcessorGet, &getter, false);
-    try std.testing.expect(st.isOk());
-    // Exactly one record was visited; value_buf holds its value.
-    try std.testing.expect(value_buf.items.len > 0);
+    var seen: SeenRecords = .{};
+    defer seen.deinit();
+    const Collector = struct {
+        seen: *SeenRecords,
+        pub fn processFull(self: *@This(), key: []const u8, value: []const u8) RecordAction {
+            self.seen.addOrFlag(key, value);
+            return .remove;
+        }
+        pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+    };
+    var collector = Collector{ .seen = &seen };
+    try std.testing.expect(db.processFirst(std.testing.io, Collector, &collector, false).isOk());
+    try seen.expectEqual(&.{"beta=2"});
+    // Read-only: upstream ignores what ProcessFull returns
+    // (tkrzw_dbm_tiny.cc:327-339), so the .remove is not applied.
+    try std.testing.expectEqual(@as(i64, 2), db.countSimple());
 }
 
 test "processFirst: writable can remove the first record" {
@@ -3392,28 +3416,29 @@ test "TinyDBM.increment: INT64MIN probe on missing key returns initial" {
 }
 
 test "TinyDBM.popFirst: returns and removes first record" {
+    // With 64 buckets the scan order is key1 (22), key3 (36), key2 (47);
+    // upstream C++ PopFirst returns key1/value1 and leaves 2 records
+    // (scratch/tq-tiny-shard-poly/oracle.cc).
     const alloc = std.testing.allocator;
     var db = try makeInMemoryDB(alloc);
     defer db.deinit(std.testing.io);
 
-    _ = db.set(std.testing.io, "key1", "value1", true, null);
-    _ = db.set(std.testing.io, "key2", "value2", true, null);
-    _ = db.set(std.testing.io, "key3", "value3", true, null);
-    try std.testing.expectEqual(@as(i64, 3), db.countSimple());
+    try std.testing.expect(db.set(std.testing.io, "key1", "value1", false, null).isOk());
+    try std.testing.expect(db.set(std.testing.io, "key2", "value2", false, null).isOk());
+    try std.testing.expect(db.set(std.testing.io, "key3", "value3", false, null).isOk());
 
     var key: std.ArrayList(u8) = .empty;
     defer key.deinit(alloc);
     var value: std.ArrayList(u8) = .empty;
     defer value.deinit(alloc);
 
-    const st = try db.popFirst(std.testing.io, &key, &value);
-    try std.testing.expect(st.isOk());
-    try std.testing.expect(key.items.len > 0);
-    try std.testing.expect(value.items.len > 0);
-
-    // Verify count decremented
-    const count = db.countSimple();
-    try std.testing.expectEqual(@as(i64, 2), count);
+    try std.testing.expect((try db.popFirst(std.testing.io, &key, &value)).isOk());
+    try std.testing.expectEqualStrings("key1", key.items);
+    try std.testing.expectEqualStrings("value1", value.items);
+    try std.testing.expectEqual(@as(i64, 2), db.countSimple());
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(std.testing.io, "key1", null).code);
+    try std.testing.expect(db.get(std.testing.io, "key2", null).isOk());
+    try std.testing.expect(db.get(std.testing.io, "key3", null).isOk());
 }
 
 test "TinyDBM.popFirst: empty returns NOT_FOUND_ERROR" {
@@ -3431,25 +3456,26 @@ test "TinyDBM.popFirst: empty returns NOT_FOUND_ERROR" {
 }
 
 test "TinyDBM.pushLast: creates record with key_out" {
+    // Upstream DBM::PushLast keys a record by IntToStrBigEndian(wtime * 1e8
+    // + seq); for wtime 1.0 upstream C++ gives 0000000005f5e100
+    // (scratch/tq-tiny-shard-poly/oracle.cc).
     const alloc = std.testing.allocator;
     var db = try makeInMemoryDB(alloc);
     defer db.deinit(std.testing.io);
 
     var key: std.ArrayList(u8) = .empty;
     defer key.deinit(alloc);
-    const st = db.pushLast(std.testing.io, "hello", 1.0, &key);
-    try std.testing.expect(st.isOk());
-    try std.testing.expect(key.items.len > 0);
+    try std.testing.expect(db.pushLast(std.testing.io, "hello", 1.0, &key).isOk());
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0x05, 0xf5, 0xe1, 0x00 }, key.items);
 
-    // Verify value retrievable by key
     var val: std.ArrayList(u8) = .empty;
     defer val.deinit(alloc);
-    const get_st = db.get(std.testing.io, key.items, &val);
-    try std.testing.expect(get_st.isOk());
+    try std.testing.expect(db.get(std.testing.io, key.items, &val).isOk());
     try std.testing.expectEqualSlices(u8, "hello", val.items);
 }
 
 test "TinyDBM.pushLast: two pushes at same wtime produce sequential keys" {
+    // Upstream C++ gives 0000000005f5e100 then 0000000005f5e101.
     const alloc = std.testing.allocator;
     var db = try makeInMemoryDB(alloc);
     defer db.deinit(std.testing.io);
@@ -3459,15 +3485,10 @@ test "TinyDBM.pushLast: two pushes at same wtime produce sequential keys" {
     var key2: std.ArrayList(u8) = .empty;
     defer key2.deinit(alloc);
 
-    _ = db.pushLast(std.testing.io, "a", 1.0, &key1);
-    _ = db.pushLast(std.testing.io, "b", 1.0, &key2);
-
-    try std.testing.expectEqual(@as(usize, 8), key1.items.len);
-    try std.testing.expectEqual(@as(usize, 8), key2.items.len);
-
-    const k1 = str_util.strToIntBigEndian(key1.items);
-    const k2 = str_util.strToIntBigEndian(key2.items);
-    try std.testing.expectEqual(k1 + 1, k2);
+    try std.testing.expect(db.pushLast(std.testing.io, "a", 1.0, &key1).isOk());
+    try std.testing.expect(db.pushLast(std.testing.io, "b", 1.0, &key2).isOk());
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0x05, 0xf5, 0xe1, 0x00 }, key1.items);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0x05, 0xf5, 0xe1, 0x01 }, key2.items);
 }
 
 test "TinyDBM.pushLast: pop-after-push round-trips value" {
