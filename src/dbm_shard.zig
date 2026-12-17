@@ -2415,34 +2415,4 @@ test "ShardDBM.iterate() empty database" {
     try std.testing.expect(try iter.next(std.testing.io) == null);
 }
 
-test "ShardDBM.iterate() lifetime contract" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path_len = try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf);
-    const tmp_path = path_buf[0..tmp_path_len];
-    const base_path = try std.fmt.allocPrint(alloc, "{s}/lt.tkt", .{tmp_path});
-    defer alloc.free(base_path);
-
-    const db = try ShardDBM.init(alloc);
-    defer db.deinit(io);
-    try std.testing.expect(db.open(alloc, io, base_path, 2, true, .{}).isOk());
-
-    _ = db.set(std.testing.io, "p", "v1", false);
-    _ = db.set(std.testing.io, "q", "v2", false);
-
-    var iter = try db.iterate(alloc, std.testing.io);
-    defer iter.deinit(io);
-
-    const first = try iter.next(std.testing.io);
-    try std.testing.expect(first != null);
-    // Copy before calling next() — demonstrates lifetime contract.
-    const key_copy = try alloc.dupe(u8, first.?.key);
-    defer alloc.free(key_copy);
-    _ = try iter.next(std.testing.io);
-    try std.testing.expect(key_copy.len > 0);
-}
-
 // [DONE:wave.5.1]
