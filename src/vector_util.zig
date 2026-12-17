@@ -454,14 +454,36 @@ test "dot, l2Distance and cosineDistance match hand-computed values" {
 }
 
 test "dot preserves scalar cancellation order across SIMD lanes" {
+    // Sized from simd_lanes: two SIMD chunks plus a 3-element scalar tail,
+    // so the vector body and the tail both run on any lane count. 2^60 + 1
+    // rounds to 2^60 in f64, so the sum depends on the order of additions;
+    // the expected values are the strict left-to-right sums, worked by hand.
     const testing = std.testing;
+    const n = simd_lanes;
+    const len = 2 * n + 3;
     const big: f32 = std.math.ldexp(@as(f32, 1.0), 60);
-    const query = [_]f32{ 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
-    const cancel_vec = [_]f32{ big, -big, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 };
-    const half_vec = [_]f32{ 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    const ones: [len]f32 = @splat(1.0);
 
-    try testing.expectEqual(@as(f64, 1.0), try dot(&query, &cancel_vec));
-    try testing.expectEqual(@as(f64, 0.5), try dot(&query, &half_vec));
+    // Within one chunk: big, -big, then 1 at the middle lane (or in the
+    // next chunk when there are fewer than 4 lanes), 0.5 in the tail.
+    // Left to right: big - big = 0, + 1 = 1, + 0.5 = 1.5. Summing lane i
+    // with lane i + n/2 first would lose the 1 into big and give 0.5.
+    var in_chunk: [len]f32 = @splat(0.0);
+    in_chunk[0] = big;
+    in_chunk[1] = -big;
+    in_chunk[@max(n / 2, 2)] = 1.0;
+    in_chunk[2 * n + 1] = 0.5;
+    try testing.expectEqual(@as(f64, 1.5), try dot(&ones, &in_chunk));
+
+    // Across chunks: big and 1 in the first chunk, -big in lane 0 of the
+    // second, 0.5 in the tail. Left to right: big + 1 = big, - big = 0,
+    // + 0.5 = 0.5. Per-lane accumulators summed at the end would give 1.5.
+    var across: [len]f32 = @splat(0.0);
+    across[0] = big;
+    across[1] = 1.0;
+    across[n] = -big;
+    across[2 * n + 2] = 0.5;
+    if (n >= 2) try testing.expectEqual(@as(f64, 0.5), try dot(&ones, &across));
 }
 
 test "cosine near parallel vectors never scores [1,1] worse against itself and distinguishes [1,0] vs [1,2^-27]" {
