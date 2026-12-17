@@ -5456,9 +5456,11 @@ test "SkipDBM: Zig-style Iterator iterateFrom starts at the key" {
 }
 
 // Mock UpdateLogger shared by SkipDBM logger tests.
-// Note: SkipDBM.setUpdateLogger is a public stub that does not wire through to
-// impl.update_logger. Tests set impl.update_logger directly so that the
-// internal writeSet/writeRemove/writeClear call sites are exercised.
+// Note: SkipDBM.setUpdateLogger and getUpdateLogger are no-op stubs that do
+// not wire through to impl.update_logger, while upstream wires them
+// (tkrzw_dbm_skip.cc:950-958); see #16. Tests set impl.update_logger
+// directly so that the internal writeSet/writeRemove/writeClear call sites
+// are exercised.
 const SkipMockLoggerCtx = struct {
     writeSet_count: i32 = 0,
     writeRemove_count: i32 = 0,
@@ -5484,6 +5486,11 @@ fn skipMockWriteClear(ctx: *anyopaque) Status {
 }
 
 test "SkipDBM: UpdateLogger integration" {
+    // Upstream C++ with a counting logger set through SetUpdateLogger
+    // (scratch/tq-skip/oracle_crud.cc), as writeSet/writeRemove/writeClear
+    // counts: after set 1/0/0, after append 2/0/0, after remove 2/1/0, close
+    // SUCCESS; reopened with a fresh logger, set then clear give 1/0/1,
+    // close SUCCESS, and the file reopens with no record.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5493,11 +5500,13 @@ test "SkipDBM: UpdateLogger integration" {
     const file_path = try std.fmt.allocPrint(alloc, "{s}/logger.tks", .{dir_path});
     defer alloc.free(file_path);
 
-    // Use separate phases so close() is only called after set/remove without clear.
-    // clear() discards the sorter, making a subsequent explicit close() unsafe;
-    // deinit() handles partial teardown correctly and is used after clear().
+    const Counts = struct {
+        fn of(c: SkipMockLoggerCtx) [3]i32 {
+            return .{ c.writeSet_count, c.writeRemove_count, c.writeClear_count };
+        }
+    };
 
-    // Phase 1: verify writeSet and writeRemove.
+    // Phase 1: one writeSet per set or append, one writeRemove per remove.
     {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
@@ -5511,23 +5520,22 @@ test "SkipDBM: UpdateLogger integration" {
                 .writeClear = skipMockWriteClear,
             },
         };
-        // setUpdateLogger is a no-op stub; wire directly to impl.
+        // setUpdateLogger is a no-op stub (#16); wire directly to impl.
         db.impl.update_logger = &mock_logger;
 
         try std.testing.expect(db.set( std.testing.io,"key1", "val1", true, null).isOk());
-        try std.testing.expect(mock_ctx.writeSet_count > 0);
-
+        try std.testing.expectEqual([3]i32{ 1, 0, 0 }, Counts.of(mock_ctx));
+        try std.testing.expect(db.append( std.testing.io,"key1", "x", ",").isOk());
+        try std.testing.expectEqual([3]i32{ 2, 0, 0 }, Counts.of(mock_ctx));
         try std.testing.expect(db.remove( std.testing.io,"key1", null).isOk());
-        try std.testing.expect(mock_ctx.writeRemove_count > 0);
+        try std.testing.expectEqual([3]i32{ 2, 1, 0 }, Counts.of(mock_ctx));
 
-        _ = db.close(std.testing.io);
+        try std.testing.expect(db.close(std.testing.io).isOk());
     }
 
-    // Phase 2: verify writeClear — use a fresh file so the db is in a known state.
+    // Phase 2: writeClear, on the same file reopened.
     {
         var db = try openSkipDB(alloc, file_path);
-        // Do NOT call close() after clear() — clear() discards the sorter and
-        // close() would panic trying to finish a null sorter. deinit() is safe.
         defer db.deinit(std.testing.io);
 
         var mock_ctx: SkipMockLoggerCtx = .{};
@@ -5542,9 +5550,15 @@ test "SkipDBM: UpdateLogger integration" {
         db.impl.update_logger = &mock_logger;
 
         try std.testing.expect(db.set( std.testing.io,"key2", "val2", true, null).isOk());
-        const pre_clear = mock_ctx.writeClear_count;
         try std.testing.expect(db.clear(std.testing.io).isOk());
-        try std.testing.expect(mock_ctx.writeClear_count > pre_clear);
+        try std.testing.expectEqual([3]i32{ 1, 0, 1 }, Counts.of(mock_ctx));
+        try std.testing.expect(db.close(std.testing.io).isOk());
+    }
+    {
+        var db = try openSkipDB(alloc, file_path);
+        defer db.deinit(std.testing.io);
+        try std.testing.expectEqual(@as(i64, 0), db.countSimple());
+        try std.testing.expect(db.close(std.testing.io).isOk());
     }
 }
 
