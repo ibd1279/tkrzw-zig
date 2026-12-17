@@ -243,8 +243,14 @@ pub fn oracleScore(metric: tkrzw.VectorMetric, a: []const f32, b: []const f32) f
     }
 }
 
+/// Bucket count for the hash-based backends (HashDBM, TinyDBM) in these
+/// tests. Far below the default (about 10^6), so a few dozen records share
+/// buckets and scans walk collision chains, and a HashDBM file is a few
+/// hundred bytes instead of megabytes.
+pub const test_num_buckets: i64 = 13;
+
 /// Opens a fresh PolyDBM for `backend` under `tmp_path` using the canonical
-/// file extension.
+/// file extension, with `test_num_buckets` buckets for hash-based backends.
 pub fn openBackend(
     backend: tkrzw.BackendType,
     tmp_path: []const u8,
@@ -259,7 +265,7 @@ pub fn openBackend(
         .{ tmp_path, name, extensionFor(backend) },
     );
     defer allocator.free(db_path);
-    return tkrzw.PolyDBM.open(db_path, .{ .writable = writable }, io, allocator);
+    return tkrzw.PolyDBM.open(db_path, .{ .writable = writable, .num_buckets = test_num_buckets }, io, allocator);
 }
 
 /// Encodes and stores every record from `dataset` into `poly`, then synchronizes
