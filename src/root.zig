@@ -133,15 +133,8 @@ test {
     std.testing.refAllDecls(@This());
 }
 
-test "BloomFilter accessible via root re-export" {
-    // Smoke test: verify BloomFilter is accessible through the flat re-export
-    // path (tkrzw.BloomFilter) and the sub-namespace path (tkrzw.bloom.BloomFilter).
-    var f = try BloomFilter.init(std.testing.allocator, .{});
-    defer f.deinit();
-    try f.add(std.testing.io, "tkrzw");
-    try std.testing.expect(f.mightContain(std.testing.io, "tkrzw"));
-    try std.testing.expect(!f.mightContain(std.testing.io, "not-inserted"));
-    // Also verify sub-namespace path compiles.
-    const SubNs: type = bloom.BloomFilter;
-    _ = SubNs;
+test "BloomFilter is re-exported at the root and under bloom" {
+    // The filter's behaviour is tested in bloom.zig; this only pins the two
+    // public paths (tkrzw.BloomFilter, tkrzw.bloom.BloomFilter).
+    try std.testing.expect(BloomFilter == bloom.BloomFilter);
 }
