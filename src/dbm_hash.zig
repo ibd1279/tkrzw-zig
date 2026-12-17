@@ -3572,6 +3572,56 @@ pub const HashDBM = struct {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Test helper: records every (key, value) a processor sees, in order, and
+/// compares the sequence with an exact expected list.
+const SeqCollector = struct {
+    keys: std.ArrayList([]u8) = .empty,
+    values: std.ArrayList([]u8) = .empty,
+    failed: bool = false,
+
+    pub fn processFull(self: *SeqCollector, k: []const u8, v: []const u8) RecordAction {
+        const a = std.testing.allocator;
+        const kc = a.dupe(u8, k) catch {
+            self.failed = true;
+            return .noop;
+        };
+        const vc = a.dupe(u8, v) catch {
+            a.free(kc);
+            self.failed = true;
+            return .noop;
+        };
+        self.keys.append(a, kc) catch {
+            a.free(kc);
+            a.free(vc);
+            self.failed = true;
+            return .noop;
+        };
+        self.values.append(a, vc) catch {
+            a.free(vc);
+            self.failed = true;
+        };
+        return .noop;
+    }
+    pub fn processEmpty(_: *SeqCollector, _: []const u8) RecordAction {
+        return .noop;
+    }
+    fn deinit(self: *SeqCollector) void {
+        const a = std.testing.allocator;
+        for (self.keys.items) |k| a.free(k);
+        for (self.values.items) |v| a.free(v);
+        self.keys.deinit(a);
+        self.values.deinit(a);
+    }
+    fn expectExactly(self: *const SeqCollector, expected: []const [2][]const u8) !void {
+        try std.testing.expect(!self.failed);
+        try std.testing.expectEqual(expected.len, self.keys.items.len);
+        for (expected, self.keys.items, self.values.items) |e, k, v| {
+            try std.testing.expectEqualStrings(e[0], k);
+            try std.testing.expectEqualSlices(u8, e[1], v);
+        }
+    }
+};
+
 test "HashDBM.init and deinit: no open" {
     // StdFile ownership transfers to HashDBM via asFile(); db.deinit() frees it.
     const std_file = try file_mod.StdFile.create(std.testing.allocator);
@@ -4576,7 +4626,13 @@ test "HashDBM reads, scans, updates, and rebuilds legacy 8db376c multi-byte padd
     }
 }
 
-test "HashDBM align_pow=0 offset_width=3 padded slot before ADD with 0x40 child scans all 3 records" {
+test "HashDBM align_pow=0 offset_width=3 padded slot before an ADD record: bytes match upstream, scan and restore see all 3 records" {
+    // One bucket, so r3 (ADD) chains to r2, which an in-place shrink left as
+    // a padded slot whose padding_size (199) takes a 2-byte varint. With
+    // align_pow=0 every stride is aligned, so the scanners must take r2's
+    // official whole size (210) and not the legacy 8db376c one (211).
+    // A 100-byte r1 fails on the same mutants as the former 4 MiB one, which
+    // only made r3's child offset start with 0x40.
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4584,23 +4640,17 @@ test "HashDBM align_pow=0 offset_width=3 padded slot before ADD with 0x40 child 
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir_path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf)];
-    const db_path = try std.fmt.allocPrint(alloc, "{s}/add_child_0x40.tkh", .{dir_path});
+    const db_path = try std.fmt.allocPrint(alloc, "{s}/padded_add.tkh", .{dir_path});
     defer alloc.free(db_path);
-    const restored_path = try std.fmt.allocPrint(alloc, "{s}/add_child_0x40_restored.tkh", .{dir_path});
+    const restored_path = try std.fmt.allocPrint(alloc, "{s}/padded_add_restored.tkh", .{dir_path});
     defer alloc.free(restored_path);
 
-    // Build an official file with align_pow=0, offset_width=3, num_buckets=1 so
-    // all 3 records share bucket 0 and r3 (ADD) chains to r2 at offset >= 0x400000
-    // (making r3's first child-offset byte 0x40).
-    const r1_val_len: usize = 0x400000 - 4096 - 16;
-    const r1_val = try alloc.alloc(u8, r1_val_len);
-    defer alloc.free(r1_val);
-    @memset(r1_val, 'X');
-
+    const r1_val: [100]u8 = @splat('X');
     const r2_big: [200]u8 = @splat('Y');
     const r2_small = "s2";
     const r3_val = "v3";
 
+    var rec_base: i64 = 0;
     {
         const sf = try file_mod.StdFile.create(alloc);
         var db = try HashDBM.init(sf.asFile(), 1, alloc);
@@ -4610,71 +4660,67 @@ test "HashDBM align_pow=0 offset_width=3 padded slot before ADD with 0x40 child 
             .offset_width = 3,
             .num_buckets = 1,
         }).isOk());
-
-        try std.testing.expect(db.set(io, "r1", r1_val, true, null).isOk());
+        try std.testing.expect(db.set(io, "r1", &r1_val, true, null).isOk());
         try std.testing.expect(db.set(io, "r2", &r2_big, true, null).isOk());
-        // Shrink r2 in-place so r2 is a padded official slot (padding_size >= 128, ps_bytes = 2).
         try std.testing.expect(db.set(io, "r2", r2_small, true, null).isOk());
-        // Append r3 as ADD record right after r2; its child_offset points to r2 (>= 0x400000).
         try std.testing.expect(db.set(io, "r3", r3_val, true, null).isOk());
+        rec_base = db.impl.record_base;
         try std.testing.expect(db.close(io).isOk());
     }
 
-    // Read-only sequential scan must visit ALL 3 records with exact keys and values.
+    // Upstream C++ writes exactly these record bytes from offset 4096 for the
+    // same operations (tq-hash/oracle_hash.cc, PaddedAdd): r1 ADD (109 bytes),
+    // r2 SET with padding_size 199 = varint 81 47 (210 bytes), r3 ADD whose
+    // child is r2 at 4205 (11 bytes).
+    const expected = comptime blk: {
+        const r1_head = "\x0a\x00\x00\x00\x02\x64\x00r1";
+        const r2_head = "\xa6\x00\x10\x00\x02\x02\x81\x47r2s2\xdd";
+        const r3 = "\x2b\x00\x10\x6d\x02\x02\x00r3v3";
+        var b: [109 + 210 + 11]u8 = @splat(0);
+        @memcpy(b[0..r1_head.len], r1_head);
+        @memset(b[r1_head.len..109], 'X');
+        @memcpy(b[109 .. 109 + r2_head.len], r2_head);
+        @memcpy(b[319..], r3);
+        break :blk b;
+    };
+    {
+        try std.testing.expectEqual(@as(i64, 4096), rec_base);
+        const sf = try file_mod.StdFile.create(alloc);
+        var f = sf.asFile();
+        defer f.deinit(alloc);
+        try std.testing.expect(f.open(io, db_path, false, .{}).isOk());
+        defer _ = f.close(io);
+        try std.testing.expectEqual(@as(i64, 4096 + expected.len), f.getSizeSimple());
+        var got: [expected.len]u8 = undefined;
+        try std.testing.expect(f.read(io, rec_base, &got).isOk());
+        try std.testing.expectEqualSlices(u8, &expected, &got);
+    }
+
+    // Read-only sequential scan visits the records in file order.
     {
         const sf = try file_mod.StdFile.create(alloc);
         var db = try HashDBM.init(sf.asFile(), 1, alloc);
         defer db.deinit(io);
         try std.testing.expect(db.open(io, db_path, false, .{}).isOk());
-
-        const Collector = struct {
-            seen_r1: bool = false,
-            seen_r2: bool = false,
-            seen_r3: bool = false,
-            count: usize = 0,
-            mismatch: bool = false,
-            expected_r1: []const u8,
-
-            pub fn processFull(self: *@This(), k: []const u8, v: []const u8) RecordAction {
-                self.count += 1;
-                if (std.mem.eql(u8, k, "r1")) {
-                    self.seen_r1 = true;
-                    if (!std.mem.eql(u8, v, self.expected_r1)) self.mismatch = true;
-                } else if (std.mem.eql(u8, k, "r2")) {
-                    self.seen_r2 = true;
-                    if (!std.mem.eql(u8, v, "s2")) self.mismatch = true;
-                } else if (std.mem.eql(u8, k, "r3")) {
-                    self.seen_r3 = true;
-                    if (!std.mem.eql(u8, v, "v3")) self.mismatch = true;
-                } else {
-                    self.mismatch = true;
-                }
-                return .noop;
-            }
-            pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
-                return .noop;
-            }
-        };
-
-        var col = Collector{ .expected_r1 = r1_val };
+        var col = SeqCollector{};
+        defer col.deinit();
         try std.testing.expect(db.processEach(io, &col, false).isOk());
-        try std.testing.expectEqual(@as(usize, 3), col.count);
-        try std.testing.expect(col.seen_r1 and col.seen_r2 and col.seen_r3);
-        try std.testing.expect(!col.mismatch);
+        try col.expectExactly(&.{ .{ "r1", &r1_val }, .{ "r2", r2_small }, .{ "r3", r3_val } });
         try std.testing.expect(db.close(io).isOk());
     }
 
-    // restoreDatabase must compile and preserve all 3 exact keys and values.
+    // restoreDatabase preserves all 3 exact records.
     try std.testing.expect(HashDBM.restoreDatabase(alloc, io, db_path, restored_path, -1, "").isOk());
     {
         const sf = try file_mod.StdFile.create(alloc);
         var db = try HashDBM.init(sf.asFile(), 1, alloc);
         defer db.deinit(io);
         try std.testing.expect(db.open(io, restored_path, false, .{}).isOk());
+        try std.testing.expectEqual(@as(i64, 3), db.countSimple());
         var got = std.ArrayList(u8).empty;
         defer got.deinit(alloc);
         try std.testing.expect(db.get(io, "r1", &got).isOk());
-        try std.testing.expectEqualSlices(u8, r1_val, got.items);
+        try std.testing.expectEqualSlices(u8, &r1_val, got.items);
         got.clearRetainingCapacity();
         try std.testing.expect(db.get(io, "r2", &got).isOk());
         try std.testing.expectEqualStrings(r2_small, got.items);
