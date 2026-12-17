@@ -4970,35 +4970,127 @@ test "resolveRecordWholeSize performs zero file reads for official align_pow=10 
     var cf = CountingFile{};
     const f = File{ .ctx = &cf, .vtable = &CountingFile.vtable };
 
-    // Official align_pow=10 record: multi-byte padding (extra_padding_size = 1), whole_size = 1024.
-    const multi_hdr = RecordHeader{
-        .magic = RECORD_MAGIC_SET | 14,
-        .op_type = RECORD_MAGIC_SET,
-        .child_offset = 0,
-        .key_size = 2,
-        .value_size = 9,
-        .padding_size = 1004,
-        .header_size = 10,
-        .extra_padding_size = 1,
-        .whole_size = 1024,
-    };
+    // Official align_pow=10 record: key 2 bytes, value 9 bytes, padding_size
+    // 1005 as the 2-byte varint 87 6D (extra_padding_size = 1). Upstream
+    // HashRecord::ReadMetadataKey gives whole size 1024 for these bytes
+    // (tq-hash/oracle_hash2.cc, multi_1005).
+    const multi_hdr = readRecordHeader(&[_]u8{ RECORD_MAGIC_SET | 3, 0, 0, 0, 0, 2, 9, 0x87, 0x6D }, 4).?;
+    try std.testing.expectEqual(@as(usize, 1), multi_hdr.extra_padding_size);
     try std.testing.expectEqual(@as(usize, 1024), resolveRecordWholeSize(f, io, 4096, 8192, 4, 10, multi_hdr));
     try std.testing.expectEqual(@as(usize, 0), cf.reads);
 
-    // Official align_pow=10 record with padding_size = 127 (sits in drop window, still aligned at 1024).
-    const drop_hdr = RecordHeader{
-        .magic = RECORD_MAGIC_SET | 14,
-        .op_type = RECORD_MAGIC_SET,
-        .child_offset = 0,
-        .key_size = 2,
-        .value_size = 886,
-        .padding_size = 127,
-        .header_size = 9,
-        .extra_padding_size = 0,
-        .whole_size = 1024,
-    };
+    // Official align_pow=10 record with padding_size = 127 (1-byte varint, in
+    // the 8db376c drop window): value 886 bytes (varint 86 76). Upstream gives
+    // whole size 1024 (oracle_hash2.cc, drop_127).
+    const drop_hdr = readRecordHeader(&[_]u8{ RECORD_MAGIC_SET | 3, 0, 0, 0, 0, 2, 0x86, 0x76, 0x7F }, 4).?;
+    try std.testing.expectEqual(@as(u64, 127), drop_hdr.padding_size);
     try std.testing.expectEqual(@as(usize, 1024), resolveRecordWholeSize(f, io, 4096, 8192, 4, 10, drop_hdr));
     try std.testing.expectEqual(@as(usize, 0), cf.reads);
+}
+
+test "resolveRecordWholeSize takes a legacy 8db376c stride only after a zero gap and an invalid official boundary" {
+    // Crafted bytes at align_pow=0 (every stride aligned), offset_width=4.
+    // R1 at 0: SET, key "k", value "v", padding_size 128 as the 2-byte varint
+    // 81 00, then 0xDD and zeros. Upstream HashRecord::ReadMetadataKey gives
+    // its whole size as 138 (tq-hash/oracle_hash.cc, r1_pad128); an 8db376c
+    // writer would have used 139 bytes for the same header, so 139 is the
+    // legacy candidate. What follows R1 decides which stride is right.
+    const MemFile = struct {
+        data: []const u8,
+        size: i64,
+
+        // Bytes past `data` read as zeros up to `size` (a sparse file).
+        fn read(ctx: *anyopaque, _: std.Io, off: i64, buf: []u8) Status {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (off < 0 or off + @as(i64, @intCast(buf.len)) > self.size) return Status.init(.BROKEN_DATA_ERROR);
+            for (buf, 0..) |*b, i| {
+                const pos: usize = @intCast(off + @as(i64, @intCast(i)));
+                b.* = if (pos < self.data.len) self.data[pos] else 0;
+            }
+            return Status.init(.SUCCESS);
+        }
+        fn getSize(ctx: *anyopaque, out: *i64) Status {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            out.* = self.size;
+            return Status.init(.SUCCESS);
+        }
+        fn open(_: *anyopaque, _: std.Io, _: []const u8, _: bool, _: file_mod.OpenOptions) Status {
+            return Status.init(.NOT_IMPLEMENTED_ERROR);
+        }
+        fn close(_: *anyopaque, _: std.Io) Status {
+            return Status.init(.SUCCESS);
+        }
+        fn write(_: *anyopaque, _: std.Io, _: i64, _: []const u8) Status {
+            return Status.init(.NOT_IMPLEMENTED_ERROR);
+        }
+        fn append(_: *anyopaque, _: std.Io, _: []const u8, _: ?*i64) Status {
+            return Status.init(.NOT_IMPLEMENTED_ERROR);
+        }
+        fn truncate(_: *anyopaque, _: std.Io, _: i64) Status {
+            return Status.init(.NOT_IMPLEMENTED_ERROR);
+        }
+        fn synchronize(_: *anyopaque, _: std.Io, _: bool) Status {
+            return Status.init(.NOT_IMPLEMENTED_ERROR);
+        }
+        fn makeFile(_: *anyopaque, _: std.mem.Allocator) std.mem.Allocator.Error!*File {
+            unreachable;
+        }
+        fn deinit(_: *anyopaque, _: std.mem.Allocator) void {}
+
+        const vtable = File.VTable{
+            .open = open,
+            .close = close,
+            .read = read,
+            .write = write,
+            .append = append,
+            .truncate = truncate,
+            .synchronize = synchronize,
+            .getSize = getSize,
+            .makeFile = makeFile,
+            .deinit = deinit,
+        };
+
+        fn resolve(data: []const u8, size: i64) usize {
+            var mf: @This() = .{ .data = data, .size = size };
+            const f = File{ .ctx = &mf, .vtable = &vtable };
+            const hdr = readRecordHeader(data[0..64], 4).?;
+            return resolveRecordWholeSize(f, std.testing.io, 0, size, 4, 0, hdr);
+        }
+    };
+
+    const r1 = comptime blk: {
+        var b: [138]u8 = @splat(0);
+        const head = [_]u8{ RECORD_MAGIC_SET | 3, 0, 0, 0, 0, 1, 1, 0x81, 0x00, 'k', 'v', PADDING_TOP_MAGIC };
+        @memcpy(b[0..head.len], &head);
+        break :blk b;
+    };
+    // A valid record (SET, key "a", empty value, checksum 50), 9 bytes.
+    const rec_a = [_]u8{ RECORD_MAGIC_SET | 50, 0, 0, 0, 0, 1, 0, 0, 'a' };
+
+    // (a) An official record at 138 whose bytes from 139 also parse as a
+    // valid record (rec_a): its magic is SET with checksum 14 (key "", value
+    // "\x00") and its child offset is rec_a's first four bytes, 0xB2000000,
+    // in range for a 4 GiB file. Both boundaries are valid; the official one
+    // must win. Fails if both the official-stride preference and the
+    // zero-gap guard are removed.
+    {
+        const data = r1 ++ [_]u8{RECORD_MAGIC_SET | 14} ++ rec_a;
+        try std.testing.expectEqual(@as(usize, 138), MemFile.resolve(&data, @as(i64, 1) << 32));
+    }
+    // (b) A byte that is no record at 138 (checksum 1), a valid record at 139.
+    // The gap byte is not zero, so this is not an 8db376c slot: keep the
+    // official stride, as upstream always does. Fails without the zero-gap
+    // guard.
+    {
+        const data = r1 ++ [_]u8{0x01} ++ rec_a;
+        try std.testing.expectEqual(@as(usize, 138), MemFile.resolve(&data, data.len));
+    }
+    // (c) Control: an 8db376c slot, its last padding byte zero, then a valid
+    // record at 139. The legacy stride must be taken.
+    {
+        const data = r1 ++ [_]u8{0x00} ++ rec_a;
+        try std.testing.expectEqual(@as(usize, 139), MemFile.resolve(&data, data.len));
+    }
 }
 
 test "HashDBM repairs legacy v0.1.0 bare 0xC0 void records via rebuild and importFromFileForward" {
