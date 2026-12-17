@@ -3999,18 +3999,25 @@ test "HashDBM.append: with delimiter" {
     try std.testing.expect(db.close(std.testing.io).isOk());
 }
 
-test "HashDBM.rebuild: preserves records" {
+test "HashDBM.rebuild: drops removed and superseded records, keeps every live one" {
+    // Sizes, counts and values are upstream C++'s for the same operations on
+    // a 16-bucket file (tq-hash/oracle_hash.cc, Rebuild in-place). Upstream's
+    // rebuild picks a new bucket count (11 here) where the port keeps 16; the
+    // record section starts at 4096 either way, so the file sizes agree.
+    // Few buckets keep the rebuild fast (it reads buckets one by one, #17).
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, std.testing.io, ".", &path_buf)];
+    const path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf)];
     var full_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/test.hash", .{path});
 
-    const std_file = try file_mod.StdFile.create(std.testing.allocator);
-    var db = try HashDBM.init(std_file.asFile(), 1024, std.testing.allocator);
-    defer db.deinit(std.testing.io);
-    try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
+    const std_file = try file_mod.StdFile.create(alloc);
+    var db = try HashDBM.init(std_file.asFile(), 16, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, full_path, true, .{}).isOk());
 
     var i: usize = 0;
     while (i < 10) : (i += 1) {
@@ -4018,18 +4025,43 @@ test "HashDBM.rebuild: preserves records" {
         var v_buf: [16]u8 = undefined;
         const k = try std.fmt.bufPrint(&k_buf, "key{d}", .{i});
         const v = try std.fmt.bufPrint(&v_buf, "val{d}", .{i});
-        try std.testing.expect(db.set(std.testing.io, k, v, true, null).isOk());
+        try std.testing.expect(db.set(io, k, v, true, null).isOk());
     }
+    try std.testing.expectEqual(@as(i64, 4256), db.getFileSizeSimple());
     try std.testing.expectEqual(@as(i64, 10), db.countSimple());
+    try std.testing.expectEqual(@as(i64, 80), db.getEffectiveDataSize());
 
-    try std.testing.expect(db.rebuild(std.testing.io).isOk());
-    try std.testing.expectEqual(@as(i64, 10), db.countSimple());
+    // A longer value no longer fits key0's slot, so it moves to the end.
+    try std.testing.expect(db.set(io, "key0", "VAL0-updated", true, null).isOk());
+    i = 1;
+    while (i < 10) : (i += 2) {
+        var k_buf: [16]u8 = undefined;
+        try std.testing.expect(db.remove(io, try std.fmt.bufPrint(&k_buf, "key{d}", .{i})).isOk());
+    }
+    try std.testing.expectEqual(@as(i64, 4280), db.getFileSizeSimple());
+    try std.testing.expectEqual(@as(i64, 5), db.countSimple());
+    try std.testing.expectEqual(@as(i64, 48), db.getEffectiveDataSize());
 
+    try std.testing.expect(db.rebuild(io).isOk());
+    try std.testing.expectEqual(@as(i64, 4184), db.getFileSizeSimple());
+    try std.testing.expectEqual(@as(i64, 5), db.countSimple());
+    try std.testing.expectEqual(@as(i64, 48), db.getEffectiveDataSize());
+
+    const want = [_]?[]const u8{ "VAL0-updated", null, "val2", null, "val4", null, "val6", null, "val8", null };
     var val: std.ArrayList(u8) = .empty;
-    defer val.deinit(std.testing.allocator);
-    try std.testing.expect(db.get(std.testing.io, "key5", &val).isOk());
-    try std.testing.expectEqualStrings("val5", val.items);
-    try std.testing.expect(db.close(std.testing.io).isOk());
+    defer val.deinit(alloc);
+    for (want, 0..) |w, n| {
+        var k_buf: [16]u8 = undefined;
+        const k = try std.fmt.bufPrint(&k_buf, "key{d}", .{n});
+        const st = db.get(io, k, &val);
+        if (w) |expected| {
+            try std.testing.expect(st.isOk());
+            try std.testing.expectEqualStrings(expected, val.items);
+        } else {
+            try std.testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
+        }
+    }
+    try std.testing.expect(db.close(io).isOk());
 }
 
 test "HashDBM.getDatabaseType and setDatabaseType" {
@@ -5092,7 +5124,9 @@ test "HashDBM repairs legacy v0.1.0 bare 0xC0 void records via rebuild and impor
     defer imp_db.deinit(io);
     try std.testing.expect(imp_db.openAdvanced(io, dst_path, true, .{ .truncate = true }, .{ .align_pow = 4, .num_buckets = 128 }).isOk());
     try std.testing.expect(imp_db.importFromFileForward(io, src_path, false, -1, -1).isOk());
+    // validateRecords checks much less than upstream's (#25); check directly.
     try std.testing.expect(imp_db.validateRecords(io, 0, 0).isOk());
+    try std.testing.expectEqual(@as(i64, 2), imp_db.countSimple());
     var got = std.ArrayList(u8).empty;
     defer got.deinit(alloc);
     try std.testing.expect(imp_db.get(io, "keep1", &got).isOk());
@@ -5103,12 +5137,18 @@ test "HashDBM repairs legacy v0.1.0 bare 0xC0 void records via rebuild and impor
     try std.testing.expect(!imp_db.get(io, "victim", &got).isOk());
     try std.testing.expect(imp_db.close(io).isOk());
 
-    // Zig rebuild() repairs src_path in-place so strict validateRecords now passes!
+    // Zig rebuild() repairs src_path in-place so validateRecords now passes;
+    // the records are checked directly too (#25).
     try std.testing.expect(db.rebuild(io).isOk());
     try std.testing.expect(db.validateRecords(io, 0, 0).isOk());
+    try std.testing.expectEqual(@as(i64, 2), db.countSimple());
     got.clearRetainingCapacity();
     try std.testing.expect(db.get(io, "keep1", &got).isOk());
     try std.testing.expectEqualStrings("one", got.items);
+    got.clearRetainingCapacity();
+    try std.testing.expect(db.get(io, "keep2", &got).isOk());
+    try std.testing.expectEqualStrings("two", got.items);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "victim", &got).code);
     try std.testing.expect(db.close(io).isOk());
 }
 
@@ -5160,9 +5200,19 @@ test "HashDBM scanners advance past 0xDD void slots by whole_size, not align_siz
     try std.testing.expect(rf.close(io).isOk());
     try std.testing.expectEqual(@as(u8, 0xDD), magic_buf[0]);
 
-    // Reopen and verify the scanners advance past the 0xDD void by whole_size.
-    try std.testing.expect(db.open(io, src_path, true, .{}).isOk());
+    // Reopen and verify the scanners advance past the 0xDD void by whole_size:
+    // validateRecords (weaker than upstream's, #25) and the read-only file
+    // scan, which must see exactly the survivor.
+    try std.testing.expect(db.open(io, src_path, false, .{}).isOk());
     try std.testing.expect(db.validateRecords(io, 0, 0).isOk());
+    {
+        var seq = SeqCollector{};
+        defer seq.deinit();
+        try std.testing.expect(db.processEach(io, &seq, false).isOk());
+        try seq.expectExactly(&.{.{ "survivor", "ok" }});
+    }
+    try std.testing.expect(db.close(io).isOk());
+    try std.testing.expect(db.open(io, src_path, true, .{}).isOk());
 
     // Forward import over the still-voided file must recover the survivor.
     const imp_file = try file_mod.StdFile.create(alloc);
@@ -5170,6 +5220,7 @@ test "HashDBM scanners advance past 0xDD void slots by whole_size, not align_siz
     defer imp_db.deinit(io);
     try std.testing.expect(imp_db.openAdvanced(io, dst_path, true, .{ .truncate = true }, .{ .align_pow = 4, .num_buckets = 128 }).isOk());
     try std.testing.expect(imp_db.importFromFileForward(io, src_path, false, -1, -1).isOk());
+    try std.testing.expectEqual(@as(i64, 1), imp_db.countSimple());
     var got = std.ArrayList(u8).empty;
     defer got.deinit(alloc);
     try std.testing.expect(imp_db.get(io, "survivor", &got).isOk());
@@ -5180,9 +5231,11 @@ test "HashDBM scanners advance past 0xDD void slots by whole_size, not align_siz
     // In-place rebuild over the 0xDD void must also succeed.
     try std.testing.expect(db.rebuild(io).isOk());
     try std.testing.expect(db.validateRecords(io, 0, 0).isOk());
+    try std.testing.expectEqual(@as(i64, 1), db.countSimple());
     got.clearRetainingCapacity();
     try std.testing.expect(db.get(io, "survivor", &got).isOk());
     try std.testing.expectEqualStrings("ok", got.items);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, &key_29, &got).code);
     try std.testing.expect(db.close(io).isOk());
 }
 
