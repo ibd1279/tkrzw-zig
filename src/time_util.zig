@@ -21,10 +21,27 @@ pub fn pushLastKeyBase(wtime: f64, io: std.Io) u64 {
 // Tests
 // ---------------------------------------------------------------------------
 
-test "getWallTime returns a plausible timestamp" {
+test "getWallTime returns seconds since the epoch" {
     const t = getWallTime(std.testing.io);
-    // Must be positive and well past a known reference point (2023-11-14 in
-    // Unix seconds) to verify the function is not returning zero or epoch.
+    // Between 2023-11-14 and 2100-01-01 in seconds. A clock read in ms, us
+    // or ns, or one returning 0, falls outside. Depends on the host clock
+    // being set, not on timing.
     try std.testing.expect(t > 1_700_000_000.0);
+    try std.testing.expect(t < 4_102_444_800.0);
 }
 
+test "pushLastKeyBase truncates wtime to 10 ns units like upstream PushLast" {
+    // Upstream PushLast computes static_cast<int64_t>(wtime * 100000000)
+    // (seq 0); oracle.cc gives these values.
+    const cases = [_]struct { wtime: f64, base: u64 }{
+        .{ .wtime = 0.0, .base = 0 },
+        .{ .wtime = 0.29, .base = 28999999 },
+        .{ .wtime = 1.5, .base = 150000000 },
+        .{ .wtime = 1e-8, .base = 1 },
+        .{ .wtime = 1764000000.25, .base = 176400000025000000 },
+        .{ .wtime = 1764000000.123456789, .base = 176400000012345664 },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c.base, pushLastKeyBase(c.wtime, std.testing.io));
+    }
+}
