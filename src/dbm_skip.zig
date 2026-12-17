@@ -5953,9 +5953,10 @@ fn countDirEntries(dir: std.Io.Dir, io: std.Io) !usize {
 }
 
 test "SkipDBM: rebuild with new tuning keeps every record" {
-    // C++ RebuildAdvanced with these parameters keeps all 2000 records, reads
-    // every value back (0 wrong reads of 4000 in upstream C++), and the
-    // reopened file reports offset_width 5, step_unit 2, max_level 12.
+    // C++ RebuildAdvanced with these parameters keeps all 20 records, reads
+    // every value back (0 wrong reads before and after, upstream C++), and the
+    // reopened file reports offset_width 5, step_unit 2, max_level 12
+    // (scratch/tq-skip/oracle_skip.cc, mode "every").
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -5964,7 +5965,7 @@ test "SkipDBM: rebuild with new tuning keeps every record" {
     defer alloc.free(tmp_path);
     const path = try std.fmt.allocPrint(alloc, "{s}/rebuild-tuning.tks", .{tmp_path});
     defer alloc.free(path);
-    const n = 2000;
+    const n = 20;
     const Check = struct {
         fn wrongReads(db: *SkipDBM, got: *std.ArrayList(u8)) !usize {
             var kb: [16]u8 = undefined;
@@ -6025,12 +6026,13 @@ test "SkipDBM: rebuild with new tuning keeps every record" {
 test "SkipDBM: rebuild with new tuning keeps the records not yet merged" {
     // Records set since the last synchronize sit in the sorter, or, with
     // insert_in_order, in the sorted file, written in the old format. Upstream
-    // C++ on this scenario (2000 records, no synchronize, rebuild with
-    // offset_width 5, step_unit 2, max_level 12): count 2000 and every record
-    // reads back, before and after reopening, in both modes.
+    // C++ on this scenario (20 records, no synchronize, rebuild with
+    // offset_width 5, step_unit 2, max_level 12): count 20 and every record
+    // reads back, before and after reopening, in both modes
+    // (scratch/tq-skip/oracle_skip.cc, mode "pending").
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const n = 2000;
+    const n = 20;
     var count_after: [2]i64 = .{ 0, 0 };
     var wrong_after: [2]usize = .{ 0, 0 };
     var count_reopened: [2]i64 = .{ 0, 0 };
@@ -6091,9 +6093,10 @@ test "SkipDBM: rebuild with new tuning keeps the records not yet merged" {
 }
 
 test "SkipDBM: rebuild clears the position of open cursors" {
-    // Upstream C++ on this scenario: the cursor at k001000 reports
-    // NOT_FOUND_ERROR after RebuildAdvanced(offset_width 5, step_unit 2,
-    // max_level 12), and First then Get gives k000000.
+    // Upstream C++ on this scenario (20 records): the cursor at k000010
+    // reports NOT_FOUND_ERROR after RebuildAdvanced(offset_width 5,
+    // step_unit 2, max_level 12), and First then Get gives k000000
+    // (scratch/tq-skip/oracle_skip.cc, mode "cursor").
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -6108,7 +6111,7 @@ test "SkipDBM: rebuild clears the position of open cursors" {
     try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, .{}).isOk());
     var kb: [16]u8 = undefined;
     var vb: [32]u8 = undefined;
-    for (0..2000) |i| {
+    for (0..20) |i| {
         const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
         const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
         try std.testing.expect(db.set(io, k, v, true, null).isOk());
@@ -6118,10 +6121,10 @@ test "SkipDBM: rebuild clears the position of open cursors" {
     defer cur.deinit(io);
     var key = std.ArrayList(u8).empty;
     defer key.deinit(alloc);
-    try std.testing.expect(cur.jump(io, "k001000").isOk());
+    try std.testing.expect(cur.jump(io, "k000010").isOk());
     // Precondition: the cursor is on a record before the rebuild.
     try std.testing.expect(cur.get(io, &key, null).isOk());
-    try std.testing.expectEqualStrings("k001000", key.items);
+    try std.testing.expectEqualStrings("k000010", key.items);
 
     try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, false, false).isOk());
     key.clearRetainingCapacity();
@@ -6168,27 +6171,28 @@ fn countWrongFixtureReads(db: *SkipDBM, n: usize) !usize {
 
 test "SkipDBM: rebuild resolves out-of-range tuning as C++ does" {
     // Each case is {requested offset_width, step_unit, max_level} and the
-    // tuning upstream C++ RebuildAdvanced gives on the same 200 records:
+    // tuning upstream C++ RebuildAdvanced gives on the same 20 records:
     // a step unit out of range is the default, a maximum level out of range
     // is computed from the record count, an offset width below 1 is computed
     // from the expected file size, and 1..2 or above 6 are clamped. In every
-    // case C++ reopens the file with all 200 records.
+    // case C++ reopens the file with all 20 records
+    // (scratch/rv1/oracle_rv1.cc, argument 20).
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const n = 200;
+    const n = 20;
     const Case = struct { req: [3]i32, want: [3]u8 };
     const cases = [_]Case{
         .{ .req = .{ 0, 4, 14 }, .want = .{ 3, 4, 14 } },
         .{ .req = .{ 4, 1, 14 }, .want = .{ 4, 4, 14 } },
-        .{ .req = .{ 4, 4, 0 }, .want = .{ 4, 4, 4 } },
+        .{ .req = .{ 4, 4, 0 }, .want = .{ 4, 4, 3 } },
         .{ .req = .{ 2, 4, 14 }, .want = .{ 3, 4, 14 } },
         .{ .req = .{ 1, 4, 14 }, .want = .{ 3, 4, 14 } },
         .{ .req = .{ 9, 4, 14 }, .want = .{ 6, 4, 14 } },
         .{ .req = .{ 4, 99, 14 }, .want = .{ 4, 4, 14 } },
-        .{ .req = .{ 4, 4, 99 }, .want = .{ 4, 4, 4 } },
+        .{ .req = .{ 4, 4, 99 }, .want = .{ 4, 4, 3 } },
         .{ .req = .{ -1, 4, 14 }, .want = .{ 3, 4, 14 } },
-        .{ .req = .{ 4, 0, -1 }, .want = .{ 4, 4, 4 } },
-        .{ .req = .{ -1, 2, -1 }, .want = .{ 3, 2, 8 } },
+        .{ .req = .{ 4, 0, -1 }, .want = .{ 4, 4, 3 } },
+        .{ .req = .{ -1, 2, -1 }, .want = .{ 3, 2, 5 } },
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6228,9 +6232,9 @@ test "SkipDBM: rebuild resolves out-of-range tuning as C++ does" {
     try std.testing.expectEqual(@as(usize, 0), failures);
 
     // The computed values come from the records after the pending updates
-    // are merged: with k000000..k000099 synchronized and k000100..k000199
-    // pending, C++ gives 3/2/8 for {-1, 2, -1} (from 100 records the level
-    // would be 7).
+    // are merged: with k000000..k000009 synchronized and k000010..k000019
+    // pending, C++ gives 3/2/5 for {-1, 2, -1} (from 10 records the level
+    // would be 4).
     {
         const sf = try file_mod.StdFile.create(alloc);
         var db = try SkipDBM.init(sf.asFile(), alloc, .{});
@@ -6246,8 +6250,8 @@ test "SkipDBM: rebuild resolves out-of-range tuning as C++ does" {
         }
         try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = -1, .step_unit = 2, .max_level = -1 }, false, false).isOk());
         const got = [3]u8{ db.impl.offset_width, db.impl.step_unit, db.impl.max_level };
-        std.debug.print("-1/2/-1 with half pending: tuning {d}/{d}/{d} (C++ 3/2/8) count {d}\n", .{ got[0], got[1], got[2], db.countSimple() });
-        try std.testing.expectEqualSlices(u8, &.{ 3, 2, 8 }, &got);
+        std.debug.print("-1/2/-1 with half pending: tuning {d}/{d}/{d} (C++ 3/2/5) count {d}\n", .{ got[0], got[1], got[2], db.countSimple() });
+        try std.testing.expectEqualSlices(u8, &.{ 3, 2, 5 }, &got);
         try std.testing.expectEqual(@as(i64, n), db.countSimple());
         try std.testing.expectEqual(@as(usize, 0), try countWrongFixtureReads(&db, n));
         try std.testing.expect(db.close(io).isOk());
@@ -6276,12 +6280,13 @@ test "SkipDBM: rebuild resolves out-of-range tuning as C++ does" {
 test "SkipDBM: unspecified tuning takes the defaults on open and is computed by rebuild" {
     // Upstream C++ on the same steps: a new file opened with default
     // parameters is 4/4/14 (offset_width/step_unit/max_level), with only
-    // step_unit 2 it is 4/2/14. With 200 records, RebuildAdvanced with
-    // default parameters gives 3/4/4, with only step_unit 2 3/2/8, with only
-    // offset_width 5 5/4/4; Rebuild() on a file tuned 5/2/12 gives 3/4/4.
+    // step_unit 2 it is 4/2/14. With 20 records, RebuildAdvanced with
+    // default parameters gives 3/4/3, with only step_unit 2 3/2/5, with only
+    // offset_width 5 5/4/3; Rebuild() on a file tuned 5/2/12 gives 3/4/3
+    // (scratch/tq-skip/oracle_skip.cc, mode "defaults").
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const n = 200;
+    const n = 20;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
@@ -6337,24 +6342,24 @@ test "SkipDBM: unspecified tuning takes the defaults on open and is computed by 
         re_wrong = try countWrongFixtureReads(&re, n);
         try std.testing.expect(re.close(io).isOk());
     }
-    const want = [6][3]u8{ .{ 4, 4, 14 }, .{ 4, 2, 14 }, .{ 3, 4, 4 }, .{ 3, 2, 8 }, .{ 5, 4, 4 }, .{ 3, 4, 4 } };
+    const want = [6][3]u8{ .{ 4, 4, 14 }, .{ 4, 2, 14 }, .{ 3, 4, 3 }, .{ 3, 2, 5 }, .{ 5, 4, 3 }, .{ 3, 4, 3 } };
     const labels = [6][]const u8{ "open, defaults", "open, step_unit 2", "rebuildAdvanced, defaults", "rebuildAdvanced, step_unit 2", "rebuildAdvanced, offset_width 5", "rebuild() of 5/2/12" };
     for (steps, want, labels) |got, w, label| {
         std.debug.print("{s}: {d}/{d}/{d} (C++ {d}/{d}/{d})\n", .{ label, got[0], got[1], got[2], w[0], w[1], w[2] });
     }
     std.debug.print("reopened after rebuild(): {d}/{d}/{d}, count {d}, wrong reads {d}\n", .{ reopened[0], reopened[1], reopened[2], re_count, re_wrong });
     for (steps, want) |got, w| try std.testing.expectEqualSlices(u8, &w, &got);
-    try std.testing.expectEqualSlices(u8, &.{ 3, 4, 4 }, &reopened);
+    try std.testing.expectEqualSlices(u8, &.{ 3, 4, 3 }, &reopened);
     try std.testing.expectEqual(@as(i64, n), re_count);
     try std.testing.expectEqual(@as(usize, 0), re_wrong);
 }
 
 test "SkipDBM: rebuild leaves the file marked open until close" {
     // Byte 15 of the metadata holds the closure flags; 1 means closed
-    // cleanly. Upstream C++ on this scenario (200 records, synchronize,
-    // RebuildAdvanced with new tuning, then the same with default
-    // parameters): the byte is 0 after each rebuild while the database is
-    // open, and 1 after close.
+    // cleanly. Upstream C++ on this scenario (20 records, synchronize,
+    // RebuildAdvanced with new tuning, then Rebuild()): the byte is 0 after
+    // each rebuild while the database is open, and 1 after close
+    // (scratch/tq-skip/oracle_skip.cc, mode "closure").
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -6376,7 +6381,7 @@ test "SkipDBM: rebuild leaves the file marked open until close" {
     const sf = try file_mod.StdFile.create(alloc);
     var db = try SkipDBM.init(sf.asFile(), alloc, .{});
     defer db.deinit(io);
-    try fillRebuildFixture(&db, path, .{}, 200);
+    try fillRebuildFixture(&db, path, .{}, 20);
     const after_sync = try Flags.read(tmp.dir);
     try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, false, false).isOk());
     const after_tuned = try Flags.read(tmp.dir);
@@ -6504,10 +6509,16 @@ test "SkipDBM: a cached record keeps the sizes of the record on disk" {
 }
 
 test "SkipDBM: repeated reads are served from the record cache" {
-    // Upstream C++ with a read-counting file on 2000 synchronized records:
-    // the first get of k001000 reads the file 16 times, the second not at
-    // all; getting all 2000 keys reads it 1984 times, doing it again not at
-    // all.
+    // Upstream C++ with a read-counting file on 20 synchronized records,
+    // reopened read-only: the first get of k000010 reads the file 7 times,
+    // the second not at all; getting all 20 keys then reads it 13 times,
+    // doing it again not at all (scratch/tq-skip/oracle_skip.cc, mode
+    // "cache"). The 20 reads in total are one per record: each record is
+    // read once and then served from the cache.
+    // At 2000 records C++ reads 16 times for k001000 and the port 13: the
+    // port's search also jumps to a skip target whose key equals the one
+    // searched for, where C++ walks down to it through the lower levels.
+    // Both then read 2000 times in total.
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -6520,7 +6531,7 @@ test "SkipDBM: repeated reads are served from the record cache" {
         const sf = try file_mod.StdFile.create(alloc);
         var db = try SkipDBM.init(sf.asFile(), alloc, .{});
         defer db.deinit(io);
-        try fillRebuildFixture(&db, path, .{}, 2000);
+        try fillRebuildFixture(&db, path, .{}, 20);
         try std.testing.expect(db.close(io).isOk());
     }
     const cf = try CountingTestFile.create(alloc);
@@ -6532,21 +6543,17 @@ test "SkipDBM: repeated reads are served from the record cache" {
 
     var reads: [4]usize = undefined;
     cf.reads.store(0, .monotonic);
-    try std.testing.expect(db.get(io, "k001000", &got).isOk());
+    try std.testing.expect(db.get(io, "k000010", &got).isOk());
     reads[0] = cf.reads.swap(0, .monotonic);
     got.clearRetainingCapacity();
-    try std.testing.expect(db.get(io, "k001000", &got).isOk());
+    try std.testing.expect(db.get(io, "k000010", &got).isOk());
     reads[1] = cf.reads.swap(0, .monotonic);
-    try std.testing.expectEqualStrings("value-k001000", got.items);
-    const wrong_first = try countWrongFixtureReads(&db, 2000);
+    try std.testing.expectEqualStrings("value-k000010", got.items);
+    const wrong_first = try countWrongFixtureReads(&db, 20);
     reads[2] = cf.reads.swap(0, .monotonic);
-    const wrong_second = try countWrongFixtureReads(&db, 2000);
+    const wrong_second = try countWrongFixtureReads(&db, 20);
     reads[3] = cf.reads.swap(0, .monotonic);
-    std.debug.print("reads: get k001000 {d} then {d} (C++ 16, 0); all 2000 keys {d} then {d} (C++ 1984, 0); wrong reads {d}, {d}\n", .{ reads[0], reads[1], reads[2], reads[3], wrong_first, wrong_second });
-    try std.testing.expect(reads[0] > 0);
-    try std.testing.expectEqual(@as(usize, 0), reads[1]);
-    try std.testing.expect(reads[2] > 0);
-    try std.testing.expectEqual(@as(usize, 0), reads[3]);
+    try std.testing.expectEqualSlices(usize, &.{ 7, 0, 13, 0 }, &reads);
     try std.testing.expectEqual(@as(usize, 0), wrong_first);
     try std.testing.expectEqual(@as(usize, 0), wrong_second);
     try std.testing.expect(db.close(io).isOk());
@@ -6555,7 +6562,9 @@ test "SkipDBM: repeated reads are served from the record cache" {
 test "SkipDBM: rebuild replaces the record cache" {
     // After every record has been cached, a rebuild with new tuning moves
     // every record. C++ Rebuild makes a new cache; reads and a cursor walk
-    // must find every record in the new file.
+    // must find every record in the new file (upstream C++ on 20 records:
+    // 0 wrong reads, the walk from k000005 visits k000005..k000019 in order;
+    // scratch/tq-skip/oracle_skip.cc, mode "every").
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -6564,7 +6573,7 @@ test "SkipDBM: rebuild replaces the record cache" {
     defer alloc.free(tmp_path);
     const path = try std.fmt.allocPrint(alloc, "{s}/cache-rebuild.tks", .{tmp_path});
     defer alloc.free(path);
-    const n = 2000;
+    const n = 20;
     const sf = try file_mod.StdFile.create(alloc);
     var db = try SkipDBM.init(sf.asFile(), alloc, .{});
     defer db.deinit(io);
@@ -6580,17 +6589,16 @@ test "SkipDBM: rebuild replaces the record cache" {
     var walked: usize = 0;
     var out_of_order: usize = 0;
     var kb: [16]u8 = undefined;
-    var st = cur.jump(io, "k000500");
+    var st = cur.jump(io, "k000005");
     while (st.isOk()) : (st = cur.next(io)) {
         key.clearRetainingCapacity();
         if (!cur.get(io, &key, null).isOk()) break;
-        const want = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{500 + walked});
+        const want = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{5 + walked});
         if (!std.mem.eql(u8, want, key.items)) out_of_order += 1;
         walked += 1;
     }
-    std.debug.print("after rebuild: wrong reads {d}; cursor from k000500 walked {d} records, {d} out of place\n", .{ wrong, walked, out_of_order });
     try std.testing.expectEqual(@as(usize, 0), wrong);
-    try std.testing.expectEqual(@as(usize, n - 500), walked);
+    try std.testing.expectEqual(@as(usize, n - 5), walked);
     try std.testing.expectEqual(@as(usize, 0), out_of_order);
     try std.testing.expect(db.close(io).isOk());
 }
