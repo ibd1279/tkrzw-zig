@@ -2521,9 +2521,12 @@ pub const TinyDBM = struct {
 // Test helpers
 // ---------------------------------------------------------------------------
 
+/// An unopened TinyDBM with 64 buckets. The default 1,048,583 buckets cost
+/// an 8 MiB table per test and never let two keys share a chain; 64 lets the
+/// multi-key tests (100 keys) exercise chains as well.
 fn makeInMemoryDB(allocator: std.mem.Allocator) !TinyDBM {
     const std_file = try file_mod.StdFile.create(allocator);
-    return TinyDBM.init(std_file.asFile(), 0, allocator);
+    return TinyDBM.init(std_file.asFile(), 64, allocator);
 }
 
 /// The records of makeScanFixture, sorted: k0=v0 .. k9=v9.
