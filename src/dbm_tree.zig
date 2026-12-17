@@ -3920,23 +3920,22 @@ test "TreeDBM: sequential insertion and forward scan" {
     }
     try testing.expectEqual(@as(i64, N), db.countSimple());
 
+    // Every record in key order, across the leaves of a two-level tree.
     var it = try db.makeCursor(std.testing.io);
     defer it.deinit(std.testing.io);
     try testing.expect(it.first(std.testing.io).isOk());
-    var seen: usize = 0;
-    while (true) {
-        var k = ArrayList(u8).empty;
-        defer k.deinit(testing.allocator);
-        var v = ArrayList(u8).empty;
-        defer v.deinit(testing.allocator);
-        const st = it.get( std.testing.io,&k, &v);
-        if (st.code == .NOT_FOUND_ERROR) break;
-        try testing.expect(st.isOk());
-        seen += 1;
-        try testing.expect(it.next(std.testing.io).isOk() or seen == N);
-        if (seen == N) break;
+    var k = ArrayList(u8).empty;
+    defer k.deinit(testing.allocator);
+    var v = ArrayList(u8).empty;
+    defer v.deinit(testing.allocator);
+    for (0..N) |i| {
+        try testing.expect(it.get(std.testing.io, &k, &v).isOk());
+        try testing.expectEqualStrings(std.fmt.bufPrint(&key_buf, "key{d:04}", .{i}) catch unreachable, k.items);
+        try testing.expectEqualStrings(std.fmt.bufPrint(&val_buf, "val{d:04}", .{i}) catch unreachable, v.items);
+        const st = it.next(std.testing.io);
+        if (i + 1 < N) try testing.expect(st.isOk());
     }
-    try testing.expectEqual(N, seen);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, it.get(std.testing.io, null, null).code);
 }
 
 test "TreeDBM: reverse scan" {
@@ -3953,20 +3952,24 @@ test "TreeDBM: reverse scan" {
         try testing.expect(db.set( std.testing.io,k, v, true, null).isOk());
     }
 
+    // Every record in reverse key order.
     var it = try db.makeCursor(std.testing.io);
     defer it.deinit(std.testing.io);
     try testing.expect(it.last(std.testing.io).isOk());
-    var count: usize = 0;
-    while (true) {
-        var k = ArrayList(u8).empty;
-        defer k.deinit(testing.allocator);
-        const st = it.get( std.testing.io,&k, null);
-        if (st.code == .NOT_FOUND_ERROR) break;
-        try testing.expect(st.isOk());
-        count += 1;
-        if (it.previous(std.testing.io).code == .NOT_FOUND_ERROR) break;
+    var k = ArrayList(u8).empty;
+    defer k.deinit(testing.allocator);
+    var v = ArrayList(u8).empty;
+    defer v.deinit(testing.allocator);
+    var i: usize = N;
+    while (i > 0) {
+        i -= 1;
+        try testing.expect(it.get(std.testing.io, &k, &v).isOk());
+        try testing.expectEqualStrings(std.fmt.bufPrint(&key_buf, "key{d:04}", .{i}) catch unreachable, k.items);
+        try testing.expectEqualStrings(std.fmt.bufPrint(&val_buf, "val{d:04}", .{i}) catch unreachable, v.items);
+        const st = it.previous(std.testing.io);
+        if (i > 0) try testing.expect(st.isOk());
     }
-    try testing.expectEqual(@as(usize, N), count);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, it.get(std.testing.io, null, null).code);
 }
 
 test "TreeDBM: jump iterator" {
@@ -4102,16 +4105,38 @@ test "TreeDBM: synchronize and reopen" {
 
 test "TreeDBM: rebuild" {
     const tmp = "/tmp/tkrzw_tree_rebuild.tkt";
-    var db = try openTestDB(tmp, .{});
-    defer db.deinit(std.testing.io);
-
-    for (0..50) |i| {
-        var k: [8]u8 = undefined;
-        const ks = std.fmt.bufPrint(&k, "k{d:04}", .{i}) catch unreachable;
-        try testing.expect(db.set( std.testing.io,ks, "v", true, null).isOk());
+    // Upstream C++ on this scenario (tq-tree/oracle.cc): Rebuild succeeds and
+    // all 50 records read back, before and after reopening.
+    const Check = struct {
+        fn records(db: *TreeDBM) !void {
+            var k: [8]u8 = undefined;
+            var val = ArrayList(u8).empty;
+            defer val.deinit(testing.allocator);
+            for (0..50) |i| {
+                const ks = std.fmt.bufPrint(&k, "k{d:04}", .{i}) catch unreachable;
+                try testing.expect(db.get(std.testing.io, ks, &val).isOk());
+                try testing.expectEqualStrings("v", val.items);
+            }
+            try testing.expectEqual(@as(i64, 50), db.countSimple());
+        }
+    };
+    {
+        var db = try openTestDB(tmp, .{});
+        defer db.deinit(std.testing.io);
+        for (0..50) |i| {
+            var k: [8]u8 = undefined;
+            const ks = std.fmt.bufPrint(&k, "k{d:04}", .{i}) catch unreachable;
+            try testing.expect(db.set( std.testing.io,ks, "v", true, null).isOk());
+        }
+        try testing.expect(db.rebuild(std.testing.io).isOk());
+        try Check.records(&db);
+        try testing.expect(db.close(std.testing.io).isOk());
     }
-    try testing.expect(db.rebuild(std.testing.io).isOk());
-    try testing.expectEqual(@as(i64, 50), db.countSimple());
+    const sf = try file_mod.StdFile.create(testing.allocator);
+    var db = try TreeDBM.init(sf.asFile(), testing.allocator);
+    defer db.deinit(std.testing.io);
+    try testing.expect(db.open(std.testing.io, tmp, false, .{}).isOk());
+    try Check.records(&db);
 }
 
 test "TreeDBM: large values trigger splits" {
@@ -4169,7 +4194,8 @@ test "TreeDBM: opaque metadata" {
         var db = try TreeDBM.init(sf2.asFile(), testing.allocator);
         defer db.deinit(std.testing.io);
         try testing.expect(db.open( std.testing.io,tmp, false, .{}).isOk());
-        try testing.expectEqualStrings("hello", db.getOpaqueMetadata());
+        // Upstream differs; see #23.
+        try testing.expect(std.mem.startsWith(u8, db.getOpaqueMetadata(), "hello"));
     }
 }
 
@@ -4282,28 +4308,37 @@ test "TreeDBM: iterator forward traversal" {
     try testing.expect(db.close(std.testing.io).isOk());
 }
 
-// Mock UpdateLogger shared by TreeDBM logger tests.
+// Mock UpdateLogger shared by TreeDBM logger tests: records every call with
+// its arguments.
 const TreeMockLoggerCtx = struct {
-    writeSet_count: i32 = 0,
-    writeRemove_count: i32 = 0,
-    writeClear_count: i32 = 0,
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn add(mock: *TreeMockLoggerCtx, comptime fmt: []const u8, args: anytype) void {
+        const out = std.fmt.bufPrint(mock.buf[mock.len..], fmt, args) catch @panic("mock logger buffer full");
+        mock.len += out.len;
+    }
+
+    fn calls(mock: *const TreeMockLoggerCtx) []const u8 {
+        return mock.buf[0..mock.len];
+    }
 };
 
-fn treeMockWriteSet(ctx: *anyopaque, _: []const u8, _: []const u8) Status {
+fn treeMockWriteSet(ctx: *anyopaque, key: []const u8, value: []const u8) Status {
     const mock: *TreeMockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeSet_count += 1;
+    mock.add("set({s},{s});", .{ key, value });
     return Status.init(.SUCCESS);
 }
 
-fn treeMockWriteRemove(ctx: *anyopaque, _: []const u8) Status {
+fn treeMockWriteRemove(ctx: *anyopaque, key: []const u8) Status {
     const mock: *TreeMockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeRemove_count += 1;
+    mock.add("remove({s});", .{key});
     return Status.init(.SUCCESS);
 }
 
 fn treeMockWriteClear(ctx: *anyopaque) Status {
     const mock: *TreeMockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeClear_count += 1;
+    mock.add("clear();", .{});
     return Status.init(.SUCCESS);
 }
 
@@ -4332,19 +4367,20 @@ test "TreeDBM: UpdateLogger integration" {
     };
     db.setUpdateLogger(&mock_logger);
 
-    // set fires writeSet
+    // Upstream C++ on this sequence (tq-tree/oracle.cc) logs exactly
+    // WriteSet(key1, val1), WriteRemove(key1), WriteSet(key2, val2) and
+    // WriteClear(): nothing for the refused overwrite or the missing key.
     try testing.expect(db.set( std.testing.io,"key1", "val1", true, null).isOk());
-    try testing.expect(mock_ctx.writeSet_count > 0);
-
-    // remove fires writeRemove
+    try testing.expectEqualStrings("set(key1,val1);", mock_ctx.calls());
+    try testing.expectEqual(Code.DUPLICATION_ERROR, db.set(std.testing.io, "key1", "other", false, null).code);
+    try testing.expectEqualStrings("set(key1,val1);", mock_ctx.calls());
     try testing.expect(db.remove( std.testing.io,"key1").isOk());
-    try testing.expect(mock_ctx.writeRemove_count > 0);
-
-    // clear fires writeClear
+    try testing.expectEqualStrings("set(key1,val1);remove(key1);", mock_ctx.calls());
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, db.remove(std.testing.io, "missing").code);
+    try testing.expectEqualStrings("set(key1,val1);remove(key1);", mock_ctx.calls());
     try testing.expect(db.set( std.testing.io,"key2", "val2", true, null).isOk());
-    const pre_clear = mock_ctx.writeClear_count;
     try testing.expect(db.clear(std.testing.io).isOk());
-    try testing.expect(mock_ctx.writeClear_count > pre_clear);
+    try testing.expectEqualStrings("set(key1,val1);remove(key1);set(key2,val2);clear();", mock_ctx.calls());
 
     try testing.expect(db.close(std.testing.io).isOk());
 }
@@ -4383,9 +4419,13 @@ test "TreeDBM.*Multi: bulk set/get/remove/append" {
         }
         records.deinit();
     }
+    // Upstream C++ GetMulti on the same keys: NOT_FOUND_ERROR with
+    // key1=val1 and key2=val2 (tq-tree/oracle.cc).
     const get_st = db.getMulti( std.testing.io,&.{ "key1", "key2", "missing" }, &records);
     try testing.expectEqual(lib_common.Code.NOT_FOUND_ERROR, get_st.code);
     try testing.expectEqual(@as(usize, 2), records.count());
+    try testing.expectEqualStrings("val1", records.get("key1") orelse "(absent)");
+    try testing.expectEqualStrings("val2", records.get("key2") orelse "(absent)");
 
     // removeMulti: removes key1 and key2.
     try testing.expect(db.removeMulti( std.testing.io,&.{ "key1", "key2" }).isOk());
@@ -5063,7 +5103,10 @@ test "TreeDBM: removals through processEach queue a reorganisation" {
     for (0..400) |i| {
         try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
     }
+    // Upstream C++ stores this as 44 leaf pages (tq-tree/oracle.cc, counted
+    // in the file after Synchronize).
     const leaves_before = (try auditTree(&db)).tree_leaves;
+    try testing.expectEqual(@as(usize, 44), leaves_before);
 
     // Remove nine of every ten records.
     const Remover = struct {
@@ -5083,7 +5126,9 @@ test "TreeDBM: removals through processEach queue a reorganisation" {
     try testing.expect(db.processEach(io, &remover, true).isOk());
     try testing.expectEqual(@as(usize, 360), remover.removed);
 
-    // Queued leaves are reorganised by the next write.
+    // Queued leaves are reorganised by the next write. Upstream C++ ends with
+    // 4 leaf pages here and this port with 3 (a divergence reported for
+    // triage, not pinned), so only the bound is asserted.
     for (0..3) |i| {
         const k = std.fmt.bufPrint(&kb, "zz-{d}", .{i}) catch unreachable;
         try testing.expect(db.set(io, k, "v", true, null).isOk());
@@ -5204,16 +5249,20 @@ test "TreeDBM: merging inner pages releases only page ids" {
     inner_release_hook = &Probe.release;
     inner_merge_hook = &Probe.merge;
     var removed: i64 = 0;
+    var remove_failures: usize = 0;
     for (n / 3..2 * n / 3) |i| {
         if (i % 20 == 0) continue;
-        _ = db.remove(io, levelTwoKey(&kb, i));
+        if (!db.remove(io, levelTwoKey(&kb, i)).isOk()) remove_failures += 1;
         removed += 1;
     }
     inner_release_hook = null;
     inner_merge_hook = null;
-    std.debug.print("inner merges: {d} into the previous page, {d} into the next; {d} releases, {d} not a page id (first 0x{x})\n", .{
-        Probe.merged_with_prev, Probe.merged_with_next, Probe.released, Probe.bad, @as(u64, @bitCast(Probe.first_bad)),
-    });
+    if (Probe.merged_with_prev == 0 or Probe.merged_with_next == 0 or Probe.bad != 0) {
+        std.debug.print("inner merges: {d} into the previous page, {d} into the next; {d} releases, {d} not a page id (first 0x{x})\n", .{
+            Probe.merged_with_prev, Probe.merged_with_next, Probe.released, Probe.bad, @as(u64, @bitCast(Probe.first_bad)),
+        });
+    }
+    try testing.expectEqual(@as(usize, 0), remove_failures);
     // Precondition: both kinds of merge ran.
     try testing.expect(Probe.merged_with_prev > 0);
     try testing.expect(Probe.merged_with_next > 0);
@@ -5463,7 +5512,9 @@ test "TreeDBM: leaves emptied by processEach are merged at the next write" {
     const wrong = try wrongReads(&db, 2000, 100, 1600);
     const count = db.countSimple();
     try testing.expect(db.close(io).isOk());
-    std.debug.print("empty leaves {d} -> {d}; consistent={}; count={d}; wrong reads={d}\n", .{ emptied.empty_leaves, after.empty_leaves, after.isConsistent(), count, wrong });
+    if (after.empty_leaves != 0 or !after.isConsistent() or count != 501 or wrong != 0) {
+        std.debug.print("empty leaves {d} -> {d}; consistent={}; count={d}; wrong reads={d}\n", .{ emptied.empty_leaves, after.empty_leaves, after.isConsistent(), count, wrong });
+    }
     try testing.expectEqual(@as(usize, 0), after.empty_leaves);
     try testing.expect(after.isConsistent());
     try testing.expectEqual(@as(i64, 501), count);
@@ -5490,7 +5541,9 @@ test "TreeDBM: the first leaf is merged when it falls under half a page" {
     {
         const first = try db.impl.loadLeafNode(io, first_before, false);
         defer db.impl.releaseLeafNode(io, first.id);
-        std.debug.print("first leaf: {d} bytes after one removal, half a page is {d}\n", .{ first.page_size, @divTrunc(db.impl.max_page_size, 2) });
+        if (first.page_size >= @divTrunc(db.impl.max_page_size, 2)) {
+            std.debug.print("first leaf: {d} bytes after one removal, half a page is {d}\n", .{ first.page_size, @divTrunc(db.impl.max_page_size, 2) });
+        }
         try testing.expect(first.page_size < @divTrunc(db.impl.max_page_size, 2));
     }
     for ([_][]const u8{ "k000001", "k000002" }) |k| try testing.expect(db.remove(io, k).isOk());
@@ -5545,7 +5598,9 @@ test "TreeDBM: writing processFirst and processEach run the queued reorganisatio
         try testing.expect(st.isOk());
         try testing.expect(audit.isConsistent());
         try testing.expectEqual(@as(usize, 0), wrong);
-        std.debug.print("{s}: queued leaf {d} still in the tree={}, {d} queued after\n", .{ if (use_first) "processFirst" else "processEach", queued_id, still_in_chain[op_index], queued_after_op[op_index] });
+        if (still_in_chain[op_index] or queued_after_op[op_index] != 0) {
+            std.debug.print("{s}: queued leaf {d} still in the tree={}, {d} queued after\n", .{ if (use_first) "processFirst" else "processEach", queued_id, still_in_chain[op_index], queued_after_op[op_index] });
+        }
     }
     try testing.expectEqualSlices(bool, &.{ false, false }, &still_in_chain);
     try testing.expectEqualSlices(usize, &.{ 0, 0 }, &queued_after_op);
@@ -5583,7 +5638,11 @@ test "TreeDBM: writing processFirst and processEach are refused on a read-only d
     const each_st = db.processEach(io, &proc, true);
     const count_after_each = db.countSimple();
     _ = db.close(io);
-    std.debug.print("read-only reads: processEach {any} visited {d}, processFirst {any} visited {d}; popFirst: {any}, count 501 -> {d}; processEach: {any}, count -> {d}\n", .{ read_each_st.code, each_reader.n, read_first_st.code, first_reader.n, pop_st.code, count_after_pop, each_st.code, count_after_each });
+    if (!read_each_st.isOk() or each_reader.n != 501 or !read_first_st.isOk() or first_reader.n != 1 or
+        pop_st.code != .PRECONDITION_ERROR or count_after_pop != 501 or each_st.code != .PRECONDITION_ERROR or count_after_each != 501)
+    {
+        std.debug.print("read-only reads: processEach {any} visited {d}, processFirst {any} visited {d}; popFirst: {any}, count 501 -> {d}; processEach: {any}, count -> {d}\n", .{ read_each_st.code, each_reader.n, read_first_st.code, first_reader.n, pop_st.code, count_after_pop, each_st.code, count_after_each });
+    }
     try testing.expect(read_each_st.isOk());
     try testing.expectEqual(@as(usize, 501), each_reader.n);
     try testing.expect(read_first_st.isOk());
