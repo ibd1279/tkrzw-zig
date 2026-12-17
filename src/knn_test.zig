@@ -70,6 +70,54 @@ test "KNN backend matrix: 6 backends x 3 metrics x {k=1, k=5, k=N} matches scala
     }
 }
 
+test "KNN scores and the test oracle match hand-computed values" {
+    // The matrix compares searchSimilar with util.oracleScore, which uses
+    // the same formulas (including the cosine split at dot >= 0), so a
+    // formula wrong in both passes it. These scores are worked out by hand
+    // for query [3, 4]: "near" = [4, 3], "opposite" = [-3, -4].
+    const testing = std.testing;
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+
+    var db = try util.openBackend(.tiny, tmp_path, "hand", true, io, alloc);
+    defer db.deinit(io);
+    const near = [_]f32{ 4, 3 };
+    const opposite = [_]f32{ -3, -4 };
+    const query = [_]f32{ 3, 4 };
+    for ([_][]const u8{ "near", "opposite" }, [_][]const f32{ &near, &opposite }) |key, vec| {
+        const bytes = try tkrzw.encodeF32(alloc, vec);
+        defer alloc.free(bytes);
+        try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, key, bytes, true).code);
+    }
+
+    const Case = struct { metric: tkrzw.VectorMetric, near: f64, opposite: f64 };
+    const cases = [_]Case{
+        // 12 + 12 = 24; -9 - 16 = -25.
+        .{ .metric = .dot, .near = 24.0, .opposite = -25.0 },
+        // -sqrt(1 + 1); -sqrt(36 + 64) = -10.
+        .{ .metric = .l2, .near = -std.math.sqrt2, .opposite = -10.0 },
+        // -(1 - 24/25); -(1 - (-1)) = -2.
+        .{ .metric = .cosine, .near = -0.04, .opposite = -2.0 },
+    };
+    for (cases) |c| {
+        var res = try tkrzw.searchSimilar(&db, io, alloc, &query, 2, c.metric, .{ .strict = true });
+        defer res.deinit(alloc);
+        try testing.expectEqual(@as(usize, 2), res.hits.len);
+        try testing.expectEqualStrings("near", res.hits[0].key);
+        try testing.expectApproxEqAbs(c.near, res.hits[0].score, 1e-15);
+        try testing.expectEqualStrings("opposite", res.hits[1].key);
+        try testing.expectApproxEqAbs(c.opposite, res.hits[1].score, 1e-15);
+
+        try testing.expectApproxEqAbs(c.near, util.oracleScore(c.metric, &query, &near), 1e-15);
+        try testing.expectApproxEqAbs(c.opposite, util.oracleScore(c.metric, &query, &opposite), 1e-15);
+    }
+}
+
 test "KNN file-backed durability: write, close, reopen read-only, search & exact lookup" {
     const testing = std.testing;
     const io = testing.io;
