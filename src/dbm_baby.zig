@@ -4514,10 +4514,14 @@ test "BabyDBM: iterator moves take the locks on an unopened database" {
             if (free) unlocked += 1;
         }
     };
-    const Move = enum { first, last, next, previous, jump };
-    var reads: [5]usize = @splat(0);
-    var unlocked: [5]usize = @splat(0);
-    inline for (@typeInfo(Move).@"enum".field_values, 0..) |value, i| {
+    const Move = enum { first, last, next, previous, jump, jump_lower, jump_upper };
+    // One line per move: whether it read a leaf at all, and how many of its
+    // leaf reads found the database lock or the leaf lock free.
+    var report: std.ArrayList(u8) = .empty;
+    defer report.deinit(alloc);
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(alloc);
+    inline for (@typeInfo(Move).@"enum".field_values) |value| {
         const move: Move = @enumFromInt(value);
         try std.testing.expect(cur.jump(io, "c").isOk());
         Probe.reads = 0;
@@ -4529,18 +4533,15 @@ test "BabyDBM: iterator moves take the locks on an unopened database" {
             .next => cur.next(io),
             .previous => cur.previous(io),
             .jump => cur.jump(io, "c"),
+            .jump_lower => cur.jumpLower(io, "c", false),
+            .jump_upper => cur.jumpUpper(io, "c", false),
         };
         leaf_read_hook = null;
         try std.testing.expect(st.isOk());
-        reads[i] = Probe.reads;
-        unlocked[i] = Probe.unlocked;
+        try report.print(alloc, "{s}: reads a leaf: {}, reads without both locks: {d}\n", .{ @tagName(move), Probe.reads > 0, Probe.unlocked });
+        try want.print(alloc, "{s}: reads a leaf: true, reads without both locks: 0\n", .{@tagName(move)});
     }
-    for (std.enums.values(Move), 0..) |move, i| {
-        if (reads[i] == 0 or unlocked[i] != 0) std.debug.print("{s}: {d} leaf reads, {d} without both locks\n", .{ @tagName(move), reads[i], unlocked[i] });
-    }
-    for (reads) |r| try std.testing.expect(r > 0);
-    const none: [5]usize = @splat(0);
-    try std.testing.expectEqualSlices(usize, &none, &unlocked);
+    try std.testing.expectEqualStrings(want.items, report.items);
 }
 
 test "BabyDBM: Cursor.get reads the iterator's leaf only once it holds the lock" {
