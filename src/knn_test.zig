@@ -4,7 +4,7 @@
 //! - Mixed corpus skip+count and per-backend strict error codes
 //! - Exact-match lookup (findByVector) across all 6 backends
 //! - Backend edge cases: shrinking overwrites, batch ordering & tombstones,
-//!   concurrent scans/writers, legacy 8db376c HashDBM files, TreeDBM backing
+//!   concurrent SkipDBM writers, legacy 8db376c HashDBM files, TreeDBM backing
 //!   read failures, and truncated/overflowing TreeDBM page payloads
 //! - Numerical precision: dot cancellation and near-parallel cosine ranking
 //! - 10k x 64-dim scale smoke test and README example verification
@@ -461,78 +461,6 @@ test "SkipDBM preserves write order for overwrites and tombstones within and acr
         try testing.expectEqual(@as(usize, 1), decoded.len);
         try testing.expectEqual(@as(f32, 12.0), decoded[0]);
         _ = sdb.close(io);
-    }
-}
-
-test "TinyDBM read-only KNN and exact lookup are race-free with concurrent writers" {
-    const testing = std.testing;
-    const io = testing.io;
-    const alloc = testing.allocator;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
-    defer alloc.free(tmp_path);
-
-    var db = try util.openBackend(.tiny, tmp_path, "race", true, io, alloc);
-    defer db.deinit(io);
-
-    const v_a = try tkrzw.encodeF32(alloc, &[_]f32{ 1.0, 0.0, 0.0, 0.0 });
-    defer alloc.free(v_a);
-    const v_b = try tkrzw.encodeF32(alloc, &[_]f32{ 0.0, 1.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.5 });
-    defer alloc.free(v_b);
-
-    // Seed keys across buckets.
-    var kbuf: [16]u8 = undefined;
-    for (0..32) |i| {
-        const k = std.fmt.bufPrint(&kbuf, "k_{d:0>3}", .{i}) catch unreachable;
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, k, v_a, true).code);
-    }
-
-    const Shared = struct {
-        db: *tkrzw.PolyDBM,
-        io: std.Io,
-        v_a: []const u8,
-        v_b: []const u8,
-        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    };
-    var shared = Shared{
-        .db = &db,
-        .io = io,
-        .v_a = v_a,
-        .v_b = v_b,
-    };
-
-    const writer = try std.Thread.spawn(.{}, struct {
-        fn run(ctx: *Shared) void {
-            var buf: [16]u8 = undefined;
-            var iter: usize = 0;
-            while (!ctx.stop.load(.acquire)) : (iter += 1) {
-                const idx = iter % 32;
-                const k = std.fmt.bufPrint(&buf, "k_{d:0>3}", .{idx}) catch unreachable;
-                // Alternate varying-size overwrites (forces blob realloc/free) and removes.
-                if (iter % 3 == 0) {
-                    _ = ctx.db.remove(ctx.io, k);
-                } else if (iter % 3 == 1) {
-                    _ = ctx.db.set(ctx.io, k, ctx.v_b, true);
-                } else {
-                    _ = ctx.db.set(ctx.io, k, ctx.v_a, true);
-                }
-            }
-        }
-    }.run, .{&shared});
-    defer {
-        shared.stop.store(true, .release);
-        writer.join();
-    }
-
-    const query = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
-    for (0..150) |_| {
-        var knn = try tkrzw.searchSimilar(&db, io, alloc, &query, 5, .cosine, .{});
-        knn.deinit(alloc);
-
-        var exact = try tkrzw.findByVector(&db, io, alloc, &query);
-        exact.deinit(alloc);
     }
 }
 

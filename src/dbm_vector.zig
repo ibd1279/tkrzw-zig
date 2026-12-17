@@ -314,6 +314,17 @@ fn statusToPolyError(status: Status) PolyError {
     };
 }
 
+/// Test hook, null outside tests. The searchSimilar and findByVector
+/// processors call it for every record the backend hands them, before they
+/// read the value, so a test can check which backend locks the scan holds.
+var record_visit_hook: ?*const fn () void = null;
+
+fn atRecordVisit() void {
+    if (builtin.is_test) {
+        if (record_visit_hook) |hook| hook();
+    }
+}
+
 /// Performs an exact brute-force k-nearest-neighbor scan across all records in
 /// `poly` using `PolyDBM.processEach` (read-only).
 ///
@@ -350,6 +361,7 @@ pub fn searchSimilar(
         first_error: ?PolyError = null,
 
         pub fn processFull(self: *@This(), key: []const u8, value: []const u8) RecordAction {
+            atRecordVisit();
             if (self.first_error != null) return .noop;
             self.scanned += 1;
 
@@ -459,6 +471,7 @@ pub fn findByVectorBytes(
         }
 
         pub fn processFull(self: *@This(), key: []const u8, value: []const u8) RecordAction {
+            atRecordVisit();
             if (self.oom) return .noop;
             self.scanned += 1;
             if (std.mem.eql(u8, value, self.target_bytes)) {
@@ -894,4 +907,98 @@ test "findByVector finds unique key, duplicate keys sorted, and empty on no matc
     try testing.expectError(PolyError.InvalidArgument, findByVector(&db, io, alloc, &[_]f32{}));
     try testing.expectError(PolyError.InvalidArgument, findByVector(&db, io, alloc, &[_]f32{std.math.nan(f32)}));
     try testing.expectError(PolyError.InvalidArgument, findByVectorBytes(&db, io, alloc, "bad"));
+}
+
+/// Probes, from inside a KNN or exact-lookup scan, the locks a writer of the
+/// scanned backend would need. A held lock refuses tryLock; a shared one
+/// still grants tryLockShared.
+const ScanLockProbe = struct {
+    var poly: ?*PolyDBM = null;
+    var visits: usize = 0;
+    /// Visits where a lock a writer needs was free.
+    var free: usize = 0;
+    /// Visits where a lock was held exclusively (a read-only scan must share).
+    var exclusive: usize = 0;
+
+    fn reset(p: *PolyDBM) void {
+        poly = p;
+        visits = 0;
+        free = 0;
+        exclusive = 0;
+    }
+
+    fn probeRw(lock: *std.Io.RwLock) void {
+        const io = std.testing.io;
+        if (lock.tryLock(io)) {
+            lock.unlock(io);
+            free += 1;
+        } else if (lock.tryLockShared(io)) {
+            lock.unlockShared(io);
+        } else exclusive += 1;
+    }
+
+    fn check() void {
+        visits += 1;
+        switch (poly.?.backend) {
+            .tiny => |*t| {
+                probeRw(&t.impl.mutex);
+                // Every record slot: set() locks the record's slot exclusively.
+                for (t.impl.record_mutex.slots) |*s| {
+                    if (s.tryLock()) {
+                        s.unlock();
+                        free += 1;
+                    } else if (s.tryLockShared()) {
+                        s.unlockShared();
+                    } else exclusive += 1;
+                }
+            },
+            .skip => |*s| probeRw(&s.impl.mutex),
+            else => unreachable,
+        }
+    }
+};
+
+test "searchSimilar and findByVector read TinyDBM and SkipDBM records under shared locks" {
+    // Replaces two stress tests in knn_test.zig (scans racing writer
+    // threads on TinyDBM and SkipDBM) whose red depended on the
+    // interleaving. Here the scan under test holds the locks and the hook
+    // checks them from the same thread on every record.
+    const testing = std.testing;
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+
+    const v = try vector_util.encodeF32(alloc, &[_]f32{ 1.0, 0.0 });
+    defer alloc.free(v);
+
+    inline for (.{ "scan.tkmt", "scan.tks" }) |name| {
+        const db_path = try std.fmt.allocPrint(alloc, "{s}/" ++ name, .{tmp_path});
+        defer alloc.free(db_path);
+        var db = try PolyDBM.open(db_path, .{ .writable = true }, io, alloc);
+        defer db.deinit(io);
+        try testing.expectEqual(Code.SUCCESS, db.set(io, "a", v, true).code);
+        try testing.expectEqual(Code.SUCCESS, db.set(io, "b", v, true).code);
+        try testing.expectEqual(Code.SUCCESS, db.set(io, "c", v, true).code);
+        try testing.expectEqual(Code.SUCCESS, db.synchronize(io, false).code);
+
+        ScanLockProbe.reset(&db);
+        record_visit_hook = ScanLockProbe.check;
+        defer record_visit_hook = null;
+
+        var res = try searchSimilar(&db, io, alloc, &[_]f32{ 1.0, 0.0 }, 5, .dot, .{});
+        defer res.deinit(alloc);
+        var exact = try findByVector(&db, io, alloc, &[_]f32{ 1.0, 0.0 });
+        defer exact.deinit(alloc);
+        record_visit_hook = null;
+
+        try testing.expectEqual(@as(usize, 3), res.hits.len);
+        try testing.expectEqual(@as(usize, 3), exact.keys.len);
+        try testing.expectEqual(@as(usize, 6), ScanLockProbe.visits);
+        try testing.expectEqual(@as(usize, 0), ScanLockProbe.free);
+        try testing.expectEqual(@as(usize, 0), ScanLockProbe.exclusive);
+    }
 }
