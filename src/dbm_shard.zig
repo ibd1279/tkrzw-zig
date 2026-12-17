@@ -2151,36 +2151,45 @@ test "ShardDBM synchronize calls all shards" {
     try std.testing.expect(db.close(io).isOk());
 }
 
-test "ShardDBM rebuild calls all shards" {
-    const testing = std.testing;
+test "ShardDBM rebuild compacts every shard" {
+    // One removed record per shard leaves dead space in both files; rebuild
+    // must compact each one. Upstream C++ with the same keys, values and 16
+    // buckets gives 4256 bytes per shard file before and 4176 after, with 2
+    // records left (scratch/tq-tiny-shard-poly/oracle.cc). 16 buckets because HashDBM
+    // rebuild costs O(num_buckets) per shard (#17): the default took 2.5-9 s.
     const io = std.testing.io;
-    const allocator = testing.allocator;
-
+    const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path_len = try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf);
-    const tmp_path = path_buf[0..tmp_path_len];
-
-    const base_path = try std.fmt.allocPrint(allocator, "{s}/rebuild.tkh", .{tmp_path});
+    const base_path = try shardTestPath(allocator, io, tmp, "rebuild.tkh");
     defer allocator.free(base_path);
 
     const db = try ShardDBM.init(allocator);
     defer db.deinit(io);
+    try std.testing.expect(db.open(allocator, io, base_path, 2, true, .{ .num_buckets = 16 }).isOk());
 
-    const s = db.open(allocator, io, base_path, 2, true, .{});
-    try testing.expect(s.isOk());
+    const big = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    for (two_shard_keys, two_shard_index) |k, idx| {
+        try std.testing.expectEqual(idx, db.getShardIndex(k));
+        try std.testing.expect(db.set(io, k, big, false).isOk());
+    }
+    try std.testing.expect(db.remove(io, "key1").isOk());
+    try std.testing.expect(db.remove(io, "b").isOk());
 
-    // Add some data
-    try testing.expect(db.set(std.testing.io, "key1", "value1", false).isOk());
+    for (db.shards) |*sh| try std.testing.expectEqual(@as(i64, 4256), sh.getFileSize());
 
-    // Rebuild should succeed
-    const rebuild_status = db.rebuild(io);
-    try testing.expect(rebuild_status.isOk());
+    try std.testing.expect(db.rebuild(io).isOk());
 
-    const cs = db.close(std.testing.io);
-    try testing.expect(cs.isOk());
+    for (db.shards) |*sh| try std.testing.expectEqual(@as(i64, 4176), sh.getFileSize());
+    try std.testing.expectEqual(@as(i64, 2), db.count(io));
+    for ([_][]const u8{ "a", "c" }) |k| {
+        const got = try db.get(allocator, io, k);
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(big, got);
+    }
+    try std.testing.expectError(PolyError.NotFound, db.get(allocator, io, "key1"));
+    try std.testing.expectError(PolyError.NotFound, db.get(allocator, io, "b"));
+    try std.testing.expect(db.close(io).isOk());
 }
 
 // ---------------------------------------------------------------------------
