@@ -16,6 +16,60 @@ fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
     return buf[0..slice.len :0];
 }
 
+
+/// A database opened through the C API in a fresh std.testing.tmpDir, with
+/// the library initialised for its lifetime. Tests end with `try close()`,
+/// which checks tkrzw_close's status; `deinit` (deferred) releases the
+/// directory and the library, closing first if a test failed early.
+const TestDb = struct {
+    tmp: std.testing.TmpDir,
+    db: ?*anyopaque,
+
+    /// `name` is the file name; its extension picks the backend. BabyDBM
+    /// (.tkmb) by default: in memory, ordered, and without TinyDBM's
+    /// ~10^6-bucket array to allocate per test.
+    fn open(name: []const u8) !TestDb {
+        try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_init());
+        errdefer c_api.tkrzw_deinit();
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+        var db_path_buf: [std.fs.max_path_bytes + 32]u8 = undefined;
+        const db_path = try bufPrintZ(&db_path_buf, "{s}/{s}", .{ path_buf[0..dir_len], name });
+        const opts = c_api.TkrzwOpenOptions{};
+        const db = c_api.tkrzw_open(db_path.ptr, &opts);
+        try std.testing.expect(db != null);
+        return .{ .tmp = tmp, .db = db };
+    }
+
+    fn close(self: *TestDb) !void {
+        const db = self.db;
+        self.db = null;
+        try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_close(db));
+    }
+
+    fn deinit(self: *TestDb) void {
+        if (self.db != null) _ = c_api.tkrzw_close(self.db);
+        self.tmp.cleanup();
+        c_api.tkrzw_deinit();
+    }
+
+    fn set(self: *TestDb, key: []const u8, value: []const u8) !void {
+        try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_set(self.db, key.ptr, key.len, value.ptr, value.len, true));
+    }
+
+    /// Expects `key` to be present with `want`.
+    fn expectValue(self: *TestDb, key: []const u8, want: []const u8) !void {
+        var out: [*c]u8 = null;
+        var out_len: usize = 0;
+        try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_get(self.db, key.ptr, key.len, &out, &out_len));
+        try std.testing.expect(out != null);
+        defer std.heap.c_allocator.free(out[0..out_len]);
+        try std.testing.expectEqualStrings(want, out[0..out_len]);
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
@@ -51,40 +105,13 @@ test "tkrzw_status_name" {
 // ---------------------------------------------------------------------------
 
 test "open, set, get, close round-trip" {
-    _ = c_api.tkrzw_init();
-    defer c_api.tkrzw_deinit();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    // Resolve the absolute path of the tmp directory.
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
-    const dir_path = path_buf[0..dir_len];
-
-    // Build a null-terminated database path inside the tmp directory.
-    var db_path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    const db_path = try bufPrintZ(&db_path_buf, "{s}/test.tkmt", .{dir_path});
-
-    const opts = c_api.TkrzwOpenOptions{};
-    const db = c_api.tkrzw_open(db_path.ptr, &opts);
-    try std.testing.expect(db != null);
-    defer _ = c_api.tkrzw_close(db);
-
-    // set
-    const key = "hello";
-    const val = "world";
-    const set_rc = c_api.tkrzw_set(db, key.ptr, key.len, val.ptr, val.len, true);
-    try std.testing.expectEqual(@as(i32, 0), set_rc);
-
-    // get — caller owns the returned buffer; free it with c_allocator.
-    var value_out: [*c]u8 = null;
-    var value_len: usize = 0;
-    const get_rc = c_api.tkrzw_get(db, key.ptr, key.len, &value_out, &value_len);
-    try std.testing.expectEqual(@as(i32, 0), get_rc);
-    try std.testing.expect(value_out != null);
-    defer std.heap.c_allocator.free(value_out[0..value_len]);
-    try std.testing.expectEqualStrings("world", value_out[0..value_len]);
+    // TinyDBM here, so one test still goes through the C API's default
+    // hash backend.
+    var db = try TestDb.open("test.tkmt");
+    defer db.deinit();
+    try db.set("hello", "world");
+    try db.expectValue("hello", "world");
+    try db.close();
 }
 
 // ---------------------------------------------------------------------------
@@ -92,30 +119,16 @@ test "open, set, get, close round-trip" {
 // ---------------------------------------------------------------------------
 
 test "get miss returns NOT_FOUND_ERROR and null out" {
-    _ = c_api.tkrzw_init();
-    defer c_api.tkrzw_deinit();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
-    const dir_path = path_buf[0..dir_len];
-
-    var db_path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    const db_path = try bufPrintZ(&db_path_buf, "{s}/miss.tkmt", .{dir_path});
-
-    const opts = c_api.TkrzwOpenOptions{};
-    const db = c_api.tkrzw_open(db_path.ptr, &opts);
-    try std.testing.expect(db != null);
-    defer _ = c_api.tkrzw_close(db);
+    var db = try TestDb.open("miss.tkmb");
+    defer db.deinit();
 
     var value_out: [*c]u8 = null;
     var value_len: usize = 0;
     const missing_key = "missing";
-    const rc = c_api.tkrzw_get(db, missing_key.ptr, missing_key.len, &value_out, &value_len);
+    const rc = c_api.tkrzw_get(db.db, missing_key.ptr, missing_key.len, &value_out, &value_len);
     try std.testing.expectEqual(@as(i32, 7), rc); // NOT_FOUND_ERROR
     try std.testing.expect(value_out == null);
+    try db.close();
 }
 
 // ---------------------------------------------------------------------------
@@ -123,30 +136,16 @@ test "get miss returns NOT_FOUND_ERROR and null out" {
 // ---------------------------------------------------------------------------
 
 test "set overwrite=false returns DUPLICATION_ERROR" {
-    _ = c_api.tkrzw_init();
-    defer c_api.tkrzw_deinit();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
-    const dir_path = path_buf[0..dir_len];
-
-    var db_path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    const db_path = try bufPrintZ(&db_path_buf, "{s}/dup.tkmt", .{dir_path});
-
-    const opts = c_api.TkrzwOpenOptions{};
-    const db = c_api.tkrzw_open(db_path.ptr, &opts);
-    try std.testing.expect(db != null);
-    defer _ = c_api.tkrzw_close(db);
+    var db = try TestDb.open("dup.tkmb");
+    defer db.deinit();
 
     const k = "k";
-    const v1 = "v1";
     const v2 = "v2";
-    _ = c_api.tkrzw_set(db, k.ptr, k.len, v1.ptr, v1.len, true);
-    const rc = c_api.tkrzw_set(db, k.ptr, k.len, v2.ptr, v2.len, false);
+    try db.set(k, "v1");
+    const rc = c_api.tkrzw_set(db.db, k.ptr, k.len, v2.ptr, v2.len, false);
     try std.testing.expectEqual(@as(i32, 10), rc); // DUPLICATION_ERROR
+    try db.expectValue(k, "v1");
+    try db.close();
 }
 
 // ---------------------------------------------------------------------------
@@ -243,102 +242,47 @@ fn removeCallback(
 }
 
 test "tkrzw_process_each with no-op callback visits every record" {
-    _ = c_api.tkrzw_init();
-    defer c_api.tkrzw_deinit();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
-    const dir_path = path_buf[0..dir_len];
-
-    var db_path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    const db_path = try bufPrintZ(&db_path_buf, "{s}/proc_each.tkmt", .{dir_path});
-
-    const opts = c_api.TkrzwOpenOptions{};
-    const db = c_api.tkrzw_open(db_path.ptr, &opts);
-    try std.testing.expect(db != null);
-    defer _ = c_api.tkrzw_close(db);
-
-    const k1 = "a";
-    const v1 = "1";
-    const k2 = "b";
-    const v2 = "2";
-    _ = c_api.tkrzw_set(db, k1.ptr, k1.len, v1.ptr, v1.len, true);
-    _ = c_api.tkrzw_set(db, k2.ptr, k2.len, v2.ptr, v2.len, true);
+    var db = try TestDb.open("proc_each.tkmb");
+    defer db.deinit();
+    try db.set("a", "1");
+    try db.set("b", "2");
 
     var state = ProcessCounter{};
-    const rc = c_api.tkrzw_process_each(db, noopCountingCallback, &state, false);
+    const rc = c_api.tkrzw_process_each(db.db, noopCountingCallback, &state, false);
     try std.testing.expectEqual(@as(i32, 0), rc);
     // Must be called exactly once per real record — no boundary sentinels.
     try std.testing.expectEqual(@as(usize, 2), state.calls);
+    try db.close();
 }
 
 test "tkrzw_process SET writes new value" {
-    _ = c_api.tkrzw_init();
-    defer c_api.tkrzw_deinit();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
-    const dir_path = path_buf[0..dir_len];
-
-    var db_path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    const db_path = try bufPrintZ(&db_path_buf, "{s}/proc_set.tkmt", .{dir_path});
-
-    const opts = c_api.TkrzwOpenOptions{};
-    const db = c_api.tkrzw_open(db_path.ptr, &opts);
-    try std.testing.expect(db != null);
-    defer _ = c_api.tkrzw_close(db);
+    var db = try TestDb.open("proc_set.tkmb");
+    defer db.deinit();
 
     const k = "key";
-    const v0 = "old";
-    _ = c_api.tkrzw_set(db, k.ptr, k.len, v0.ptr, v0.len, true);
-
+    try db.set(k, "old");
     const new_val: []const u8 = "new";
-    const rc = c_api.tkrzw_process(db, k.ptr, k.len, setValueCallback, @ptrCast(@constCast(&new_val)), true);
+    const rc = c_api.tkrzw_process(db.db, k.ptr, k.len, setValueCallback, @ptrCast(@constCast(&new_val)), true);
     try std.testing.expectEqual(@as(i32, 0), rc);
-
-    var out: [*c]u8 = null;
-    var out_len: usize = 0;
-    _ = c_api.tkrzw_get(db, k.ptr, k.len, &out, &out_len);
-    defer std.heap.c_allocator.free(out[0..out_len]);
-    try std.testing.expectEqualStrings("new", out[0..out_len]);
+    try db.expectValue(k, "new");
+    try db.close();
 }
 
 test "tkrzw_process REMOVE deletes the record" {
-    _ = c_api.tkrzw_init();
-    defer c_api.tkrzw_deinit();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
-    const dir_path = path_buf[0..dir_len];
-
-    var db_path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    const db_path = try bufPrintZ(&db_path_buf, "{s}/proc_rm.tkmt", .{dir_path});
-
-    const opts = c_api.TkrzwOpenOptions{};
-    const db = c_api.tkrzw_open(db_path.ptr, &opts);
-    try std.testing.expect(db != null);
-    defer _ = c_api.tkrzw_close(db);
+    var db = try TestDb.open("proc_rm.tkmb");
+    defer db.deinit();
 
     const k = "key";
-    const v = "val";
-    _ = c_api.tkrzw_set(db, k.ptr, k.len, v.ptr, v.len, true);
-
-    const rc = c_api.tkrzw_process(db, k.ptr, k.len, removeCallback, null, true);
+    try db.set(k, "val");
+    try db.expectValue(k, "val"); // precondition: there is something to remove
+    const rc = c_api.tkrzw_process(db.db, k.ptr, k.len, removeCallback, null, true);
     try std.testing.expectEqual(@as(i32, 0), rc);
 
     var out: [*c]u8 = null;
     var out_len: usize = 0;
-    const get_rc = c_api.tkrzw_get(db, k.ptr, k.len, &out, &out_len);
+    const get_rc = c_api.tkrzw_get(db.db, k.ptr, k.len, &out, &out_len);
     try std.testing.expectEqual(@as(i32, 7), get_rc); // NOT_FOUND_ERROR
+    try db.close();
 }
 
 // ---------------------------------------------------------------------------
@@ -412,7 +356,7 @@ test "cursor iteration round-trip" {
         .{ "gamma", "3" },
     };
     for (pairs) |p| {
-        _ = c_api.tkrzw_set(db, p[0].ptr, p[0].len, p[1].ptr, p[1].len, true);
+        try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_set(db, p[0].ptr, p[0].len, p[1].ptr, p[1].len, true));
     }
 
     const cur = c_api.tkrzw_cursor_make(db);
@@ -470,23 +414,8 @@ test "cursor iteration round-trip" {
 // ---------------------------------------------------------------------------
 
 test "compareExchange ABSENT to SET" {
-    _ = c_api.tkrzw_init();
-    defer c_api.tkrzw_deinit();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
-    const dir_path = path_buf[0..dir_len];
-
-    var db_path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    const db_path = try bufPrintZ(&db_path_buf, "{s}/cmpex.tkmt", .{dir_path});
-
-    const opts = c_api.TkrzwOpenOptions{};
-    const db = c_api.tkrzw_open(db_path.ptr, &opts);
-    try std.testing.expect(db != null);
-    defer _ = c_api.tkrzw_close(db);
+    var db = try TestDb.open("cmpex.tkmb");
+    defer db.deinit();
 
     const key = "cmpkey";
     const new_val = "newval";
@@ -494,7 +423,7 @@ test "compareExchange ABSENT to SET" {
     var found_out: bool = true; // pre-set to true so we verify it's flipped
     // exp_mode=0 (ABSENT), des_mode=2 (SET)
     const rc = c_api.tkrzw_compare_exchange(
-        db,
+        db.db,
         key.ptr, key.len,
         0,    // TKRZW_EXPECTED_ABSENT
         null, 0,
@@ -505,14 +434,8 @@ test "compareExchange ABSENT to SET" {
     );
     try std.testing.expectEqual(@as(i32, 0), rc); // SUCCESS
     try std.testing.expectEqual(false, found_out); // key was absent
-
-    // Verify the record was actually written.
-    var value_out: [*c]u8 = null;
-    var value_len: usize = 0;
-    const get_rc = c_api.tkrzw_get(db, key.ptr, key.len, &value_out, &value_len);
-    try std.testing.expectEqual(@as(i32, 0), get_rc);
-    defer std.heap.c_allocator.free(value_out[0..value_len]);
-    try std.testing.expectEqualStrings("newval", value_out[0..value_len]);
+    try db.expectValue(key, "newval");
+    try db.close();
 }
 
 // ---------------------------------------------------------------------------
@@ -520,65 +443,26 @@ test "compareExchange ABSENT to SET" {
 // ---------------------------------------------------------------------------
 
 test "processEach SET writes new value" {
-    _ = c_api.tkrzw_init();
-    defer c_api.tkrzw_deinit();
+    var db = try TestDb.open("each_set.tkmb");
+    defer db.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
-    const dir_path = path_buf[0..dir_len];
-
-    var db_path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    const db_path = try bufPrintZ(&db_path_buf, "{s}/each_set.tkmt", .{dir_path});
-
-    const opts = c_api.TkrzwOpenOptions{};
-    const db = c_api.tkrzw_open(db_path.ptr, &opts);
-    try std.testing.expect(db != null);
-    defer _ = c_api.tkrzw_close(db);
-
-    // Insert the initial record.
     const k = "k";
-    const v_old = "old";
-    _ = c_api.tkrzw_set(db, k.ptr, k.len, v_old.ptr, v_old.len, true);
-
+    try db.set(k, "old");
     // Run processEach with writable=true, replacing every value with "new".
-    // Re-use the existing setValueCallback defined above.
     const new_val: []const u8 = "new";
-    const rc = c_api.tkrzw_process_each(db, setValueCallback, @ptrCast(@constCast(&new_val)), true);
+    const rc = c_api.tkrzw_process_each(db.db, setValueCallback, @ptrCast(@constCast(&new_val)), true);
     try std.testing.expectEqual(@as(i32, 0), rc);
-
-    // Verify the record was updated.
-    var value_out: [*c]u8 = null;
-    var value_len: usize = 0;
-    const get_rc = c_api.tkrzw_get(db, k.ptr, k.len, &value_out, &value_len);
-    try std.testing.expectEqual(@as(i32, 0), get_rc);
-    defer std.heap.c_allocator.free(value_out[0..value_len]);
-    try std.testing.expectEqualStrings("new", value_out[0..value_len]);
+    try db.expectValue(k, "new");
+    try db.close();
 }
 
 test "tkrzw_process with null callback returns INVALID_ARGUMENT_ERROR" {
-    _ = c_api.tkrzw_init();
-    defer c_api.tkrzw_deinit();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
-    const dir_path = path_buf[0..dir_len];
-
-    var db_path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    const db_path = try bufPrintZ(&db_path_buf, "{s}/proc_null.tkmt", .{dir_path});
-
-    const opts = c_api.TkrzwOpenOptions{};
-    const db = c_api.tkrzw_open(db_path.ptr, &opts);
-    try std.testing.expect(db != null);
-    defer _ = c_api.tkrzw_close(db);
+    var db = try TestDb.open("proc_null.tkmb");
+    defer db.deinit();
 
     const k = "k";
-    const rc = c_api.tkrzw_process(db, k.ptr, k.len, null, null, false);
+    const rc = c_api.tkrzw_process(db.db, k.ptr, k.len, null, null, false);
     // INVALID_ARGUMENT_ERROR code is non-zero; just assert it's not OK.
     try std.testing.expect(rc != 0);
+    try db.close();
 }
