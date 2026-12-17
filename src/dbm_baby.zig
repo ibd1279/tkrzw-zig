@@ -3769,6 +3769,9 @@ test "BabyDBM.compareExchange: desired remove deletes record" {
     var found: bool = undefined;
     const st = db.compareExchange(std.testing.io, "key", .{ .exact = "foo" }, .remove, &actual, &found);
     try std.testing.expect(st.isOk());
+    // Upstream C++ gives found=true, actual "foo" (scratch/tq-baby-cache/oracle.cc).
+    try std.testing.expect(found);
+    try std.testing.expectEqualSlices(u8, "foo", actual.items);
 
     actual.clearRetainingCapacity();
     const get_st = db.get(std.testing.io, "key", &actual);
@@ -3884,8 +3887,11 @@ test "BabyDBM.popFirst: returns and removes first record" {
 
     const st = db.popFirst(std.testing.io, &key, &value);
     try std.testing.expect(st.isOk());
-    try std.testing.expect(key.items.len > 0);
-    try std.testing.expect(value.items.len > 0);
+    // Upstream C++ pops key1/value1 and leaves 2 records
+    // (scratch/tq-baby-cache/oracle.cc).
+    try std.testing.expectEqualStrings("key1", key.items);
+    try std.testing.expectEqualStrings("value1", value.items);
+    try std.testing.expect(db.get(std.testing.io, "key1", null).code == .NOT_FOUND_ERROR);
 
     const count = db.countSimple();
     try std.testing.expectEqual(@as(i64, 2), count);
@@ -3924,6 +3930,8 @@ test "BabyDBM.popFirst: returns lexicographic first" {
     const st = db.popFirst(std.testing.io, &key, &value);
     try std.testing.expect(st.isOk());
     try std.testing.expectEqualSlices(u8, "apple", key.items);
+    try std.testing.expectEqualSlices(u8, "a", value.items);
+    try std.testing.expect(db.get(std.testing.io, "apple", null).code == .NOT_FOUND_ERROR);
 }
 
 test "BabyDBM.pushLast: creates record with key_out" {
@@ -3936,7 +3944,10 @@ test "BabyDBM.pushLast: creates record with key_out" {
     defer key.deinit(alloc);
     const st = db.pushLast(std.testing.io, "hello", 1.0, &key);
     try std.testing.expect(st.isOk());
-    try std.testing.expect(key.items.len > 0);
+    // The key is wtime * 10^8 as 8 big-endian bytes: upstream C++ gives
+    // StrToIntBigEndian(key) == 100000000 (scratch/tq-baby-cache/oracle.cc).
+    var want: [8]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, str_util.intToStrBigEndian(100000000, 8, &want), key.items);
 
     var val: std.ArrayList(u8) = .empty;
     defer val.deinit(alloc);
@@ -3962,9 +3973,9 @@ test "BabyDBM.pushLast: two pushes at same wtime produce sequential keys" {
     try std.testing.expectEqual(@as(usize, 8), key1.items.len);
     try std.testing.expectEqual(@as(usize, 8), key2.items.len);
 
-    const k1 = str_util.strToIntBigEndian(key1.items);
-    const k2 = str_util.strToIntBigEndian(key2.items);
-    try std.testing.expectEqual(k1 + 1, k2);
+    // Upstream C++ gives 100000000 then 100000001 (scratch/tq-baby-cache/oracle.cc).
+    try std.testing.expectEqual(@as(u64, 100000000), str_util.strToIntBigEndian(key1.items));
+    try std.testing.expectEqual(@as(u64, 100000001), str_util.strToIntBigEndian(key2.items));
 }
 
 test "BabyDBM.pushLast: pop-after-push round-trips value" {
