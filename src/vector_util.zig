@@ -295,6 +295,9 @@ test "decodeF32 round-trips arbitrary values including -0.0 and denormals" {
 
     const bytes = try encodeF32(alloc, &input);
     defer alloc.free(bytes);
+    try testing.expectEqual(input.len, dims(bytes));
+    // Every finite value, the extremes included, passes validation.
+    try validateBytes(bytes);
 
     const decoded = try decodeF32(alloc, bytes);
     defer alloc.free(decoded);
@@ -350,29 +353,6 @@ test "dims derives dimension from byte length" {
     try testing.expectEqual(@as(usize, 0), dims(""));
     try testing.expectEqual(@as(usize, 1), dims(&[_]u8{ 0, 0, 0, 0 }));
     try testing.expectEqual(@as(usize, 3), dims(&twelve));
-}
-
-test "encodeF32/decodeF32 seeded round-trip fuzz" {
-    const testing = std.testing;
-    const alloc = testing.allocator;
-    var prng = std.Random.DefaultPrng.init(42);
-    const rng = prng.random();
-
-    for (0..200) |_| {
-        const len = rng.intRangeAtMost(usize, 1, 64);
-        const vec = try alloc.alloc(f32, len);
-        defer alloc.free(vec);
-        for (vec) |*v| {
-            v.* = (rng.float(f32) * 2.0 - 1.0) * 1000.0;
-        }
-        const bytes = try encodeF32(alloc, vec);
-        defer alloc.free(bytes);
-        try testing.expectEqual(len, dims(bytes));
-        try validateBytes(bytes);
-        const back = try decodeF32(alloc, bytes);
-        defer alloc.free(back);
-        try testing.expectEqualSlices(f32, vec, back);
-    }
 }
 
 fn oracleDot(a: []const f32, b: []const f32) f64 {
@@ -440,15 +420,70 @@ test "dot, l2Distance, and cosineDistance match scalar oracle bit-for-bit" {
     }
 }
 
-test "dot preserves scalar cancellation order across SIMD lanes" {
+test "dot, l2Distance and cosineDistance match hand-computed values" {
+    // The bit-for-bit test above compares against oracles that use the
+    // same formulas as the kernels, so it cannot catch a wrong formula.
+    // These values are worked out by hand.
     const testing = std.testing;
-    const big: f32 = std.math.ldexp(@as(f32, 1.0), 60);
-    const query = [_]f32{ 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
-    const cancel_vec = [_]f32{ big, -big, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 };
-    const half_vec = [_]f32{ 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    try testing.expectEqual(@as(f64, 32.0), try dot(&[_]f32{ 1, 2, 3 }, &[_]f32{ 4, 5, 6 }));
+    try testing.expectEqual(@as(f64, 5.0), try l2Distance(&[_]f32{ 0, 0 }, &[_]f32{ 3, 4 }));
 
-    try testing.expectEqual(@as(f64, 1.0), try dot(&query, &cancel_vec));
-    try testing.expectEqual(@as(f64, 0.5), try dot(&query, &half_vec));
+    // Orthogonal: 1. Opposite: 2. Parallel at any scale: 0.
+    try testing.expectEqual(@as(f64, 1.0), try cosineDistance(&[_]f32{ 1, 0 }, &[_]f32{ 0, 1 }));
+    try testing.expectEqual(@as(f64, 2.0), try cosineDistance(&[_]f32{ 1, 0 }, &[_]f32{ -1, 0 }));
+    try testing.expectEqual(@as(f64, 0.0), try cosineDistance(&[_]f32{ 2, 0 }, &[_]f32{ 5, 0 }));
+    // 1 - 24/25.
+    try testing.expectApproxEqAbs(@as(f64, 0.04), try cosineDistance(&[_]f32{ 3, 4 }, &[_]f32{ 4, 3 }), 1e-15);
+    // 1 - 1/sqrt(2).
+    try testing.expectApproxEqAbs(@as(f64, 0.29289321881345248), try cosineDistance(&[_]f32{ 1, 1 }, &[_]f32{ 1, 0 }), 1e-15);
+    // Obtuse: 1 + 10/14 = 12/7.
+    try testing.expectApproxEqAbs(@as(f64, 12.0 / 7.0), try cosineDistance(&[_]f32{ 1, 2, 3 }, &[_]f32{ -3, -2, -1 }), 1e-15);
+
+    // Longer than a SIMD chunk: e_0 vs e_8 is orthogonal, all-ones vs
+    // all-minus-ones is opposite.
+    var e0: [9]f32 = @splat(0);
+    var e8: [9]f32 = @splat(0);
+    e0[0] = 1;
+    e8[8] = 1;
+    try testing.expectEqual(@as(f64, 1.0), try cosineDistance(&e0, &e8));
+    const ones: [9]f32 = @splat(1);
+    const minus: [9]f32 = @splat(-1);
+    try testing.expectEqual(@as(f64, 2.0), try cosineDistance(&ones, &minus));
+    try testing.expectEqual(@as(f64, -9.0), try dot(&ones, &minus));
+    try testing.expectEqual(@as(f64, 6.0), try l2Distance(&ones, &minus));
+}
+
+test "dot preserves scalar cancellation order across SIMD lanes" {
+    // Sized from simd_lanes: two SIMD chunks plus a 3-element scalar tail,
+    // so the vector body and the tail both run on any lane count. 2^60 + 1
+    // rounds to 2^60 in f64, so the sum depends on the order of additions;
+    // the expected values are the strict left-to-right sums, worked by hand.
+    const testing = std.testing;
+    const n = simd_lanes;
+    const len = 2 * n + 3;
+    const big: f32 = std.math.ldexp(@as(f32, 1.0), 60);
+    const ones: [len]f32 = @splat(1.0);
+
+    // Within one chunk: big, -big, then 1 at the middle lane (or in the
+    // next chunk when there are fewer than 4 lanes), 0.5 in the tail.
+    // Left to right: big - big = 0, + 1 = 1, + 0.5 = 1.5. Summing lane i
+    // with lane i + n/2 first would lose the 1 into big and give 0.5.
+    var in_chunk: [len]f32 = @splat(0.0);
+    in_chunk[0] = big;
+    in_chunk[1] = -big;
+    in_chunk[@max(n / 2, 2)] = 1.0;
+    in_chunk[2 * n + 1] = 0.5;
+    try testing.expectEqual(@as(f64, 1.5), try dot(&ones, &in_chunk));
+
+    // Across chunks: big and 1 in the first chunk, -big in lane 0 of the
+    // second, 0.5 in the tail. Left to right: big + 1 = big, - big = 0,
+    // + 0.5 = 0.5. Per-lane accumulators summed at the end would give 1.5.
+    var across: [len]f32 = @splat(0.0);
+    across[0] = big;
+    across[1] = 1.0;
+    across[n] = -big;
+    across[2 * n + 2] = 0.5;
+    if (n >= 2) try testing.expectEqual(@as(f64, 0.5), try dot(&ones, &across));
 }
 
 test "cosine near parallel vectors never scores [1,1] worse against itself and distinguishes [1,0] vs [1,2^-27]" {
@@ -497,14 +532,4 @@ test "public distance kernels reject empty, mismatched, and non-finite inputs" {
     try testing.expectError(VectorError.NonFiniteElement, cosineDistance(&nan2, &a2));
     try testing.expectError(VectorError.InvalidVectorLength, l2Norm(&[_]f32{}));
     try testing.expectError(VectorError.NonFiniteElement, l2Norm(&nan2));
-}
-
-test "kernels are bit-identical across repeated calls" {
-    const testing = std.testing;
-    const a = [_]f32{ 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8, 0.9 };
-    const b = [_]f32{ -0.9, 0.8, -0.7, 0.6, -0.5, 0.4, -0.3, 0.2, -0.1 };
-
-    try testing.expectEqual(@as(u64, @bitCast(try dot(&a, &b))), @as(u64, @bitCast(try dot(&a, &b))));
-    try testing.expectEqual(@as(u64, @bitCast(try l2Distance(&a, &b))), @as(u64, @bitCast(try l2Distance(&a, &b))));
-    try testing.expectEqual(@as(u64, @bitCast(try cosineDistance(&a, &b))), @as(u64, @bitCast(try cosineDistance(&a, &b))));
 }

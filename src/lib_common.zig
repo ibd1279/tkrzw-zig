@@ -101,11 +101,23 @@ pub fn signedBigEndianKeyComparator(a: []const u8, b: []const u8) std.math.Order
     return .eq;
 }
 
-/// Float big-endian key comparator: interprets keys as big-endian f64.
+fn decodeFloatBigEndian(s: []const u8) f64 {
+    if (s.len >= 8) {
+        return @bitCast(std.mem.readInt(u64, s[0..8], .big));
+    }
+    if (s.len >= 4) {
+        const f: f32 = @bitCast(std.mem.readInt(u32, s[0..4], .big));
+        return @floatCast(f);
+    }
+    return std.math.nan(f64);
+}
+
+/// Float big-endian key comparator: interprets keys as big-endian f64 (>=8 bytes),
+/// big-endian f32 (4..7 bytes), or NaN (<4 bytes), matching C++ FloatBigEndianKeyComparator.
 /// NaN is ordered below all non-NaN values; two NaN values are equal.
 pub fn floatBigEndianKeyComparator(a: []const u8, b: []const u8) std.math.Order {
-    const a_num = @as(f64, @bitCast(str_util.strToIntBigEndian(a)));
-    const b_num = @as(f64, @bitCast(str_util.strToIntBigEndian(b)));
+    const a_num = decodeFloatBigEndian(a);
+    const b_num = decodeFloatBigEndian(b);
     const a_nan = std.math.isNan(a_num);
     const b_nan = std.math.isNan(b_num);
     if (a_nan and b_nan) return .eq;
@@ -188,15 +200,8 @@ pub fn pairSignedBigEndianKeyComparator(a: []const u8, b: []const u8) std.math.O
 pub fn pairFloatBigEndianKeyComparator(a: []const u8, b: []const u8) std.math.Order {
     const pa = str_util.deserializeStrPair(a);
     const pb = str_util.deserializeStrPair(b);
-    const a_num = @as(f64, @bitCast(str_util.strToIntBigEndian(pa.first)));
-    const b_num = @as(f64, @bitCast(str_util.strToIntBigEndian(pb.first)));
-    const a_nan = std.math.isNan(a_num);
-    const b_nan = std.math.isNan(b_num);
-    if (a_nan and b_nan) return .eq;
-    if (a_nan) return .lt;
-    if (b_nan) return .gt;
-    if (a_num < b_num) return .lt;
-    if (a_num > b_num) return .gt;
+    const key_cmp = floatBigEndianKeyComparator(pa.first, pb.first);
+    if (key_cmp != .eq) return key_cmp;
     return std.mem.order(u8, pa.second, pb.second);
 }
 
@@ -377,6 +382,16 @@ test "signedBigEndianKeyComparator: width-sensitive sign extension" {
     try std.testing.expectEqual(std.math.Order.lt, signedBigEndianKeyComparator("\xFF\xFF\xFF\xFF", "\x00\x00\x00\x01"));
     // 8-byte: equal
     try std.testing.expectEqual(std.math.Order.eq, signedBigEndianKeyComparator("\x00\x00\x00\x00\x00\x00\x00\x01", "\x00\x00\x00\x00\x00\x00\x00\x01"));
+    // Upstream SignedBigEndianKeyComparator (oracle.cc) gives -1, -1, +1, -1
+    // for the four cases below.
+    // 1-byte: 0x80 (-128) < 0x7F (+127).
+    try std.testing.expectEqual(std.math.Order.lt, signedBigEndianKeyComparator("\x80", "\x7F"));
+    // 8-byte: all ones is -1, less than +1.
+    try std.testing.expectEqual(std.math.Order.lt, signedBigEndianKeyComparator("\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF", "\x00\x00\x00\x00\x00\x00\x00\x01"));
+    // 3-byte: no sign extension for widths other than 1, 2, 4.
+    try std.testing.expectEqual(std.math.Order.gt, signedBigEndianKeyComparator("\xFF\xFF\xFF", "\x00\x00\x01"));
+    // Mixed widths: each key is extended by its own width.
+    try std.testing.expectEqual(std.math.Order.lt, signedBigEndianKeyComparator("\xFF", "\x00\x01"));
 }
 
 test "floatBigEndianKeyComparator: NaN ordering" {
@@ -393,6 +408,49 @@ test "floatBigEndianKeyComparator: NaN ordering" {
     try std.testing.expectEqual(std.math.Order.lt, floatBigEndianKeyComparator(&nan_buf, &one_buf));
     // 1.0 > NaN
     try std.testing.expectEqual(std.math.Order.gt, floatBigEndianKeyComparator(&one_buf, &nan_buf));
+}
+
+/// Big-endian bytes of an f64, the 8-byte key layout of FloatBigEndian.
+fn floatKey(v: f64) [8]u8 {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, @bitCast(v), .big);
+    return buf;
+}
+
+test "floatBigEndianKeyComparator: 8-byte, 4-byte, and short keys (#18)" {
+    const inf = std.math.inf(f64);
+    const cases = [_]struct { a: f64, b: f64, want: std.math.Order }{
+        .{ .a = -2.0, .b = -1.0, .want = .lt },
+        .{ .a = -1.0, .b = 1.0, .want = .lt },
+        .{ .a = -inf, .b = -1e300, .want = .lt },
+        .{ .a = 1e300, .b = inf, .want = .lt },
+        .{ .a = 0.0, .b = -0.0, .want = .eq },
+        .{ .a = 0.5, .b = 0.25, .want = .gt },
+        .{ .a = std.math.nan(f64), .b = -inf, .want = .lt },
+    };
+    for (cases) |c| {
+        const ka = floatKey(c.a);
+        const kb = floatKey(c.b);
+        try std.testing.expectEqual(c.want, floatBigEndianKeyComparator(&ka, &kb));
+    }
+
+    // 4-byte big-endian float keys.
+    var f_neg: [4]u8 = undefined;
+    var f_pos: [4]u8 = undefined;
+    var f_nan: [4]u8 = undefined;
+    std.mem.writeInt(u32, &f_neg, @bitCast(@as(f32, -1.0)), .big);
+    std.mem.writeInt(u32, &f_pos, @bitCast(@as(f32, 1.0)), .big);
+    std.mem.writeInt(u32, &f_nan, @bitCast(std.math.nan(f32)), .big);
+    try std.testing.expectEqual(std.math.Order.lt, floatBigEndianKeyComparator(&f_neg, &f_pos));
+    try std.testing.expectEqual(std.math.Order.gt, floatBigEndianKeyComparator(&f_pos, &f_neg));
+    try std.testing.expectEqual(std.math.Order.lt, floatBigEndianKeyComparator(&f_nan, &f_neg));
+    try std.testing.expectEqual(std.math.Order.eq, floatBigEndianKeyComparator(&f_nan, &f_nan));
+
+    // Keys shorter than 4 bytes are treated as NaN (equal to each other, < non-NaN).
+    try std.testing.expectEqual(std.math.Order.eq, floatBigEndianKeyComparator("", "ab"));
+    try std.testing.expectEqual(std.math.Order.eq, floatBigEndianKeyComparator("a", "xyz"));
+    try std.testing.expectEqual(std.math.Order.lt, floatBigEndianKeyComparator("ab", &f_neg));
+    try std.testing.expectEqual(std.math.Order.eq, floatBigEndianKeyComparator("ab", &f_nan));
 }
 
 test "mergeFrom only updates SUCCESS with non-SUCCESS" {

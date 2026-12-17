@@ -152,21 +152,21 @@ pub const TuningParameters = struct {
     update_mode: HashDBM.UpdateMode = .default,
     record_crc_mode: HashDBM.RecordCRCMode = .default,
     record_comp_mode: HashDBM.RecordCompressionMode = .default,
-    offset_width: i32 = DEFAULT_OFFSET_WIDTH,
-    align_pow: i32 = DEFAULT_ALIGN_POW,
-    num_buckets: i64 = DEFAULT_NUM_BUCKETS,
+    offset_width: i32 = -1,
+    align_pow: i32 = -1,
+    num_buckets: i64 = -1,
     restore_mode: i32 = 0,
     fbp_capacity: i32 = -1,
     min_read_size: i32 = -1,
     cache_buckets: i32 = -1,
     cipher_key: []const u8 = "",
     // --- TreeDBM-specific fields ---
-    /// Maximum serialized byte size of a leaf node's records section.
-    max_page_size: i32 = DEFAULT_MAX_PAGE_SIZE,
-    /// Maximum number of child links in an inner node.
-    max_branches: i32 = DEFAULT_MAX_BRANCHES,
-    /// Maximum total number of pages cached in memory.
-    max_cached_pages: i32 = DEFAULT_MAX_CACHED_PAGES,
+    /// Maximum serialized byte size of a leaf node's records section (-1 = default/unchanged).
+    max_page_size: i32 = -1,
+    /// Maximum number of child links in an inner node (-1 = default/unchanged).
+    max_branches: i32 = -1,
+    /// Maximum total number of pages cached in memory (-1 = default/unchanged).
+    max_cached_pages: i32 = -1,
     /// Page update strategy.
     page_update_mode: PageUpdateMode = .default,
     /// Key comparator function (null = use existing/default lexicographic).
@@ -183,7 +183,9 @@ const TreeRecord = struct {
 
     fn create(key: []const u8, value: []const u8, alloc: Allocator) !*TreeRecord {
         const self = try alloc.create(TreeRecord);
+        errdefer alloc.destroy(self);
         self.key = try alloc.dupe(u8, key);
+        errdefer alloc.free(self.key);
         self.value = try alloc.dupe(u8, value);
         return self;
     }
@@ -195,8 +197,11 @@ const TreeRecord = struct {
     }
 
     fn modifyValue(self: *TreeRecord, new_value: []const u8, alloc: Allocator) !void {
+        // Allocate the replacement BEFORE freeing self.value so OOM or an aliasing
+        // new_value slice never leaves self.value dangling.
+        const duped = try alloc.dupe(u8, new_value);
         alloc.free(self.value);
-        self.value = try alloc.dupe(u8, new_value);
+        self.value = duped;
     }
 
     fn getSerializedSize(self: *const TreeRecord) usize {
@@ -215,6 +220,7 @@ const TreeLink = struct {
 
     fn create(key: []const u8, child: i64, alloc: Allocator) !*TreeLink {
         const self = try alloc.create(TreeLink);
+        errdefer alloc.destroy(self);
         self.key = try alloc.dupe(u8, key);
         self.child = child;
         return self;
@@ -298,8 +304,11 @@ fn SimpleCache(comptime T: type) type {
             return entry.value;
         }
 
-        fn isSaturated(self: *const Self) bool {
-            return self.map.count() >= self.capacity;
+        /// Over capacity, not counting `kept` pages that a trim has put back
+        /// because they are still referenced. Strictly greater, as C++
+        /// LRUCache::IsSaturated.
+        fn isSaturated(self: *const Self, kept: usize) bool {
+            return self.map.count() -| kept > self.capacity;
         }
 
         fn count(self: *const Self) usize {
@@ -426,6 +435,134 @@ const TreeDBMIteratorImpl = struct {
 // TreeDBMImpl
 // ---------------------------------------------------------------------------
 
+/// Leaves waiting to be divided or merged, each with a key of that leaf to
+/// trace down to it. Guarded by its own spin lock: a writer inserts under the
+/// shared database lock, so several threads can insert at once. C++
+/// TreeDBMImpl::reorg_ids_ is an AtomicSet for the same reason.
+const ReorgQueue = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    map: AutoHashMap(i64, ArrayList(u8)) = .{},
+
+    const Entry = struct { id: i64, key: ArrayList(u8) };
+
+    fn lock(self: *ReorgQueue) void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+    fn unlock(self: *ReorgQueue) void {
+        self.mutex.unlock();
+    }
+
+    fn deinit(self: *ReorgQueue, allocator: Allocator) void {
+        var it = self.map.iterator();
+        while (it.next()) |entry| entry.value_ptr.deinit(allocator);
+        self.map.deinit(allocator);
+    }
+
+    fn count(self: *ReorgQueue) usize {
+        self.lock();
+        defer self.unlock();
+        return self.map.count();
+    }
+
+    /// Adds the leaf, unless it is queued already.
+    fn insert(self: *ReorgQueue, allocator: Allocator, leaf_id: i64, first_key: []const u8) !void {
+        var key_copy = ArrayList(u8).empty;
+        errdefer key_copy.deinit(allocator);
+        try key_copy.appendSlice(allocator, first_key);
+        self.lock();
+        defer self.unlock();
+        if (self.map.contains(leaf_id)) {
+            key_copy.deinit(allocator);
+            return;
+        }
+        beforeReorgQueueInsert(self);
+        try self.map.put(allocator, leaf_id, key_copy);
+    }
+
+    /// Removes and returns the queued leaf with the lowest ID, matching
+    /// upstream AtomicSet<std::pair<int64_t, std::string>> ascending order (#34).
+    /// The caller owns entry.key.
+    fn popFirst(self: *ReorgQueue) ?Entry {
+        self.lock();
+        defer self.unlock();
+        var it = self.map.iterator();
+        const first = it.next() orelse return null;
+        var min_id = first.key_ptr.*;
+        while (it.next()) |entry| {
+            if (entry.key_ptr.* < min_id) min_id = entry.key_ptr.*;
+        }
+        return .{ .id = min_id, .key = self.map.fetchRemove(min_id).?.value };
+    }
+
+    fn clear(self: *ReorgQueue, allocator: Allocator) void {
+        self.lock();
+        defer self.unlock();
+        var it = self.map.iterator();
+        while (it.next()) |entry| entry.value_ptr.deinit(allocator);
+        self.map.clearRetainingCapacity();
+    }
+};
+
+/// Test hook, null outside tests. divideNodes and mergeNodes release an inner
+/// page and go on using it, which is safe only while the exclusive lock keeps
+/// every page eviction out. Called with that lock held, right after such a
+/// release, so a test can park the reorganising thread there.
+pub var reorg_release_hook: ?*const fn (impl: *TreeDBMImpl) void = null;
+
+fn afterInnerReleaseInReorg(self: *TreeDBMImpl) void {
+    if (@import("builtin").is_test) {
+        if (reorg_release_hook) |hook| hook(self);
+    }
+}
+
+/// Test hook, null outside tests. Iterator moves call it with each leaf right
+/// before they read that leaf's records, so a test can check which locks are
+/// held at that point.
+var leaf_read_hook: ?*const fn (leaf: *TreeLeafNode) void = null;
+
+fn beforeLeafRead(leaf: *TreeLeafNode) void {
+    if (@import("builtin").is_test) {
+        if (leaf_read_hook) |hook| hook(leaf);
+    }
+}
+
+/// Test hook, null outside tests. ReorgQueue.insert calls it right before it
+/// adds a leaf to the queue, so a test can check that the queue's own lock is
+/// held there.
+var reorg_insert_hook: ?*const fn (queue: *ReorgQueue) void = null;
+
+fn beforeReorgQueueInsert(queue: *ReorgQueue) void {
+    if (@import("builtin").is_test) {
+        if (reorg_insert_hook) |hook| hook(queue);
+    }
+}
+
+/// Test hook, null outside tests. releaseInnerNode calls it with every id it
+/// is given, so a test can check that only page ids are released.
+var inner_release_hook: ?*const fn (impl: *TreeDBMImpl, id: i64) void = null;
+
+/// Test hook, null outside tests. mergeNodes calls it after it merges an
+/// underfull inner page into a sibling under the same parent, with whether
+/// the sibling was the next one, so a test can check which merges ran.
+var inner_merge_hook: ?*const fn (with_next: bool) void = null;
+
+fn afterInnerMerge(with_next: bool) void {
+    if (@import("builtin").is_test) {
+        if (inner_merge_hook) |hook| hook(with_next);
+    }
+}
+
+/// Test hook, null outside tests. flushLeafCacheOne and flushInnerCacheOne
+/// call it on entry, with whether the slot is a leaf slot, so a test can check
+/// that every flush runs under the exclusive database lock.
+var cache_flush_hook: ?*const fn (impl: *TreeDBMImpl, leaf: bool) void = null;
+
+fn beforeCacheFlush(self: *TreeDBMImpl, leaf: bool) void {
+    if (@import("builtin").is_test) {
+        if (cache_flush_hook) |hook| hook(self, leaf);
+    }
+}
+
 const TreeDBMImpl = struct {
     allocator: Allocator,
     hash_dbm: *HashDBM,
@@ -450,7 +587,7 @@ const TreeDBMImpl = struct {
     update_logger: ?*UpdateLogger,
     mini_opaque: ArrayList(u8),
     /// Leaf IDs queued for divide/merge; value = first key snapshot.
-    reorg_ids: AutoHashMap(i64, ArrayList(u8)),
+    reorg_ids: ReorgQueue,
     iterators: ArrayList(*TreeDBMIteratorImpl),
     leaf_slots: [NUM_PAGE_SLOTS]LeafSlot,
     inner_slots: [NUM_PAGE_SLOTS]InnerSlot,
@@ -642,10 +779,8 @@ const TreeDBMImpl = struct {
         self.last_id = readFixNum(meta[META_OFFSET_LAST_ID..], 6);
         self.num_leaf_nodes = readFixNum(meta[META_OFFSET_NUM_LEAF_NODES..], 6);
         self.num_inner_nodes = readFixNum(meta[META_OFFSET_NUM_INNER_NODES..], 6);
-        if (self.max_page_size == 0)
-            self.max_page_size = @intCast(readFixNum(meta[META_OFFSET_MAX_PAGE_SIZE..], 3));
-        if (self.max_branches == 0)
-            self.max_branches = @intCast(readFixNum(meta[META_OFFSET_MAX_BRANCHES..], 3));
+        self.max_page_size = @intCast(readFixNum(meta[META_OFFSET_MAX_PAGE_SIZE..], 3));
+        self.max_branches = @intCast(readFixNum(meta[META_OFFSET_MAX_BRANCHES..], 3));
         // Inverse of the +1 translation in saveMetadata: the on-disk level
         // includes the leaf level, the internal one does not.
         const on_disk_level = meta[META_OFFSET_TREE_LEVEL];
@@ -654,16 +789,16 @@ const TreeDBMImpl = struct {
         if (kc_code != KC_CUSTOM) {
             if (keyComparatorFromCode(kc_code)) |kc| self.key_comparator = kc;
         }
-        var opaque_len = @min(meta.len - META_OFFSET_OPAQUE, OPAQUE_METADATA_SIZE);
-        // Trim trailing null bytes so callers see exactly what they stored.
-        while (opaque_len > 0 and meta[META_OFFSET_OPAQUE + opaque_len - 1] == 0) opaque_len -= 1;
+        const opaque_len = @min(meta.len - META_OFFSET_OPAQUE, OPAQUE_METADATA_SIZE);
         self.mini_opaque.clearRetainingCapacity();
         self.mini_opaque.appendSlice(self.allocator, meta[META_OFFSET_OPAQUE .. META_OFFSET_OPAQUE + opaque_len]) catch {
             return Status.init(.SYSTEM_ERROR);
         };
         if (self.root_id < LEAF_NODE_ID_BASE or
             self.first_id < LEAF_NODE_ID_BASE or
-            self.last_id < LEAF_NODE_ID_BASE)
+            self.last_id < LEAF_NODE_ID_BASE or
+            self.max_page_size < 1 or
+            self.max_branches < 2)
         {
             return Status.init(.BROKEN_DATA_ERROR);
         }
@@ -808,29 +943,39 @@ const TreeDBMImpl = struct {
         return Status.init(.SUCCESS);
     }
 
+    /// Writes every dirty leaf page of one slot and evicts the slot, as C++
+    /// TreeDBMImpl::FlushLeafCacheOne. A page that is still referenced is
+    /// written and kept; with `empty` (close) the reference is also reported
+    /// as an error. A page whose write fails stays cached so its data is not
+    /// lost (C++ drops it). Every page is visited once: a kept page goes back
+    /// to the MRU end, behind the pages not yet visited.
+    ///
+    /// The caller holds self.mutex exclusively. That is what makes writing a
+    /// referenced page safe and what keeps reorganizeTree, which uses pages
+    /// after releasing them, from running concurrently.
     fn flushLeafCacheOne(self: *TreeDBMImpl, io: std.Io, empty: bool, slot_idx: usize) Status {
+        beforeCacheFlush(self, true);
         const slot = &self.leaf_slots[slot_idx];
         slot.mutex.lockUncancelable(io);
         defer slot.mutex.unlock(io);
         var st = Status.init(.SUCCESS);
-        while (true) {
-            if (!empty and !slot.cache.isSaturated()) break;
-            if (slot.cache.count() == 0) break;
+        var remaining = slot.cache.count();
+        while (remaining > 0) : (remaining -= 1) {
             const node = slot.cache.removeLRU(self.allocator) orelse break;
-            if (node.ref_count.load(.acquire) > 0) {
-                // Still referenced — put back and stop trying.
-                slot.cache.add(node.id, node, self.allocator) catch {};
-                break;
-            }
+            var keep = node.ref_count.load(.acquire) > 0;
+            if (keep and empty) st.mergeFrom(Status.initMsg(.UNKNOWN_ERROR, "unexpected reference"));
             if (node.dirty) {
-                const save_st = self.saveLeafNodeImpl( io,node);
+                const save_st = self.saveLeafNodeImpl(io, node);
                 if (!save_st.isOk()) {
-                    st = save_st;
-                    slot.cache.add(node.id, node, self.allocator) catch {};
-                    break;
+                    st.mergeFrom(save_st);
+                    keep = true;
                 }
             }
-            node.deinit();
+            if (keep) {
+                slot.cache.add(node.id, node, self.allocator) catch st.mergeFrom(Status.init(.SYSTEM_ERROR));
+            } else {
+                node.deinit();
+            }
         }
         return st;
     }
@@ -838,9 +983,38 @@ const TreeDBMImpl = struct {
     fn flushLeafCacheAll(self: *TreeDBMImpl, io: std.Io, empty: bool) Status {
         var st = Status.init(.SUCCESS);
         for (0..NUM_PAGE_SLOTS) |i| {
-            st.mergeFrom(self.flushLeafCacheOne( io,empty, i));
+            st.mergeFrom(self.flushLeafCacheOne(io, empty, i));
         }
         return st;
+    }
+
+    /// Memory-pressure eviction of one leaf slot, as the leaf half of C++
+    /// TreeDBMImpl::AdjustCaches: while the slot is over capacity, write the
+    /// least recently used page if dirty and evict it; a referenced page is
+    /// put back unwritten. The caller holds self.mutex, at least shared.
+    fn trimLeafCacheOne(self: *TreeDBMImpl, io: std.Io, slot_idx: usize) Status {
+        const slot = &self.leaf_slots[slot_idx];
+        slot.mutex.lockUncancelable(io);
+        defer slot.mutex.unlock(io);
+        var kept: usize = 0;
+        var remaining = slot.cache.count();
+        while (remaining > 0 and slot.cache.isSaturated(kept)) : (remaining -= 1) {
+            const node = slot.cache.removeLRU(self.allocator) orelse break;
+            if (node.ref_count.load(.acquire) > 0) {
+                slot.cache.add(node.id, node, self.allocator) catch return Status.init(.SYSTEM_ERROR);
+                kept += 1;
+                continue;
+            }
+            if (node.dirty) {
+                const save_st = self.saveLeafNodeImpl(io, node);
+                if (!save_st.isOk()) {
+                    slot.cache.add(node.id, node, self.allocator) catch {};
+                    return save_st;
+                }
+            }
+            node.deinit();
+        }
+        return Status.init(.SUCCESS);
     }
 
     fn discardLeafCache(self: *TreeDBMImpl, io: std.Io) void {
@@ -887,6 +1061,9 @@ const TreeDBMImpl = struct {
     }
 
     fn releaseInnerNode(self: *TreeDBMImpl, io: std.Io, id: i64) void {
+        if (@import("builtin").is_test) {
+            if (inner_release_hook) |hook| hook(self, id);
+        }
         const slot_idx = innerSlotIndex(id);
         const slot = &self.inner_slots[slot_idx];
         slot.mutex.lockUncancelable(io);
@@ -928,32 +1105,66 @@ const TreeDBMImpl = struct {
         return Status.init(.SUCCESS);
     }
 
-    fn flushInnerCacheAll(self: *TreeDBMImpl, io: std.Io, empty: bool) Status {
+    /// Inner-page counterpart of flushLeafCacheOne (C++ FlushInnerCacheOne).
+    fn flushInnerCacheOne(self: *TreeDBMImpl, io: std.Io, empty: bool, slot_idx: usize) Status {
+        beforeCacheFlush(self, false);
+        const slot = &self.inner_slots[slot_idx];
+        slot.mutex.lockUncancelable(io);
+        defer slot.mutex.unlock(io);
         var st = Status.init(.SUCCESS);
-        for (&self.inner_slots, 0..) |_, i| {
-            const slot = &self.inner_slots[i];
-            slot.mutex.lockUncancelable(io);
-            defer slot.mutex.unlock(io);
-            if (!empty and !slot.cache.isSaturated()) continue;
-            while (true) {
-                if (slot.cache.count() == 0) break;
-                const node = slot.cache.removeLRU(self.allocator) orelse break;
-                if (node.ref_count.load(.acquire) > 0) {
-                    slot.cache.add(node.id, node, self.allocator) catch {};
-                    break;
+        var remaining = slot.cache.count();
+        while (remaining > 0) : (remaining -= 1) {
+            const node = slot.cache.removeLRU(self.allocator) orelse break;
+            var keep = node.ref_count.load(.acquire) > 0;
+            if (keep and empty) st.mergeFrom(Status.initMsg(.UNKNOWN_ERROR, "unexpected reference"));
+            if (node.dirty) {
+                const save_st = self.saveInnerNode(io, node);
+                if (!save_st.isOk()) {
+                    st.mergeFrom(save_st);
+                    keep = true;
                 }
-                if (node.dirty) {
-                    const save_st = self.saveInnerNode( io,node);
-                    if (!save_st.isOk()) {
-                        st = save_st;
-                        slot.cache.add(node.id, node, self.allocator) catch {};
-                        break;
-                    }
-                }
+            }
+            if (keep) {
+                slot.cache.add(node.id, node, self.allocator) catch st.mergeFrom(Status.init(.SYSTEM_ERROR));
+            } else {
                 node.deinit();
             }
         }
         return st;
+    }
+
+    fn flushInnerCacheAll(self: *TreeDBMImpl, io: std.Io, empty: bool) Status {
+        var st = Status.init(.SUCCESS);
+        for (0..NUM_PAGE_SLOTS) |i| {
+            st.mergeFrom(self.flushInnerCacheOne(io, empty, i));
+        }
+        return st;
+    }
+
+    /// Inner-page counterpart of trimLeafCacheOne.
+    fn trimInnerCacheOne(self: *TreeDBMImpl, io: std.Io, slot_idx: usize) Status {
+        const slot = &self.inner_slots[slot_idx];
+        slot.mutex.lockUncancelable(io);
+        defer slot.mutex.unlock(io);
+        var kept: usize = 0;
+        var remaining = slot.cache.count();
+        while (remaining > 0 and slot.cache.isSaturated(kept)) : (remaining -= 1) {
+            const node = slot.cache.removeLRU(self.allocator) orelse break;
+            if (node.ref_count.load(.acquire) > 0) {
+                slot.cache.add(node.id, node, self.allocator) catch return Status.init(.SYSTEM_ERROR);
+                kept += 1;
+                continue;
+            }
+            if (node.dirty) {
+                const save_st = self.saveInnerNode(io, node);
+                if (!save_st.isOk()) {
+                    slot.cache.add(node.id, node, self.allocator) catch {};
+                    return save_st;
+                }
+            }
+            node.deinit();
+        }
+        return Status.init(.SUCCESS);
     }
 
     fn discardInnerCache(self: *TreeDBMImpl, io: std.Io) void {
@@ -985,7 +1196,11 @@ const TreeDBMImpl = struct {
         return self.loadLeafNode( io,node_id, true);
     }
 
-    /// Like searchTree but records each inner node ID into hist[].
+    /// Like searchTree but records each inner node ID into hist[]. The key must
+    /// lead to `expected_leaf_id`: on a consistent tree it always does, and a
+    /// mismatch means the tree is already damaged, so the caller must not add
+    /// links to the parent it reached. As C++ TreeDBMImpl::TraceTree, which
+    /// returns BROKEN_DATA_ERROR "inconsistent path to a leaf node".
     fn traceTree(
         self: *TreeDBMImpl,
         io: std.Io,
@@ -993,6 +1208,7 @@ const TreeDBMImpl = struct {
         leaf_id_out: *i64,
         hist: []i64,
         hist_len: *usize,
+        expected_leaf_id: i64,
     ) !void {
         var node_id = self.root_id;
         var depth: usize = 0;
@@ -1013,6 +1229,7 @@ const TreeDBMImpl = struct {
         }
         leaf_id_out.* = node_id;
         hist_len.* = depth;
+        if (node_id != expected_leaf_id) return error.BrokenData;
     }
 
     // -----------------------------------------------------------------------
@@ -1053,24 +1270,20 @@ const TreeDBMImpl = struct {
     // Reorg queue
     // -----------------------------------------------------------------------
 
+    /// Called with the database lock held, shared or exclusive.
     fn queueReorg(self: *TreeDBMImpl, leaf_id: i64, first_key: []const u8) void {
-        if (self.reorg_ids.contains(leaf_id)) return;
-        var key_copy = ArrayList(u8).empty;
-        key_copy.appendSlice(self.allocator, first_key) catch return;
-        self.reorg_ids.put(self.allocator, leaf_id, key_copy) catch {
-            key_copy.deinit(self.allocator);
-        };
+        self.reorg_ids.insert(self.allocator, leaf_id, first_key) catch {};
     }
 
     fn checkLeafNodeToDivide(self: *TreeDBMImpl, node: *const TreeLeafNode) bool {
         return node.page_size > self.max_page_size and node.records.items.len > 1;
     }
 
+    /// As C++ CheckLeafNodeToMerge: any underfull leaf but the root, the
+    /// first leaf and an empty leaf included.
     fn checkLeafNodeToMerge(self: *TreeDBMImpl, node: *const TreeLeafNode) bool {
         return node.id != self.root_id and
-            node.id != self.first_id and
-            node.page_size < @divTrunc(self.max_page_size, 2) and
-            node.records.items.len > 0;
+            node.page_size < @divTrunc(self.max_page_size, 2);
     }
 
     // -----------------------------------------------------------------------
@@ -1185,7 +1398,7 @@ const TreeDBMImpl = struct {
         var hist: [TREE_LEVEL_MAX]i64 = undefined;
         var hist_len: usize = 0;
         var leaf_id_found: i64 = 0;
-        try self.traceTree( io,node_key, &leaf_id_found, &hist, &hist_len);
+        try self.traceTree( io,node_key, &leaf_id_found, &hist, &hist_len, leaf.id);
 
         var child_id = sibling_id;
         var heir_id = leaf.id; // left child when growing a new root; updated on inner overflow
@@ -1229,6 +1442,7 @@ const TreeDBMImpl = struct {
             // addLinkToInnerNode dups the key; prop_key is still ours.
             try self.addLinkToInnerNode(parent, prop_key, child_id);
             self.releaseInnerNode( io,parent_id);
+            afterInnerReleaseInReorg(self);
 
             if (parent.links.items.len <= @as(usize, @intCast(self.max_branches))) break;
 
@@ -1294,23 +1508,55 @@ const TreeDBMImpl = struct {
         var hist: [TREE_LEVEL_MAX]i64 = undefined;
         var hist_len: usize = 0;
         var leaf_id_found: i64 = 0;
-        try self.traceTree( io,node_key, &leaf_id_found, &hist, &hist_len);
+        try self.traceTree( io,node_key, &leaf_id_found, &hist, &hist_len, leaf.id);
         if (hist_len == 0) return Status.init(.SUCCESS);
 
-        const merge_with_prev = leaf.prev_id != 0 and leaf.id != self.first_id;
-        const sibling_id = if (merge_with_prev) leaf.prev_id else leaf.next_id;
-        if (sibling_id == 0) return Status.init(.SUCCESS);
+        // The merge partner is a sibling under the same parent inner node, as in
+        // C++ TreeDBMImpl::MergeNodes. The leaf chain is not a substitute: the
+        // chain predecessor of a parent's heir (leftmost child) belongs to
+        // another parent once tree_level >= 2, and merging into it leaves this
+        // parent's heir_id naming the removed page.
+        var prev_id: i64 = 0;
+        var next_id: i64 = 0;
+        {
+            const parent_id = hist[hist_len - 1];
+            const parent = self.loadInnerNode(io, parent_id, false) catch |err| return pageLoadErrorToStatus(err);
+            defer self.releaseInnerNode(io, parent_id);
+            if (parent.heir_id == leaf.id) {
+                if (parent.links.items.len > 0) next_id = parent.links.items[0].child;
+            } else {
+                for (parent.links.items, 0..) |lnk, i| {
+                    if (lnk.child != leaf.id) continue;
+                    prev_id = if (i == 0) parent.heir_id else parent.links.items[i - 1].child;
+                    if (i + 1 < parent.links.items.len) next_id = parent.links.items[i + 1].child;
+                    break;
+                }
+            }
+        }
+        if (prev_id == 0 and next_id == 0) return Status.init(.SUCCESS);
 
-        const sibling = self.loadLeafNode( io,sibling_id, false) catch return Status.init(.SUCCESS);
+        var prev_sib: ?*TreeLeafNode = null;
+        if (prev_id != 0) {
+            prev_sib = self.loadLeafNode(io, prev_id, false) catch |err| return pageLoadErrorToStatus(err);
+        }
+        defer if (prev_sib != null) self.releaseLeafNode(io, prev_id);
+        var next_sib: ?*TreeLeafNode = null;
+        if (next_id != 0) {
+            next_sib = self.loadLeafNode(io, next_id, false) catch |err| return pageLoadErrorToStatus(err);
+        }
+        defer if (next_sib != null) self.releaseLeafNode(io, next_id);
+
+        // Like C++, merge into the smaller neighbour, the previous one on a tie.
+        const merge_with_prev = prev_sib != null and
+            (next_sib == null or prev_sib.?.page_size <= next_sib.?.page_size);
+        const sibling_id = if (merge_with_prev) prev_id else next_id;
+        const sibling = if (merge_with_prev) prev_sib.? else next_sib.?;
 
         if (merge_with_prev) {
             // Append this leaf's records onto sibling (which precedes it).
             for (leaf.records.items) |rec| {
                 sibling.page_size += @intCast(rec.getSerializedSize());
-                sibling.records.append(self.allocator, rec) catch {
-                    self.releaseLeafNode( io,sibling_id);
-                    return Status.init(.SYSTEM_ERROR);
-                };
+                sibling.records.append(self.allocator, rec) catch return Status.init(.SYSTEM_ERROR);
             }
             leaf.records.items.len = 0;
             sibling.next_id = leaf.next_id;
@@ -1328,12 +1574,10 @@ const TreeDBMImpl = struct {
             var combined = ArrayList(*TreeRecord).empty;
             combined.appendSlice(self.allocator, leaf.records.items) catch {
                 combined.deinit(self.allocator);
-                self.releaseLeafNode( io,sibling_id);
                 return Status.init(.SYSTEM_ERROR);
             };
             combined.appendSlice(self.allocator, sibling.records.items) catch {
                 combined.deinit(self.allocator);
-                self.releaseLeafNode( io,sibling_id);
                 return Status.init(.SYSTEM_ERROR);
             };
             // Sibling now owns all records; clear leaf.records without freeing them.
@@ -1355,8 +1599,6 @@ const TreeDBMImpl = struct {
             if (self.first_id == leaf.id) self.first_id = sibling_id;
         }
 
-        self.releaseLeafNode( io,sibling_id);
-
         // Redirect any iterators from the removed leaf.
         for (self.iterators.items) |it| {
             if (it.leaf_id == leaf.id) it.leaf_id = sibling_id;
@@ -1365,68 +1607,169 @@ const TreeDBMImpl = struct {
         // Save leaf.id before removeLeafNode — that call frees the leaf via
         // node.deinit(), so any subsequent access to leaf.id is use-after-free.
         const removed_leaf_id = leaf.id;
+
+        // Drop the removed leaf's link from its parent, then walk up: an inner
+        // page with fewer than max_branches / 2 links is merged into its smaller
+        // sibling under the same parent, the previous one on a tie, and a root
+        // with no links collapses into its heir. As C++
+        // TreeDBMImpl::MergeNodes.
         var st = self.removeLeafNode( io,leaf);
         // Do not decrement num_leaf_nodes — it is a monotonic counter used for
         // ID allocation, matching C++ behaviour (num_leaf_nodes_++ in constructor).
 
-        // Remove separator from parent inner nodes.
-        var level = hist_len;
-        while (level > 0) {
-            level -= 1;
-            const parent_id = hist[level];
-            const parent = self.loadInnerNode( io,parent_id, false) catch break;
+        const half: usize = @intCast(@divTrunc(self.max_branches, 2));
+        var inner_level: usize = hist_len - 1;
+        var inner_id = hist[inner_level];
+        {
+            const parent = self.loadInnerNode( io,inner_id, false) catch |err| {
+                st.mergeFrom(pageLoadErrorToStatus(err));
+                return st;
+            };
+            defer self.releaseInnerNode( io,inner_id);
             if (merge_with_prev) {
                 self.joinPrevLinkInInnerNode(parent, removed_leaf_id);
             } else {
                 self.joinNextLinkInInnerNode(parent, removed_leaf_id, sibling_id);
             }
-            self.releaseInnerNode( io,parent_id);
-            if (parent.links.items.len >= @as(usize, @intCast(@divTrunc(self.max_branches, 2)))) break;
-            if (level == 0 and parent.links.items.len == 0) {
-                // Collapse root.
-                self.root_id = parent.heir_id;
-                self.tree_level -= 1;
-                st.mergeFrom(self.removeInnerNode( io,parent));
-                // Do not decrement num_inner_nodes — it is a monotonic ID counter.
+        }
+        afterInnerReleaseInReorg(self);
+
+        while (true) {
+            const cur_inner_id = inner_id;
+            const inner = self.loadInnerNode(io, cur_inner_id, false) catch |err| {
+                st.mergeFrom(pageLoadErrorToStatus(err));
+                return st;
+            };
+            defer self.releaseInnerNode(io, cur_inner_id);
+            if (inner.links.items.len >= half) {
                 break;
             }
+            if (inner_level == 0) {
+                // The root is not merged; it collapses when it has no links.
+                if (inner.links.items.len == 0) {
+                    self.root_id = inner.heir_id;
+                    self.tree_level -= 1;
+                    st.mergeFrom(self.removeInnerNode(io, inner));
+                    // Do not decrement num_inner_nodes — it is a monotonic ID counter.
+                }
+                break;
+            }
+            const parent_id = hist[inner_level - 1];
+            const parent = self.loadInnerNode(io, parent_id, false) catch |err| {
+                st.mergeFrom(pageLoadErrorToStatus(err));
+                return st;
+            };
+            defer self.releaseInnerNode(io, parent_id);
+
+            var iprev_id: i64 = 0;
+            var inext_id: i64 = 0;
+            var inner_key: []const u8 = "";
+            var next_key: []const u8 = "";
+            if (parent.heir_id == inner_id) {
+                if (parent.links.items.len > 0) {
+                    inext_id = parent.links.items[0].child;
+                    next_key = parent.links.items[0].key;
+                }
+            } else {
+                for (parent.links.items, 0..) |lnk, i| {
+                    if (lnk.child != inner_id) continue;
+                    iprev_id = if (i == 0) parent.heir_id else parent.links.items[i - 1].child;
+                    inner_key = lnk.key;
+                    if (i + 1 < parent.links.items.len) {
+                        inext_id = parent.links.items[i + 1].child;
+                        next_key = parent.links.items[i + 1].key;
+                    }
+                    break;
+                }
+            }
+            if (iprev_id == 0 and inext_id == 0) {
+                // An only child: nothing to merge with, so go up one level.
+                inner_level -= 1;
+                inner_id = parent_id;
+                continue;
+            }
+            var prev_inner: ?*TreeInnerNode = null;
+            if (iprev_id != 0) {
+                prev_inner = self.loadInnerNode(io, iprev_id, false) catch |err| {
+                    st.mergeFrom(pageLoadErrorToStatus(err));
+                    return st;
+                };
+            }
+            defer if (prev_inner != null) self.releaseInnerNode(io, iprev_id);
+
+            var next_inner: ?*TreeInnerNode = null;
+            if (inext_id != 0) {
+                next_inner = self.loadInnerNode(io, inext_id, false) catch |err| {
+                    st.mergeFrom(pageLoadErrorToStatus(err));
+                    return st;
+                };
+            }
+            defer if (next_inner != null) self.releaseInnerNode(io, inext_id);
+
+            const merge_inner_with_prev = prev_inner != null and
+                (next_inner == null or prev_inner.?.links.items.len <= next_inner.?.links.items.len);
+            if (merge_inner_with_prev) {
+                const prev = prev_inner.?;
+                const extra: usize = inner.links.items.len + @as(usize, if (inner.heir_id > 0) 1 else 0);
+                prev.links.ensureUnusedCapacity(self.allocator, extra) catch return Status.init(.SYSTEM_ERROR);
+                const heir_lnk: ?*TreeLink = if (inner.heir_id > 0)
+                    TreeLink.create(inner_key, inner.heir_id, self.allocator) catch return Status.init(.SYSTEM_ERROR)
+                else
+                    null;
+                // All allocations succeeded — perform the merge atomically.
+                if (heir_lnk) |lnk| prev.links.appendAssumeCapacity(lnk);
+                prev.links.appendSliceAssumeCapacity(inner.links.items);
+                inner.links.items.len = 0;
+                prev.dirty = true;
+                self.joinPrevLinkInInnerNode(parent, inner_id);
+                st.mergeFrom(self.removeInnerNode(io, inner));
+                afterInnerMerge(false);
+            } else {
+                const nxt = next_inner.?;
+                const extra: usize = nxt.links.items.len + @as(usize, if (nxt.heir_id > 0) 1 else 0);
+                inner.links.ensureUnusedCapacity(self.allocator, extra) catch return Status.init(.SYSTEM_ERROR);
+                const heir_lnk: ?*TreeLink = if (nxt.heir_id > 0)
+                    TreeLink.create(next_key, nxt.heir_id, self.allocator) catch return Status.init(.SYSTEM_ERROR)
+                else
+                    null;
+                // All allocations succeeded — perform the merge atomically.
+                if (heir_lnk) |lnk| inner.links.appendAssumeCapacity(lnk);
+                inner.links.appendSliceAssumeCapacity(nxt.links.items);
+                nxt.links.items.len = 0;
+                inner.dirty = true;
+                self.joinPrevLinkInInnerNode(parent, nxt.id);
+                st.mergeFrom(self.removeInnerNode(io, nxt));
+                afterInnerMerge(true);
+            }
+            // defers release inext_id, iprev_id, parent_id, and inner_id by id.
+            inner_level -= 1;
+            inner_id = parent_id;
         }
         return st;
     }
 
+    /// Divides and merges the queued leaves. The caller holds self.mutex
+    /// exclusively: divideNodes and mergeNodes keep using inner pages after
+    /// releasing them, which is safe only because every path that evicts a
+    /// page (flush*CacheOne under the exclusive lock, trim*CacheOne under at
+    /// least the shared lock) is excluded while this runs.
     fn reorganizeTree(self: *TreeDBMImpl, io: std.Io) Status {
         if (self.reorg_ids.count() == 0) return Status.init(.SUCCESS);
         var st = Status.init(.SUCCESS);
-
-        const Entry = struct { id: i64, key: ArrayList(u8) };
-        var to_process = ArrayList(Entry).empty;
-        defer {
-            for (to_process.items) |*e| e.key.deinit(self.allocator);
-            to_process.deinit(self.allocator);
-        }
-
-        var it = self.reorg_ids.iterator();
-        while (it.next()) |entry| {
-            to_process.append(self.allocator, .{
-                .id = entry.key_ptr.*,
-                .key = entry.value_ptr.*,
-            }) catch {
-                st = Status.init(.SYSTEM_ERROR);
-                break;
-            };
-        }
-        self.reorg_ids.clearRetainingCapacity();
-
-        for (to_process.items) |*entry| {
-            const leaf = self.loadLeafNode( io,entry.id, false) catch continue;
+        while (self.reorg_ids.popFirst()) |entry| {
+            var e = entry;
+            defer e.key.deinit(self.allocator);
+            const leaf = self.loadLeafNode( io,e.id, false) catch continue;
+            defer self.releaseLeafNode( io,e.id);
             if (self.checkLeafNodeToDivide(leaf)) {
-                const div_st = self.divideNodes( io,leaf, entry.key.items) catch Status.init(.SYSTEM_ERROR);
+                const div_st = self.divideNodes( io,leaf, e.key.items) catch |err|
+                    if (err == error.BrokenData) Status.init(.BROKEN_DATA_ERROR) else Status.init(.SYSTEM_ERROR);
                 st.mergeFrom(div_st);
             } else if (self.checkLeafNodeToMerge(leaf)) {
-                const merge_st = self.mergeNodes( io,leaf, entry.key.items) catch Status.init(.SYSTEM_ERROR);
+                const merge_st = self.mergeNodes( io,leaf, e.key.items) catch |err|
+                    if (err == error.BrokenData) Status.init(.BROKEN_DATA_ERROR) else Status.init(.SYSTEM_ERROR);
                 st.mergeFrom(merge_st);
             }
-            self.releaseLeafNode( io,entry.id);
         }
         return st;
     }
@@ -1470,10 +1813,18 @@ const TreeDBMImpl = struct {
                 }
             },
             .set => |new_val| {
+                // As in C++ ProcessImpl, only a change that can push the page
+                // past a threshold queues a reorganisation: an insert or a
+                // longer value may overflow it, a shorter value may underfill
+                // it, and a same-length overwrite does neither.
+                var grew = true;
+                var shrank = false;
                 if (exists) {
                     const rec = leaf.records.items[idx];
                     const old_sz: i32 = @intCast(rec.getSerializedSize());
                     const old_val_len: i64 = @intCast(rec.value.len);
+                    grew = new_val.len > rec.value.len;
+                    shrank = new_val.len < rec.value.len;
                     rec.modifyValue(new_val, self.allocator) catch return Status.init(.SYSTEM_ERROR);
                     leaf.page_size += @as(i32, @intCast(rec.getSerializedSize())) - old_sz;
                     _ = self.eff_data_size.fetchAdd(@as(i64, @intCast(rec.value.len)) - old_val_len, .acq_rel);
@@ -1489,7 +1840,7 @@ const TreeDBMImpl = struct {
                 }
                 leaf.dirty = true;
                 if (self.update_logger) |ul| _ = ul.writeSet(key, new_val);
-                if (self.checkLeafNodeToDivide(leaf) or self.checkLeafNodeToMerge(leaf)) {
+                if ((grew and self.checkLeafNodeToDivide(leaf)) or (shrank and self.checkLeafNodeToMerge(leaf))) {
                     const first_key = if (leaf.records.items.len > 0) leaf.records.items[0].key else key;
                     self.queueReorg(leaf.id, first_key);
                 }
@@ -1520,21 +1871,46 @@ const TreeDBMImpl = struct {
         const st = self.processLeaf(leaf, key, proc, writable);
         if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
         self.releaseLeafNode( io,leaf.id);
+        // Under the shared lock, as C++ Process: an eviction must not run
+        // while reorganizeTree holds the exclusive lock.
+        const adjust_st = self.adjustCaches(io);
         self.mutex.unlockShared(io);
-        self.adjustCaches(io);
-        return st;
+        if (!st.isOk()) return st;
+        return adjust_st;
     }
 
     fn processFirstImpl(self: *TreeDBMImpl, io: std.Io, proc: anytype, writable: bool) Status {
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
+        // As C++: a writing call first runs the reorganisations queued by
+        // earlier writes, under the exclusive lock.
+        if (writable and self.reorg_ids.count() > 0) {
+            self.mutex.lockUncancelable(io);
+            const reorg_st = self.reorganizeTree(io);
+            self.mutex.unlock(io);
+            if (!reorg_st.isOk()) return reorg_st;
+        }
         self.mutex.lockSharedUncancelable(io);
         defer self.mutex.unlockShared(io);
+        // As C++: a writing call needs a writable, healthy database.
+        if (writable) {
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) return pre_st;
+        }
         var node_id = self.first_id;
         while (node_id != 0) {
             const leaf = self.loadLeafNode(io, node_id, true) catch |err| return pageLoadErrorToStatus(err);
+            // leaf.id, not node_id: node_id moves to the next leaf before this
+            // defer runs at the end of the iteration.
+            defer self.releaseLeafNode(io, leaf.id);
+            // The leaf lock is taken before the records are read at all, as in
+            // C++ ProcessFirst.
+            var found = false;
+            if (writable) leaf.mutex.lockUncancelable(io) else leaf.mutex.lockSharedUncancelable(io);
+            defer if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
             if (leaf.records.items.len > 0) {
-                if (writable) leaf.mutex.lockUncancelable(io) else leaf.mutex.lockSharedUncancelable(io);
+                found = true;
                 const rec = leaf.records.items[0];
+                const rec_key = rec.key;
                 const action = proc.processFull(rec.key, rec.value);
                 if (writable) {
                     switch (action) {
@@ -1543,39 +1919,53 @@ const TreeDBMImpl = struct {
                             leaf.page_size -= @intCast(rec.getSerializedSize());
                             _ = self.num_records.fetchSub(1, .acq_rel);
                             _ = self.eff_data_size.fetchSub(@intCast(rec.key.len + rec.value.len), .acq_rel);
-                            rec.deinit(self.allocator);
                             _ = leaf.records.orderedRemove(0);
                             leaf.dirty = true;
+                            if (self.checkLeafNodeToMerge(leaf)) {
+                                // The removed record's key still leads to this leaf.
+                                const first_key = if (leaf.records.items.len > 0) leaf.records.items[0].key else rec_key;
+                                self.queueReorg(leaf.id, first_key);
+                            }
+                            rec.deinit(self.allocator);
                         },
                         .set => |new_val| {
                             const old_sz: i32 = @intCast(rec.getSerializedSize());
                             const old_val_len: i64 = @intCast(rec.value.len);
-                            rec.modifyValue(new_val, self.allocator) catch {
-                                if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
-                                self.releaseLeafNode( io,node_id);
-                                return Status.init(.SYSTEM_ERROR);
-                            };
+                            rec.modifyValue(new_val, self.allocator) catch return Status.init(.SYSTEM_ERROR);
                             leaf.page_size += @as(i32, @intCast(rec.getSerializedSize())) - old_sz;
                             _ = self.eff_data_size.fetchAdd(@as(i64, @intCast(rec.value.len)) - old_val_len, .acq_rel);
                             leaf.dirty = true;
+                            if (self.checkLeafNodeToDivide(leaf)) self.queueReorg(leaf.id, rec.key);
                         },
                     }
                 }
-                if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
-                self.releaseLeafNode( io,node_id);
-                return Status.init(.SUCCESS);
             }
-            const next = leaf.next_id;
-            self.releaseLeafNode( io,node_id);
-            node_id = next;
+            if (found) return Status.init(.SUCCESS);
+            node_id = leaf.next_id;
+            // Per leaf step, as C++ ProcessFirst.
+            const adjust_st = self.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
         }
         return Status.init(.NOT_FOUND_ERROR);
     }
 
     fn processEachImpl(self: *TreeDBMImpl, io: std.Io, proc: anytype, writable: bool) Status {
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
+        // As C++: a writing call first runs the reorganisations queued by
+        // earlier writes, under the exclusive lock.
+        if (writable and self.reorg_ids.count() > 0) {
+            self.mutex.lockUncancelable(io);
+            const reorg_st = self.reorganizeTree(io);
+            self.mutex.unlock(io);
+            if (!reorg_st.isOk()) return reorg_st;
+        }
         self.mutex.lockSharedUncancelable(io);
         defer self.mutex.unlockShared(io);
+        // As C++: a writing call needs a writable, healthy database.
+        if (writable) {
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) return pre_st;
+        }
         // Signal begin.
         _ = proc.processEmpty("");
         var node_id = self.first_id;
@@ -1585,25 +1975,42 @@ const TreeDBMImpl = struct {
             var i: usize = 0;
             while (i < leaf.records.items.len) {
                 const rec = leaf.records.items[i];
+                const rec_key = rec.key;
                 const action = proc.processFull(rec.key, rec.value);
                 if (writable) {
                     switch (action) {
                         .noop => { i += 1; },
                         .remove => {
+                            if (self.update_logger) |ul| {
+                                _ = ul.writeRemove(rec_key);
+                            }
                             leaf.page_size -= @intCast(rec.getSerializedSize());
                             _ = self.num_records.fetchSub(1, .acq_rel);
                             _ = self.eff_data_size.fetchSub(@intCast(rec.key.len + rec.value.len), .acq_rel);
-                            rec.deinit(self.allocator);
                             _ = leaf.records.orderedRemove(i);
                             leaf.dirty = true;
+                            if (self.checkLeafNodeToMerge(leaf)) {
+                                // The removed record's key still leads to this leaf.
+                                const first_key = if (leaf.records.items.len > 0) leaf.records.items[0].key else rec_key;
+                                self.queueReorg(leaf.id, first_key);
+                            }
+                            rec.deinit(self.allocator);
                         },
                         .set => |new_val| {
                             const old_sz: i32 = @intCast(rec.getSerializedSize());
                             const old_val_len: i64 = @intCast(rec.value.len);
-                            rec.modifyValue(new_val, self.allocator) catch {};
+                            rec.modifyValue(new_val, self.allocator) catch {
+                                leaf.mutex.unlock(io);
+                                self.releaseLeafNode(io, node_id);
+                                return Status.init(.SYSTEM_ERROR);
+                            };
+                            if (self.update_logger) |ul| {
+                                _ = ul.writeSet(rec_key, rec.value);
+                            }
                             leaf.page_size += @as(i32, @intCast(rec.getSerializedSize())) - old_sz;
                             _ = self.eff_data_size.fetchAdd(@as(i64, @intCast(rec.value.len)) - old_val_len, .acq_rel);
                             leaf.dirty = true;
+                            if (self.checkLeafNodeToDivide(leaf)) self.queueReorg(leaf.id, rec.key);
                             i += 1;
                         },
                     }
@@ -1614,6 +2021,9 @@ const TreeDBMImpl = struct {
             if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
             const next = leaf.next_id;
             self.releaseLeafNode( io,node_id);
+            // Per leaf step, as C++ ProcessEach.
+            const adjust_st = self.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
             node_id = next;
         }
         // Signal end.
@@ -1621,15 +2031,16 @@ const TreeDBMImpl = struct {
         return Status.init(.SUCCESS);
     }
 
-    fn adjustCaches(self: *TreeDBMImpl, io: std.Io) void {
+    /// Every ADJUST_CACHES_INV_FREQ calls, trims the next leaf slot and inner
+    /// slot back to capacity, round robin (C++ TreeDBMImpl::AdjustCaches).
+    /// The caller holds self.mutex, at least shared.
+    fn adjustCaches(self: *TreeDBMImpl, io: std.Io) Status {
         const clock = self.proc_clock.fetchAdd(1, .acq_rel);
-        if (clock % ADJUST_CACHES_INV_FREQ != 0) return;
-        for (0..NUM_PAGE_SLOTS) |i| {
-            if (self.leaf_slots[i].cache.isSaturated()) {
-                _ = self.flushLeafCacheOne( io,false, i);
-                break;
-            }
-        }
+        if (clock % ADJUST_CACHES_INV_FREQ != 0) return Status.init(.SUCCESS);
+        const slot_idx: usize = (clock / ADJUST_CACHES_INV_FREQ) % NUM_PAGE_SLOTS;
+        const st = self.trimLeafCacheOne(io, slot_idx);
+        if (!st.isOk()) return st;
+        return self.trimInnerCacheOne(io, slot_idx);
     }
 
     // -----------------------------------------------------------------------
@@ -1643,11 +2054,7 @@ const TreeDBMImpl = struct {
         }
         self.discardLeafCache(io);
         self.discardInnerCache(io);
-        {
-            var it = self.reorg_ids.iterator();
-            while (it.next()) |entry| entry.value_ptr.deinit(self.allocator);
-        }
-        self.reorg_ids.clearRetainingCapacity();
+        self.reorg_ids.clear(self.allocator);
         const st = self.hash_dbm.clear(io);
         if (!st.isOk()) return st;
         self.num_records.store(0, .release);
@@ -1671,27 +2078,100 @@ const TreeDBMImpl = struct {
         return self.saveMetadata();
     }
 
-    fn rebuildImpl(self: *TreeDBMImpl, io: std.Io) Status {
-        var st = self.flushLeafCacheAll( io,true);
-        st.mergeFrom(self.flushInnerCacheAll( io,true));
-        st.mergeFrom(self.saveMetadata());
-        st.mergeFrom(self.hash_dbm.rebuild(io));
-        return st;
+    fn checkWritable(self: *TreeDBMImpl) Status {
+        if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
+        if (!self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable database");
+        if (!self.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
+        return Status.init(.SUCCESS);
     }
 
+    /// Writes every cached page one slot at a time, taking the exclusive lock
+    /// per slot so other callers get in between slots — the first pass of
+    /// C++ Synchronize and Rebuild. Nothing here runs without the lock.
+    fn flushCachesBySlot(self: *TreeDBMImpl, io: std.Io) Status {
+        var i: usize = NUM_PAGE_SLOTS;
+        while (i > 0) {
+            i -= 1;
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            const st = self.flushLeafCacheOne(io, false, i);
+            if (!st.isOk()) return st;
+        }
+        i = NUM_PAGE_SLOTS;
+        while (i > 0) {
+            i -= 1;
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            const st = self.flushInnerCacheOne(io, false, i);
+            if (!st.isOk()) return st;
+        }
+        return Status.init(.SUCCESS);
+    }
+
+    /// C++ TreeDBMImpl::Rebuild, without its rebuild_mutex_: the tree is
+    /// written out under the lock, then the hash file is rebuilt.
+    fn rebuildImpl(self: *TreeDBMImpl, io: std.Io, params: TuningParameters, skip_broken_records: bool, sync_hard: bool) Status {
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) return pre_st;
+            const reorg_st = self.reorganizeTree(io);
+            if (!reorg_st.isOk()) return reorg_st;
+        }
+        const pass_st = self.flushCachesBySlot(io);
+        if (!pass_st.isOk()) return pass_st;
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (params.max_page_size > 0) self.max_page_size = params.max_page_size;
+            if (params.max_branches > 1) self.max_branches = params.max_branches;
+            if (params.max_cached_pages > 0) self.max_cached_pages = params.max_cached_pages;
+            if (params.page_update_mode != .default) self.page_update_mode = params.page_update_mode;
+            var st = self.flushLeafCacheAll(io, false);
+            st.mergeFrom(self.flushInnerCacheAll(io, false));
+            st.mergeFrom(self.saveMetadata());
+            if (!st.isOk()) return st;
+        }
+        const hash_params = HashDBM.TuningParameters{
+            .update_mode = params.update_mode,
+            .record_crc_mode = params.record_crc_mode,
+            .record_comp_mode = params.record_comp_mode,
+            .offset_width = params.offset_width,
+            .align_pow = params.align_pow,
+            .num_buckets = params.num_buckets,
+            .restore_mode = params.restore_mode,
+            .fbp_capacity = params.fbp_capacity,
+            .min_read_size = params.min_read_size,
+            .cache_buckets = params.cache_buckets,
+            .cipher_key = params.cipher_key,
+        };
+        return self.hash_dbm.rebuildAdvanced(io, hash_params, skip_broken_records, sync_hard);
+    }
+
+    /// C++ TreeDBMImpl::Synchronize. On SUCCESS every page dirty when the
+    /// call began, and the tree metadata naming them, are in the file; with
+    /// `hard` the file is also synchronized to the device.
     fn synchronizeImpl(self: *TreeDBMImpl, io: std.Io, hard: bool) Status {
-        var st = self.flushLeafCacheAll( io,false);
-        st.mergeFrom(self.flushInnerCacheAll( io,false));
+        {
+            self.mutex.lockSharedUncancelable(io);
+            defer self.mutex.unlockShared(io);
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) return pre_st;
+        }
+        const pass_st = self.flushCachesBySlot(io);
+        if (!pass_st.isOk()) return pass_st;
         self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var st = Status.init(.SUCCESS);
         if (self.update_logger) |ul| {
             st.mergeFrom(ul.synchronize(hard));
         }
         st.mergeFrom(self.reorganizeTree(io));
-        self.mutex.unlock(io);
-        st.mergeFrom(self.flushLeafCacheAll( io,false));
-        st.mergeFrom(self.flushInnerCacheAll( io,false));
+        st.mergeFrom(self.flushLeafCacheAll(io, false));
+        st.mergeFrom(self.flushInnerCacheAll(io, false));
         st.mergeFrom(self.saveMetadata());
-        st.mergeFrom(self.hash_dbm.synchronize( io,hard));
+        st.mergeFrom(self.hash_dbm.synchronize(io, hard));
         return st;
     }
 
@@ -1745,16 +2225,17 @@ const TreeDBMImpl = struct {
         return self.loadMetadata();
     }
 
+    /// Everything under the exclusive lock, as C++ TreeDBMImpl::Close.
     fn closeImpl(self: *TreeDBMImpl, io: std.Io) Status {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         for (self.iterators.items) |it| it.dbm_impl = null;
         self.iterators.clearRetainingCapacity();
         var st = Status.init(.SUCCESS);
         if (self.writable) {
-            self.mutex.lockUncancelable(io);
             st.mergeFrom(self.reorganizeTree(io));
-            self.mutex.unlock(io);
-            st.mergeFrom(self.flushLeafCacheAll( io,true));
-            st.mergeFrom(self.flushInnerCacheAll( io,true));
+            st.mergeFrom(self.flushLeafCacheAll(io, true));
+            st.mergeFrom(self.flushInnerCacheAll(io, true));
             st.mergeFrom(self.saveMetadata());
         } else {
             self.discardLeafCache(io);
@@ -1774,8 +2255,6 @@ const TreeDBMImpl = struct {
         for (&self.leaf_slots) |*slot| slot.cache.deinit(self.allocator);
         for (&self.inner_slots) |*slot| slot.cache.deinit(self.allocator);
         {
-            var it = self.reorg_ids.iterator();
-            while (it.next()) |entry| entry.value_ptr.deinit(self.allocator);
         }
         self.reorg_ids.deinit(self.allocator);
         self.mini_opaque.deinit(self.allocator);
@@ -1792,6 +2271,14 @@ const TreeDBMImpl = struct {
 
 const IteratorStatus = enum { ok, not_found };
 
+// Every iterator move that reads a leaf's records does so under that leaf's
+// lock, shared: a writer holds the database lock shared plus the leaf's lock
+// exclusively while it changes leaf.records, and frees a removed record. C++
+// TreeDBMIteratorImpl (SetPositionFirst, SetPositionLast, NextImpl,
+// PreviousImpl, SyncPosition) holds std::shared_lock on the leaf for the same
+// reads. The leaf lock is taken after the page is loaded and released before
+// the page is released.
+
 /// Helpers on the impl struct that need TreeDBMImpl to be fully defined.
 /// (The struct declaration and basic helpers are earlier in the file.)
 
@@ -1802,11 +2289,22 @@ fn iterSetPositionFirst( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
         const cur_id = node_id;
         const leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
         defer impl.releaseLeafNode( io,cur_id);
-        if (leaf.records.items.len > 0) {
-            try it.setPosition(cur_id, leaf.records.items[0].key);
-            return Status.init(.SUCCESS);
+        {
+            // A writer changes leaf.records under the exclusive leaf lock, so the
+            // records are read under it shared, as in C++.
+            leaf.mutex.lockSharedUncancelable(io);
+            defer leaf.mutex.unlockShared(io);
+            beforeLeafRead(leaf);
+            if (leaf.records.items.len > 0) {
+                try it.setPosition(cur_id, leaf.records.items[0].key);
+                return Status.init(.SUCCESS);
+            }
         }
         node_id = leaf.next_id;
+            // Per leaf step, as C++ TreeDBMIteratorImpl::SetPositionFirst,
+            // ::SetPositionLast, ::Next and ::Previous.
+            const adjust_st = impl.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
     return Status.init(.NOT_FOUND_ERROR);
@@ -1819,12 +2317,21 @@ fn iterSetPositionLast( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
         const cur_id = node_id;
         const leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
         defer impl.releaseLeafNode( io,cur_id);
-        if (leaf.records.items.len > 0) {
-            const last_rec = leaf.records.items[leaf.records.items.len - 1];
-            try it.setPosition(cur_id, last_rec.key);
-            return Status.init(.SUCCESS);
+        {
+            leaf.mutex.lockSharedUncancelable(io);
+            defer leaf.mutex.unlockShared(io);
+            beforeLeafRead(leaf);
+            if (leaf.records.items.len > 0) {
+                const last_rec = leaf.records.items[leaf.records.items.len - 1];
+                try it.setPosition(cur_id, last_rec.key);
+                return Status.init(.SUCCESS);
+            }
         }
         node_id = leaf.prev_id;
+            // Per leaf step, as C++ TreeDBMIteratorImpl::SetPositionFirst,
+            // ::SetPositionLast, ::Next and ::Previous.
+            const adjust_st = impl.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
     return Status.init(.NOT_FOUND_ERROR);
@@ -1838,21 +2345,30 @@ fn iterNext( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
         const cur_id = node_id;
         const leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
         defer impl.releaseLeafNode( io,cur_id);
-        const idx = impl.lowerBoundRecords(leaf.records.items, cur_key);
-        // If we found the current key, advance past it.
-        const start = if (idx < leaf.records.items.len and
-            impl.key_comparator(leaf.records.items[idx].key, cur_key) == .eq)
-            idx + 1
-        else
-            idx;
-        if (start < leaf.records.items.len) {
-            try it.setPosition(cur_id, leaf.records.items[start].key);
-            return Status.init(.SUCCESS);
+        {
+            leaf.mutex.lockSharedUncancelable(io);
+            defer leaf.mutex.unlockShared(io);
+            beforeLeafRead(leaf);
+            const idx = impl.lowerBoundRecords(leaf.records.items, cur_key);
+            // If we found the current key, advance past it.
+            const start = if (idx < leaf.records.items.len and
+                impl.key_comparator(leaf.records.items[idx].key, cur_key) == .eq)
+                idx + 1
+            else
+                idx;
+            if (start < leaf.records.items.len) {
+                try it.setPosition(cur_id, leaf.records.items[start].key);
+                return Status.init(.SUCCESS);
+            }
         }
         node_id = leaf.next_id;
+            // Per leaf step, as C++ TreeDBMIteratorImpl::SetPositionFirst,
+            // ::SetPositionLast, ::Next and ::Previous.
+            const adjust_st = impl.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
-    return Status.init(.NOT_FOUND_ERROR);
+    return Status.init(.SUCCESS);
 }
 
 fn iterPrevious( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
@@ -1863,25 +2379,39 @@ fn iterPrevious( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
         const cur_id = node_id;
         const leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
         defer impl.releaseLeafNode( io,cur_id);
-        const idx = impl.lowerBoundRecords(leaf.records.items, cur_key);
-        if (idx > 0) {
-            try it.setPosition(cur_id, leaf.records.items[idx - 1].key);
-            return Status.init(.SUCCESS);
+        {
+            leaf.mutex.lockSharedUncancelable(io);
+            defer leaf.mutex.unlockShared(io);
+            beforeLeafRead(leaf);
+            const idx = impl.lowerBoundRecords(leaf.records.items, cur_key);
+            if (idx > 0) {
+                try it.setPosition(cur_id, leaf.records.items[idx - 1].key);
+                return Status.init(.SUCCESS);
+            }
         }
         node_id = leaf.prev_id;
+            // Per leaf step, as C++ TreeDBMIteratorImpl::SetPositionFirst,
+            // ::SetPositionLast, ::Next and ::Previous.
+            const adjust_st = impl.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
-    return Status.init(.NOT_FOUND_ERROR);
+    return Status.init(.SUCCESS);
 }
 
 fn iterJump( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8) !Status {
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const leaf = impl.searchTree(io, key) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
     defer impl.releaseLeafNode( io,leaf.id);
-    const idx = impl.lowerBoundRecords(leaf.records.items, key);
-    if (idx < leaf.records.items.len) {
-        try it.setPosition(leaf.id, leaf.records.items[idx].key);
-        return Status.init(.SUCCESS);
+    {
+        leaf.mutex.lockSharedUncancelable(io);
+        defer leaf.mutex.unlockShared(io);
+        beforeLeafRead(leaf);
+        const idx = impl.lowerBoundRecords(leaf.records.items, key);
+        if (idx < leaf.records.items.len) {
+            try it.setPosition(leaf.id, leaf.records.items[idx].key);
+            return Status.init(.SUCCESS);
+        }
     }
     // Key is beyond this leaf — advance to the next leaf's first record.
     var node_id = leaf.next_id;
@@ -1889,11 +2419,20 @@ fn iterJump( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8) !Status {
         const cur_id = node_id;
         const next_leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
         defer impl.releaseLeafNode( io,cur_id);
-        if (next_leaf.records.items.len > 0) {
-            try it.setPosition(cur_id, next_leaf.records.items[0].key);
-            return Status.init(.SUCCESS);
+        {
+            next_leaf.mutex.lockSharedUncancelable(io);
+            defer next_leaf.mutex.unlockShared(io);
+            beforeLeafRead(next_leaf);
+            if (next_leaf.records.items.len > 0) {
+                try it.setPosition(cur_id, next_leaf.records.items[0].key);
+                return Status.init(.SUCCESS);
+            }
         }
         node_id = next_leaf.next_id;
+            // Per leaf step, as C++ TreeDBMIteratorImpl::SetPositionFirst,
+            // ::SetPositionLast, ::Next and ::Previous.
+            const adjust_st = impl.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
     return Status.init(.NOT_FOUND_ERROR);
@@ -1903,25 +2442,30 @@ fn iterJumpLower( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const leaf = impl.searchTree(io, key) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
     defer impl.releaseLeafNode( io,leaf.id);
-    const idx = impl.lowerBoundRecords(leaf.records.items, key);
-    // Find the last record that is strictly less than (or equal to, if inclusive) key.
-    var found_idx: ?usize = null;
-    var found_leaf_id: i64 = 0;
-    var found_key: []const u8 = "";
-    if (inclusive and idx < leaf.records.items.len and
-        impl.key_comparator(leaf.records.items[idx].key, key) == .eq)
     {
-        found_idx = idx;
-        found_leaf_id = leaf.id;
-        found_key = leaf.records.items[idx].key;
-    } else if (idx > 0) {
-        found_idx = idx - 1;
-        found_leaf_id = leaf.id;
-        found_key = leaf.records.items[idx - 1].key;
-    }
-    if (found_idx != null) {
-        try it.setPosition(found_leaf_id, found_key);
-        return Status.init(.SUCCESS);
+        leaf.mutex.lockSharedUncancelable(io);
+        defer leaf.mutex.unlockShared(io);
+        beforeLeafRead(leaf);
+        const idx = impl.lowerBoundRecords(leaf.records.items, key);
+        // Find the last record that is strictly less than (or equal to, if inclusive) key.
+        var found_idx: ?usize = null;
+        var found_leaf_id: i64 = 0;
+        var found_key: []const u8 = "";
+        if (inclusive and idx < leaf.records.items.len and
+            impl.key_comparator(leaf.records.items[idx].key, key) == .eq)
+        {
+            found_idx = idx;
+            found_leaf_id = leaf.id;
+            found_key = leaf.records.items[idx].key;
+        } else if (idx > 0) {
+            found_idx = idx - 1;
+            found_leaf_id = leaf.id;
+            found_key = leaf.records.items[idx - 1].key;
+        }
+        if (found_idx != null) {
+            try it.setPosition(found_leaf_id, found_key);
+            return Status.init(.SUCCESS);
+        }
     }
     // Search previous leaves.
     var node_id = leaf.prev_id;
@@ -1929,12 +2473,21 @@ fn iterJumpLower( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
         const cur_id = node_id;
         const prev_leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
         defer impl.releaseLeafNode( io,cur_id);
-        if (prev_leaf.records.items.len > 0) {
-            const last_rec = prev_leaf.records.items[prev_leaf.records.items.len - 1];
-            try it.setPosition(cur_id, last_rec.key);
-            return Status.init(.SUCCESS);
+        {
+            prev_leaf.mutex.lockSharedUncancelable(io);
+            defer prev_leaf.mutex.unlockShared(io);
+            beforeLeafRead(prev_leaf);
+            if (prev_leaf.records.items.len > 0) {
+                const last_rec = prev_leaf.records.items[prev_leaf.records.items.len - 1];
+                try it.setPosition(cur_id, last_rec.key);
+                return Status.init(.SUCCESS);
+            }
         }
         node_id = prev_leaf.prev_id;
+            // Per leaf step, as C++ TreeDBMIteratorImpl::SetPositionFirst,
+            // ::SetPositionLast, ::Next and ::Previous.
+            const adjust_st = impl.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
     return Status.init(.NOT_FOUND_ERROR);
@@ -1944,27 +2497,41 @@ fn iterJumpUpper( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const leaf = impl.searchTree(io, key) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
     defer impl.releaseLeafNode( io,leaf.id);
-    const idx = impl.lowerBoundRecords(leaf.records.items, key);
-    var start: usize = idx;
-    if (!inclusive and idx < leaf.records.items.len and
-        impl.key_comparator(leaf.records.items[idx].key, key) == .eq)
     {
-        start = idx + 1;
-    }
-    if (start < leaf.records.items.len) {
-        try it.setPosition(leaf.id, leaf.records.items[start].key);
-        return Status.init(.SUCCESS);
+        leaf.mutex.lockSharedUncancelable(io);
+        defer leaf.mutex.unlockShared(io);
+        beforeLeafRead(leaf);
+        const idx = impl.lowerBoundRecords(leaf.records.items, key);
+        var start: usize = idx;
+        if (!inclusive and idx < leaf.records.items.len and
+            impl.key_comparator(leaf.records.items[idx].key, key) == .eq)
+        {
+            start = idx + 1;
+        }
+        if (start < leaf.records.items.len) {
+            try it.setPosition(leaf.id, leaf.records.items[start].key);
+            return Status.init(.SUCCESS);
+        }
     }
     var node_id = leaf.next_id;
     while (node_id != 0) {
         const cur_id = node_id;
         const next_leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
         defer impl.releaseLeafNode( io,cur_id);
-        if (next_leaf.records.items.len > 0) {
-            try it.setPosition(cur_id, next_leaf.records.items[0].key);
-            return Status.init(.SUCCESS);
+        {
+            next_leaf.mutex.lockSharedUncancelable(io);
+            defer next_leaf.mutex.unlockShared(io);
+            beforeLeafRead(next_leaf);
+            if (next_leaf.records.items.len > 0) {
+                try it.setPosition(cur_id, next_leaf.records.items[0].key);
+                return Status.init(.SUCCESS);
+            }
         }
         node_id = next_leaf.next_id;
+            // Per leaf step, as C++ TreeDBMIteratorImpl::SetPositionFirst,
+            // ::SetPositionLast, ::Next and ::Previous.
+            const adjust_st = impl.adjustCaches(io);
+            if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
     return Status.init(.NOT_FOUND_ERROR);
@@ -2200,16 +2767,11 @@ pub const TreeDBM = struct {
     }
 
     pub fn rebuild(self: *TreeDBM, io: std.Io) Status {
-        return self.impl.rebuildImpl(io);
+        return self.impl.rebuildImpl(io, .{}, false, false);
     }
 
     pub fn rebuildAdvanced(self: *TreeDBM, io: std.Io, params: TuningParameters, skip_broken_records: bool, sync_hard: bool) Status {
-        _ = skip_broken_records;
-        _ = sync_hard;
-        if (params.max_page_size > 0) self.impl.max_page_size = params.max_page_size;
-        if (params.max_branches > 0) self.impl.max_branches = params.max_branches;
-        if (params.max_cached_pages > 0) self.impl.max_cached_pages = params.max_cached_pages;
-        return self.impl.rebuildImpl(io);
+        return self.impl.rebuildImpl(io, params, skip_broken_records, sync_hard);
     }
 
     pub fn clear(self: *TreeDBM, io: std.Io) Status {
@@ -2316,15 +2878,15 @@ pub const TreeDBM = struct {
 
     /// Validates every hash-bucket chain in the underlying HashDBM storage.
     /// Matches C++ TreeDBM::ValidateHashBuckets().
-    pub fn validateHashBuckets(self: *TreeDBM) Status {
-        return self.impl.hash_dbm.validateHashBuckets();
+    pub fn validateHashBuckets(self: *TreeDBM, io: std.Io) Status {
+        return self.impl.hash_dbm.validateHashBuckets(io);
     }
 
     /// Scans all underlying HashDBM records for structural integrity.
-    /// Pass record_base=0 and end_offset=0 to scan the entire record area.
+    /// Pass record_base=-1 and end_offset=-1 to scan the entire record area.
     /// Matches C++ TreeDBM::ValidateRecords().
-    pub fn validateRecords(self: *TreeDBM, record_base: i64, end_offset: i64) Status {
-        return self.impl.hash_dbm.validateRecords(record_base, end_offset);
+    pub fn validateRecords(self: *TreeDBM, io: std.Io, record_base: i64, end_offset: i64) Status {
+        return self.impl.hash_dbm.validateRecords(io, record_base, end_offset);
     }
 
     pub fn append(self: *TreeDBM, io: std.Io, key: []const u8, value: []const u8, delim: []const u8) Status {
@@ -2670,7 +3232,7 @@ pub const TreeDBM = struct {
             const ni = try std.fmt.allocPrint(allocator, "{d}", .{self.impl.num_inner_nodes});
             defer allocator.free(ni);
             try add(&list, allocator, "num_inner_nodes", ni);
-            const tl = try std.fmt.allocPrint(allocator, "{d}", .{self.impl.tree_level});
+            const tl = try std.fmt.allocPrint(allocator, "{d}", .{@max(@as(i32, 1), self.impl.tree_level + 1)});
             defer allocator.free(tl);
             try add(&list, allocator, "tree_level", tl);
             const mps = try std.fmt.allocPrint(allocator, "{d}", .{self.impl.max_page_size});
@@ -2715,7 +3277,7 @@ pub const TreeDBM = struct {
             try add(&list, allocator, "key_comparator", kc_name);
 
             // Append renamed entries from the underlying HashDBM inspect output.
-            var hash_list = try self.impl.hash_dbm.inspect(allocator);
+            var hash_list = try self.impl.hash_dbm.inspect(allocator, io);
             defer {
                 for (hash_list.items) |pair| {
                     allocator.free(pair[0]);
@@ -3198,14 +3760,25 @@ pub const TreeDBM = struct {
         }
 
         pub fn process(self: *Cursor, io: std.Io, proc: anytype, writable: bool) Status {
+            // Each lock is held in the branch that calls iterProcess: a defer
+            // inside an if-block runs when that block ends, not at return.
             if (writable) {
-                self.dbm_impl.mutex.lockUncancelable(io);
-                defer self.dbm_impl.mutex.unlock(io);
-            } else {
+                // As in C++ TreeDBMIteratorImpl::Process: reorganisations queued
+                // by earlier writes run first, under the exclusive lock.
+                if (self.dbm_impl.reorg_ids.count() > 0) {
+                    self.dbm_impl.mutex.lockUncancelable(io);
+                    const reorg_st = self.dbm_impl.reorganizeTree(io);
+                    self.dbm_impl.mutex.unlock(io);
+                    if (!reorg_st.isOk()) return reorg_st;
+                }
+                // Shared, as C++: the reorganisation queue guards itself.
                 self.dbm_impl.mutex.lockSharedUncancelable(io);
                 defer self.dbm_impl.mutex.unlockShared(io);
+                return iterProcess(io, self.impl, proc, true);
             }
-            return iterProcess( io,self.impl, proc, writable);
+            self.dbm_impl.mutex.lockSharedUncancelable(io);
+            defer self.dbm_impl.mutex.unlockShared(io);
+            return iterProcess(io, self.impl, proc, false);
         }
     };
 
@@ -3340,28 +3913,11 @@ fn openTestDB(tmp_path: []const u8, params: TuningParameters) !TreeDBM {
     return db;
 }
 
-test "TreeDBM: basic set/get/remove" {
-    const tmp = "/tmp/tkrzw_tree_basic.tkt";
-    var db = try openTestDB(tmp, .{});
-    defer db.deinit(std.testing.io);
-
-    try testing.expect(db.set( std.testing.io,"hello", "world", true, null).isOk());
-    try testing.expect(db.set( std.testing.io,"foo", "bar", true, null).isOk());
-    try testing.expectEqual(@as(i64, 2), db.countSimple());
-
-    var val = ArrayList(u8).empty;
-    defer val.deinit(testing.allocator);
-    try testing.expect(db.get( std.testing.io,"hello", &val).isOk());
-    try testing.expectEqualStrings("world", val.items);
-
-    try testing.expect(db.get( std.testing.io,"missing", null).code == .NOT_FOUND_ERROR);
-    try testing.expect(db.remove( std.testing.io,"hello").isOk());
-    try testing.expect(db.get( std.testing.io,"hello", null).code == .NOT_FOUND_ERROR);
-    try testing.expectEqual(@as(i64, 1), db.countSimple());
-}
-
 test "TreeDBM: overwrite and duplication" {
-    const tmp = "/tmp/tkrzw_tree_overwrite.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "overwrite.tkt");
     var db = try openTestDB(tmp, .{});
     defer db.deinit(std.testing.io);
 
@@ -3379,7 +3935,10 @@ test "TreeDBM: overwrite and duplication" {
 }
 
 test "TreeDBM: sequential insertion and forward scan" {
-    const tmp = "/tmp/tkrzw_tree_seq.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "seq.tkt");
     var db = try openTestDB(tmp, .{ .max_page_size = 512, .max_branches = 4 });
     defer db.deinit(std.testing.io);
 
@@ -3393,27 +3952,29 @@ test "TreeDBM: sequential insertion and forward scan" {
     }
     try testing.expectEqual(@as(i64, N), db.countSimple());
 
+    // Every record in key order, across the leaves of a two-level tree.
     var it = try db.makeCursor(std.testing.io);
     defer it.deinit(std.testing.io);
     try testing.expect(it.first(std.testing.io).isOk());
-    var seen: usize = 0;
-    while (true) {
-        var k = ArrayList(u8).empty;
-        defer k.deinit(testing.allocator);
-        var v = ArrayList(u8).empty;
-        defer v.deinit(testing.allocator);
-        const st = it.get( std.testing.io,&k, &v);
-        if (st.code == .NOT_FOUND_ERROR) break;
-        try testing.expect(st.isOk());
-        seen += 1;
-        try testing.expect(it.next(std.testing.io).isOk() or seen == N);
-        if (seen == N) break;
+    var k = ArrayList(u8).empty;
+    defer k.deinit(testing.allocator);
+    var v = ArrayList(u8).empty;
+    defer v.deinit(testing.allocator);
+    for (0..N) |i| {
+        try testing.expect(it.get(std.testing.io, &k, &v).isOk());
+        try testing.expectEqualStrings(std.fmt.bufPrint(&key_buf, "key{d:04}", .{i}) catch unreachable, k.items);
+        try testing.expectEqualStrings(std.fmt.bufPrint(&val_buf, "val{d:04}", .{i}) catch unreachable, v.items);
+        const st = it.next(std.testing.io);
+        if (i + 1 < N) try testing.expect(st.isOk());
     }
-    try testing.expectEqual(N, seen);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, it.get(std.testing.io, null, null).code);
 }
 
 test "TreeDBM: reverse scan" {
-    const tmp = "/tmp/tkrzw_tree_rev.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "rev.tkt");
     var db = try openTestDB(tmp, .{ .max_page_size = 512, .max_branches = 4 });
     defer db.deinit(std.testing.io);
 
@@ -3426,24 +3987,31 @@ test "TreeDBM: reverse scan" {
         try testing.expect(db.set( std.testing.io,k, v, true, null).isOk());
     }
 
+    // Every record in reverse key order.
     var it = try db.makeCursor(std.testing.io);
     defer it.deinit(std.testing.io);
     try testing.expect(it.last(std.testing.io).isOk());
-    var count: usize = 0;
-    while (true) {
-        var k = ArrayList(u8).empty;
-        defer k.deinit(testing.allocator);
-        const st = it.get( std.testing.io,&k, null);
-        if (st.code == .NOT_FOUND_ERROR) break;
-        try testing.expect(st.isOk());
-        count += 1;
-        if (it.previous(std.testing.io).code == .NOT_FOUND_ERROR) break;
+    var k = ArrayList(u8).empty;
+    defer k.deinit(testing.allocator);
+    var v = ArrayList(u8).empty;
+    defer v.deinit(testing.allocator);
+    var i: usize = N;
+    while (i > 0) {
+        i -= 1;
+        try testing.expect(it.get(std.testing.io, &k, &v).isOk());
+        try testing.expectEqualStrings(std.fmt.bufPrint(&key_buf, "key{d:04}", .{i}) catch unreachable, k.items);
+        try testing.expectEqualStrings(std.fmt.bufPrint(&val_buf, "val{d:04}", .{i}) catch unreachable, v.items);
+        const st = it.previous(std.testing.io);
+        if (i > 0) try testing.expect(st.isOk());
     }
-    try testing.expectEqual(@as(usize, N), count);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, it.get(std.testing.io, null, null).code);
 }
 
 test "TreeDBM: jump iterator" {
-    const tmp = "/tmp/tkrzw_tree_jump.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "jump.tkt");
     var db = try openTestDB(tmp, .{});
     defer db.deinit(std.testing.io);
 
@@ -3468,7 +4036,10 @@ test "TreeDBM: jump iterator" {
 }
 
 test "TreeDBM: jumpLower / jumpUpper" {
-    const tmp = "/tmp/tkrzw_tree_bound.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "bound.tkt");
     var db = try openTestDB(tmp, .{});
     defer db.deinit(std.testing.io);
 
@@ -3507,7 +4078,10 @@ test "TreeDBM: jumpLower / jumpUpper" {
 }
 
 test "TreeDBM: processFirst and processEach" {
-    const tmp = "/tmp/tkrzw_tree_process.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "process.tkt");
     var db = try openTestDB(tmp, .{});
     defer db.deinit(std.testing.io);
 
@@ -3543,7 +4117,10 @@ test "TreeDBM: processFirst and processEach" {
 }
 
 test "TreeDBM: clear" {
-    const tmp = "/tmp/tkrzw_tree_clear.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "clear.tkt");
     var db = try openTestDB(tmp, .{});
     defer db.deinit(std.testing.io);
 
@@ -3554,7 +4131,10 @@ test "TreeDBM: clear" {
 }
 
 test "TreeDBM: synchronize and reopen" {
-    const tmp = "/tmp/tkrzw_tree_sync.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "sync.tkt");
     {
         var db = try openTestDB(tmp, .{});
         defer db.deinit(std.testing.io);
@@ -3574,21 +4154,49 @@ test "TreeDBM: synchronize and reopen" {
 }
 
 test "TreeDBM: rebuild" {
-    const tmp = "/tmp/tkrzw_tree_rebuild.tkt";
-    var db = try openTestDB(tmp, .{});
-    defer db.deinit(std.testing.io);
-
-    for (0..50) |i| {
-        var k: [8]u8 = undefined;
-        const ks = std.fmt.bufPrint(&k, "k{d:04}", .{i}) catch unreachable;
-        try testing.expect(db.set( std.testing.io,ks, "v", true, null).isOk());
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "rebuild.tkt");
+    // Upstream C++ on this scenario (tq-tree/oracle.cc): Rebuild succeeds and
+    // all 50 records read back, before and after reopening.
+    const Check = struct {
+        fn records(db: *TreeDBM) !void {
+            var k: [8]u8 = undefined;
+            var val = ArrayList(u8).empty;
+            defer val.deinit(testing.allocator);
+            for (0..50) |i| {
+                const ks = std.fmt.bufPrint(&k, "k{d:04}", .{i}) catch unreachable;
+                try testing.expect(db.get(std.testing.io, ks, &val).isOk());
+                try testing.expectEqualStrings("v", val.items);
+            }
+            try testing.expectEqual(@as(i64, 50), db.countSimple());
+        }
+    };
+    {
+        var db = try openTestDB(tmp, .{});
+        defer db.deinit(std.testing.io);
+        for (0..50) |i| {
+            var k: [8]u8 = undefined;
+            const ks = std.fmt.bufPrint(&k, "k{d:04}", .{i}) catch unreachable;
+            try testing.expect(db.set( std.testing.io,ks, "v", true, null).isOk());
+        }
+        try testing.expect(db.rebuild(std.testing.io).isOk());
+        try Check.records(&db);
+        try testing.expect(db.close(std.testing.io).isOk());
     }
-    try testing.expect(db.rebuild(std.testing.io).isOk());
-    try testing.expectEqual(@as(i64, 50), db.countSimple());
+    const sf = try file_mod.StdFile.create(testing.allocator);
+    var db = try TreeDBM.init(sf.asFile(), testing.allocator);
+    defer db.deinit(std.testing.io);
+    try testing.expect(db.open(std.testing.io, tmp, false, .{}).isOk());
+    try Check.records(&db);
 }
 
 test "TreeDBM: large values trigger splits" {
-    const tmp = "/tmp/tkrzw_tree_split.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "split.tkt");
     var db = try openTestDB(tmp, .{ .max_page_size = 256, .max_branches = 4 });
     defer db.deinit(std.testing.io);
 
@@ -3610,7 +4218,10 @@ test "TreeDBM: large values trigger splits" {
 }
 
 test "TreeDBM: getDatabaseType and setDatabaseType" {
-    const tmp = "/tmp/tkrzw_tree_dbtype.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "dbtype.tkt");
     {
         var db = try openTestDB(tmp, .{});
         defer db.deinit(std.testing.io);
@@ -3629,7 +4240,10 @@ test "TreeDBM: getDatabaseType and setDatabaseType" {
 }
 
 test "TreeDBM: opaque metadata" {
-    const tmp = "/tmp/tkrzw_tree_opaque.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "opaque.tkt");
     {
         var db = try openTestDB(tmp, .{});
         defer db.deinit(std.testing.io);
@@ -3641,8 +4255,24 @@ test "TreeDBM: opaque metadata" {
         const sf2 = try file_mod.StdFile.create(testing.allocator);
         var db = try TreeDBM.init(sf2.asFile(), testing.allocator);
         defer db.deinit(std.testing.io);
-        try testing.expect(db.open( std.testing.io,tmp, false, .{}).isOk());
-        try testing.expectEqualStrings("hello", db.getOpaqueMetadata());
+        try testing.expect(db.open(std.testing.io, tmp, false, .{}).isOk());
+        try testing.expectEqualStrings("hello\x00\x00\x00\x00\x00", db.getOpaqueMetadata());
+    }
+    {
+        const sf3 = try file_mod.StdFile.create(testing.allocator);
+        var db = try TreeDBM.init(sf3.asFile(), testing.allocator);
+        defer db.deinit(std.testing.io);
+        try testing.expect(db.open(std.testing.io, tmp, true, .{}).isOk());
+        const ten_with_nuls = "a\x00b\x00c\x00\x00\x00\x00\x00";
+        try testing.expect(db.setOpaqueMetadata(ten_with_nuls).isOk());
+        try testing.expect(db.close(std.testing.io).isOk());
+    }
+    {
+        const sf4 = try file_mod.StdFile.create(testing.allocator);
+        var db = try TreeDBM.init(sf4.asFile(), testing.allocator);
+        defer db.deinit(std.testing.io);
+        try testing.expect(db.open(std.testing.io, tmp, false, .{}).isOk());
+        try testing.expectEqualStrings("a\x00b\x00c\x00\x00\x00\x00\x00", db.getOpaqueMetadata());
     }
 }
 
@@ -3755,28 +4385,37 @@ test "TreeDBM: iterator forward traversal" {
     try testing.expect(db.close(std.testing.io).isOk());
 }
 
-// Mock UpdateLogger shared by TreeDBM logger tests.
+// Mock UpdateLogger shared by TreeDBM logger tests: records every call with
+// its arguments.
 const TreeMockLoggerCtx = struct {
-    writeSet_count: i32 = 0,
-    writeRemove_count: i32 = 0,
-    writeClear_count: i32 = 0,
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn add(mock: *TreeMockLoggerCtx, comptime fmt: []const u8, args: anytype) void {
+        const out = std.fmt.bufPrint(mock.buf[mock.len..], fmt, args) catch @panic("mock logger buffer full");
+        mock.len += out.len;
+    }
+
+    fn calls(mock: *const TreeMockLoggerCtx) []const u8 {
+        return mock.buf[0..mock.len];
+    }
 };
 
-fn treeMockWriteSet(ctx: *anyopaque, _: []const u8, _: []const u8) Status {
+fn treeMockWriteSet(ctx: *anyopaque, key: []const u8, value: []const u8) Status {
     const mock: *TreeMockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeSet_count += 1;
+    mock.add("set({s},{s});", .{ key, value });
     return Status.init(.SUCCESS);
 }
 
-fn treeMockWriteRemove(ctx: *anyopaque, _: []const u8) Status {
+fn treeMockWriteRemove(ctx: *anyopaque, key: []const u8) Status {
     const mock: *TreeMockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeRemove_count += 1;
+    mock.add("remove({s});", .{key});
     return Status.init(.SUCCESS);
 }
 
 fn treeMockWriteClear(ctx: *anyopaque) Status {
     const mock: *TreeMockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeClear_count += 1;
+    mock.add("clear();", .{});
     return Status.init(.SUCCESS);
 }
 
@@ -3805,19 +4444,20 @@ test "TreeDBM: UpdateLogger integration" {
     };
     db.setUpdateLogger(&mock_logger);
 
-    // set fires writeSet
+    // Upstream C++ on this sequence (tq-tree/oracle.cc) logs exactly
+    // WriteSet(key1, val1), WriteRemove(key1), WriteSet(key2, val2) and
+    // WriteClear(): nothing for the refused overwrite or the missing key.
     try testing.expect(db.set( std.testing.io,"key1", "val1", true, null).isOk());
-    try testing.expect(mock_ctx.writeSet_count > 0);
-
-    // remove fires writeRemove
+    try testing.expectEqualStrings("set(key1,val1);", mock_ctx.calls());
+    try testing.expectEqual(Code.DUPLICATION_ERROR, db.set(std.testing.io, "key1", "other", false, null).code);
+    try testing.expectEqualStrings("set(key1,val1);", mock_ctx.calls());
     try testing.expect(db.remove( std.testing.io,"key1").isOk());
-    try testing.expect(mock_ctx.writeRemove_count > 0);
-
-    // clear fires writeClear
+    try testing.expectEqualStrings("set(key1,val1);remove(key1);", mock_ctx.calls());
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, db.remove(std.testing.io, "missing").code);
+    try testing.expectEqualStrings("set(key1,val1);remove(key1);", mock_ctx.calls());
     try testing.expect(db.set( std.testing.io,"key2", "val2", true, null).isOk());
-    const pre_clear = mock_ctx.writeClear_count;
     try testing.expect(db.clear(std.testing.io).isOk());
-    try testing.expect(mock_ctx.writeClear_count > pre_clear);
+    try testing.expectEqualStrings("set(key1,val1);remove(key1);set(key2,val2);clear();", mock_ctx.calls());
 
     try testing.expect(db.close(std.testing.io).isOk());
 }
@@ -3856,9 +4496,13 @@ test "TreeDBM.*Multi: bulk set/get/remove/append" {
         }
         records.deinit();
     }
+    // Upstream C++ GetMulti on the same keys: NOT_FOUND_ERROR with
+    // key1=val1 and key2=val2 (tq-tree/oracle.cc).
     const get_st = db.getMulti( std.testing.io,&.{ "key1", "key2", "missing" }, &records);
     try testing.expectEqual(lib_common.Code.NOT_FOUND_ERROR, get_st.code);
     try testing.expectEqual(@as(usize, 2), records.count());
+    try testing.expectEqualStrings("val1", records.get("key1") orelse "(absent)");
+    try testing.expectEqualStrings("val2", records.get("key2") orelse "(absent)");
 
     // removeMulti: removes key1 and key2.
     try testing.expect(db.removeMulti( std.testing.io,&.{ "key1", "key2" }).isOk());
@@ -3954,4 +4598,1358 @@ test "TreeDBM: Zig-style iterator iterateFrom" {
 
     const third = try iter.next(std.testing.io);
     try testing.expect(third == null);
+}
+
+
+// ---------------------------------------------------------------------------
+// Tree structure and reorganisation regressions
+// ---------------------------------------------------------------------------
+
+fn tmpDbPath(tmp: *std.testing.TmpDir, buf: []u8, name: []const u8) ![]const u8 {
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try std.Io.Dir.realPathFile(tmp.dir, std.testing.io, ".", &dir_buf)];
+    return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name });
+}
+
+const TreeAudit = struct {
+    /// Heir or link children that do not load.
+    dangling: usize = 0,
+    /// Leaves reachable from the root.
+    tree_leaves: usize = 0,
+    /// Leaves on the first_id..next_id chain.
+    chain_leaves: usize = 0,
+    /// Chain leaves that the root does not reach.
+    chain_only: usize = 0,
+    /// Leaves whose records exceed max_page_size.
+    oversized: usize = 0,
+    /// Leaves reachable from the root that hold no record.
+    empty_leaves: usize = 0,
+    max_leaf_page: i32 = 0,
+
+    fn isConsistent(a: TreeAudit) bool {
+        return a.dangling == 0 and a.chain_only == 0 and a.tree_leaves == a.chain_leaves;
+    }
+};
+
+/// Walks every inner page from the root and the leaf chain from first_id, and
+/// checks that they describe the same set of leaves.
+fn auditTree(db: *TreeDBM) !TreeAudit {
+    const impl = db.impl;
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var out = TreeAudit{};
+    var seen: AutoHashMap(i64, void) = .{};
+    defer seen.deinit(alloc);
+    var stack = ArrayList(i64).empty;
+    defer stack.deinit(alloc);
+    try stack.append(alloc, impl.root_id);
+    while (stack.pop()) |id| {
+        if (id >= INNER_NODE_ID_BASE) {
+            const inner = impl.loadInnerNode(io, id, false) catch {
+                out.dangling += 1;
+                continue;
+            };
+            defer impl.releaseInnerNode(io, id);
+            try stack.append(alloc, inner.heir_id);
+            for (inner.links.items) |lnk| try stack.append(alloc, lnk.child);
+        } else {
+            const leaf = impl.loadLeafNode(io, id, false) catch {
+                out.dangling += 1;
+                continue;
+            };
+            defer impl.releaseLeafNode(io, id);
+            out.tree_leaves += 1;
+            if (leaf.records.items.len == 0) out.empty_leaves += 1;
+            out.max_leaf_page = @max(out.max_leaf_page, leaf.page_size);
+            if (leaf.page_size > impl.max_page_size) out.oversized += 1;
+            try seen.put(alloc, id, {});
+        }
+    }
+    var id = impl.first_id;
+    while (id != 0 and out.chain_leaves <= out.tree_leaves) {
+        const leaf = impl.loadLeafNode(io, id, false) catch {
+            out.dangling += 1;
+            break;
+        };
+        const next = leaf.next_id;
+        impl.releaseLeafNode(io, id);
+        out.chain_leaves += 1;
+        if (!seen.contains(id)) out.chain_only += 1;
+        id = next;
+    }
+    return out;
+}
+
+fn levelTwoKey(buf: []u8, i: usize) []const u8 {
+    return std.fmt.bufPrint(buf, "key{d:06}", .{i}) catch unreachable;
+}
+
+fn expectLevelTwoContents(db: *TreeDBM, n: usize, value: []const u8) !void {
+    var kb: [16]u8 = undefined;
+    var val = ArrayList(u8).empty;
+    defer val.deinit(testing.allocator);
+    for (0..n) |i| {
+        const st = db.get(std.testing.io, levelTwoKey(&kb, i), &val);
+        if (i % 3 == 0) {
+            try testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
+        } else {
+            try testing.expect(st.isOk());
+            try testing.expectEqualStrings(value, val.items);
+        }
+    }
+}
+
+/// Inserts n records, overwrites each in key order with a same-length value,
+/// removes every third key, then checks the contents through the writing
+/// handle, the tree structure, and the contents again after close and reopen.
+/// No synchronize: this pins the reorganisation alone.
+fn exerciseLevelTwoStore(path: []const u8, n: usize, params: TuningParameters) !void {
+    const io = std.testing.io;
+    const va = "value-a-000000-padding-padding";
+    const vb = "value-b-000000-padding-padding";
+    var kb: [16]u8 = undefined;
+    {
+        var db = try openTestDB(path, params);
+        defer db.deinit(io);
+        for (0..n) |i| try testing.expect(db.set(io, levelTwoKey(&kb, i), va, true, null).isOk());
+        // Inner pages with an inner parent: a parent's heir has a chain
+        // predecessor under a different parent only from here on.
+        try testing.expect(db.impl.tree_level >= 2);
+        for (0..n) |i| try testing.expect(db.set(io, levelTwoKey(&kb, i), vb, true, null).isOk());
+        for (0..n) |i| {
+            if (i % 3 == 0) try testing.expect(db.remove(io, levelTwoKey(&kb, i)).isOk());
+        }
+        try expectLevelTwoContents(&db, n, vb);
+        try testing.expect((try auditTree(&db)).isConsistent());
+        try testing.expect(db.close(io).isOk());
+    }
+    const sf = try file_mod.StdFile.create(testing.allocator);
+    var reader = try TreeDBM.init(sf.asFile(), testing.allocator);
+    defer reader.deinit(io);
+    try testing.expect(reader.open(io, path, false, .{}).isOk());
+    try expectLevelTwoContents(&reader, n, vb);
+    try testing.expect((try auditTree(&reader)).isConsistent());
+}
+
+test "TreeDBM: tree_level>=2 store survives overwrite and removal (small pages)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // 300 records at 512-byte pages and 8 branches reach tree_level 2, where a
+    // merge that takes the leaf-chain neighbour instead of a sibling under
+    // the same parent corrupts the tree.
+    try exerciseLevelTwoStore(try tmpDbPath(&tmp, &pb, "level2-small.tkt"), 300, .{ .max_page_size = 512, .max_branches = 8 });
+}
+
+
+test "TreeDBM: only a size change queues a reorganisation (C++ ProcessImpl)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // Small pages give many leaves from few records; the tuning does not
+    // change which writes queue a reorganisation.
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "reorg-queue.tkt"), .{ .max_page_size = 512 });
+    defer db.deinit(io);
+    const n: usize = 300;
+    var kb: [16]u8 = undefined;
+    for (0..n) |i| try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-a-000000-padding-padding", true, null).isOk());
+    const after_insert = try auditTree(&db);
+
+    // A same-length overwrite changes no page size, so the layout must not
+    // move: no merge cascade folding neighbours into oversized leaves.
+    for (0..n) |i| try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-b-000000-padding-padding", true, null).isOk());
+    const after_overwrite = try auditTree(&db);
+    try testing.expect(after_overwrite.isConsistent());
+    try testing.expectEqual(after_insert.tree_leaves, after_overwrite.tree_leaves);
+    try testing.expectEqual(after_insert.max_leaf_page, after_overwrite.max_leaf_page);
+
+    // Shorter values underfill pages, which must still be merged.
+    for (0..n) |i| try testing.expect(db.set(io, levelTwoKey(&kb, i), "v", true, null).isOk());
+    try testing.expect(db.synchronize(io, false).isOk());
+    const after_shrink = try auditTree(&db);
+    try testing.expect(after_shrink.isConsistent());
+    try testing.expect(after_shrink.tree_leaves < after_overwrite.tree_leaves);
+    var val = ArrayList(u8).empty;
+    defer val.deinit(testing.allocator);
+    for (0..n) |i| {
+        try testing.expect(db.get(io, levelTwoKey(&kb, i), &val).isOk());
+        try testing.expectEqualStrings("v", val.items);
+    }
+}
+
+
+test "TreeDBM: Cursor.process holds the database lock while the processor runs" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "cursor-lock.tkt"), .{});
+    defer db.deinit(io);
+    try testing.expect(db.set(io, "k", "v", true, null).isOk());
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try testing.expect(cur.first(io).isOk());
+    // A held lock, shared or exclusive, refuses tryLock.
+    const Probe = struct {
+        lock: *std.Io.RwLock,
+        found_free: bool = false,
+        pub fn processFull(p: *@This(), _: []const u8, _: []const u8) RecordAction {
+            if (p.lock.tryLock(std.testing.io)) {
+                p.found_free = true;
+                p.lock.unlock(std.testing.io);
+            }
+            return .noop;
+        }
+        pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+    };
+    for ([_]bool{ true, false }) |writable| {
+        var probe = Probe{ .lock = &db.impl.mutex };
+        try testing.expect(cur.process(io, &probe, writable).isOk());
+        try testing.expect(!probe.found_free);
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// synchronize / page cache regressions
+// ---------------------------------------------------------------------------
+
+/// Opens `path` read-only beside a writer that still holds it (hence no_lock)
+/// and checks that it holds exactly keys 0..n with generation `gen` values.
+fn expectSecondHandleSees(path: []const u8, n: usize, gen: u8) !void {
+    const io = std.testing.io;
+    const sf = try file_mod.StdFile.create(testing.allocator);
+    var r = try TreeDBM.init(sf.asFile(), testing.allocator);
+    defer r.deinit(io);
+    try testing.expect(r.open(io, path, false, .{ .no_lock = true }).isOk());
+    var kb: [16]u8 = undefined;
+    var vb: [48]u8 = undefined;
+    var val = ArrayList(u8).empty;
+    defer val.deinit(testing.allocator);
+    for (0..n) |i| {
+        try testing.expect(r.get(io, levelTwoKey(&kb, i), &val).isOk());
+        const v = std.fmt.bufPrint(&vb, "value-{c}-{d:06}-padding-padding", .{ gen, i }) catch unreachable;
+        try testing.expectEqualStrings(v, val.items);
+    }
+    try testing.expectEqual(@as(i64, @intCast(n)), r.countSimple());
+}
+
+fn writeGeneration(w: *TreeDBM, n: usize, gen: u8) !void {
+    var kb: [16]u8 = undefined;
+    var vb: [48]u8 = undefined;
+    for (0..n) |i| {
+        const v = std.fmt.bufPrint(&vb, "value-{c}-{d:06}-padding-padding", .{ gen, i }) catch unreachable;
+        try testing.expect(w.set(std.testing.io, levelTwoKey(&kb, i), v, true, null).isOk());
+    }
+}
+
+test "TreeDBM: synchronize makes writes readable by a second handle while the writer stays open" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ false, true }) |hard| {
+        var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try tmpDbPath(&tmp, &pb, if (hard) "sync-hard.tkt" else "sync-soft.tkt");
+        // Default page cache: no slot fills up, so a flush that only writes
+        // full slots writes nothing. Small pages spread the store over many
+        // leaves under inner pages.
+        var w = try openTestDB(path, .{ .max_page_size = 512 });
+        defer w.deinit(io);
+
+        // A fresh store: its root leaf has never been written.
+        try writeGeneration(&w, 1, 'a');
+        try testing.expect(w.synchronize(io, hard).isOk());
+        try expectSecondHandleSees(path, 1, 'a');
+
+        try writeGeneration(&w, 50, 'a');
+        try testing.expect(w.impl.tree_level >= 1);
+        try testing.expect(w.synchronize(io, hard).isOk());
+        try expectSecondHandleSees(path, 50, 'a');
+
+        // Pages the previous synchronize wrote, dirtied again.
+        try writeGeneration(&w, 50, 'b');
+        try testing.expect(w.synchronize(io, hard).isOk());
+        try expectSecondHandleSees(path, 50, 'b');
+    }
+}
+
+test "TreeDBM: synchronize writes a referenced page; close reports the reference" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "sync-ref.tkt");
+    {
+        var w = try openTestDB(path, .{});
+        defer w.deinit(io);
+        try writeGeneration(&w, 1, 'a');
+        // A reference that outlives every operation.
+        const root_id = w.impl.root_id;
+        const leaf = try w.impl.loadLeafNode(io, root_id, false);
+        try testing.expect(leaf.dirty);
+        // As C++ Synchronize: the referenced page is written and kept cached.
+        try testing.expect(w.synchronize(io, false).isOk());
+        try testing.expect(!leaf.dirty);
+        try expectSecondHandleSees(path, 1, 'a');
+        // As C++ Close: the page is written and the reference is an error.
+        try writeGeneration(&w, 1, 'b');
+        try testing.expectEqual(Code.UNKNOWN_ERROR, w.close(io).code);
+        w.impl.releaseLeafNode(io, root_id);
+    }
+    const sf = try file_mod.StdFile.create(testing.allocator);
+    var r = try TreeDBM.init(sf.asFile(), testing.allocator);
+    defer r.deinit(io);
+    try testing.expect(r.open(io, path, false, .{}).isOk());
+    var val = ArrayList(u8).empty;
+    defer val.deinit(testing.allocator);
+    try testing.expect(r.get(io, "key000000", &val).isOk());
+    try testing.expectEqualStrings("value-b-000000-padding-padding", val.items);
+}
+
+test "TreeDBM: synchronize, rebuild and close flush every page slot under the exclusive database lock" {
+    // reorganizeTree uses inner pages after releasing them, which is safe only
+    // while no page is flushed and evicted under it. C++ Synchronize, Rebuild
+    // and Close (tkrzw_dbm_tree.cc:919-955, 846-890, 511-530) hold mutex_
+    // exclusively around every FlushLeafCacheOne and FlushInnerCacheOne. A
+    // hook on entry to each flush tries the database lock shared from the same
+    // thread: that must fail. Single-threaded, no waiting. With the hook test
+    // on queued reorganisations below, this proves that a flush and a
+    // reorganisation exclude each other.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "flush-lock.tkt"), .{});
+    defer db.deinit(io);
+    const Probe = struct {
+        var leaf_flushes: usize = 0;
+        var inner_flushes: usize = 0;
+        var unlocked: usize = 0;
+        fn check(impl: *TreeDBMImpl, leaf: bool) void {
+            if (leaf) leaf_flushes += 1 else inner_flushes += 1;
+            if (impl.mutex.tryLockShared(std.testing.io)) {
+                unlocked += 1;
+                impl.mutex.unlockShared(std.testing.io);
+            }
+        }
+    };
+    const Op = enum { synchronize, rebuild, close };
+    var statuses: [3]Code = undefined;
+    var leaf_flushes: [3]usize = undefined;
+    var inner_flushes: [3]usize = undefined;
+    var unlocked: [3]usize = undefined;
+    inline for (@typeInfo(Op).@"enum".field_values, 0..) |value, i| {
+        const op: Op = @enumFromInt(value);
+        try writeGeneration(&db, 10, 'a' + @as(u8, i));
+        Probe.leaf_flushes = 0;
+        Probe.inner_flushes = 0;
+        Probe.unlocked = 0;
+        cache_flush_hook = &Probe.check;
+        const st = switch (op) {
+            .synchronize => db.synchronize(io, false),
+            .rebuild => db.rebuild(io),
+            .close => db.close(io),
+        };
+        cache_flush_hook = null;
+        statuses[i] = st.code;
+        leaf_flushes[i] = Probe.leaf_flushes;
+        inner_flushes[i] = Probe.inner_flushes;
+        unlocked[i] = Probe.unlocked;
+    }
+    try testing.expectEqualSlices(Code, &.{ .SUCCESS, .SUCCESS, .SUCCESS }, &statuses);
+    // Precondition: every flush was seen. Synchronize and Rebuild flush each
+    // slot once in the pass slot by slot and once in Flush*CacheAll; Close
+    // only in Flush*CacheAll.
+    const n = NUM_PAGE_SLOTS;
+    try testing.expectEqualSlices(usize, &.{ 2 * n, 2 * n, n }, &leaf_flushes);
+    try testing.expectEqualSlices(usize, &.{ 2 * n, 2 * n, n }, &inner_flushes);
+    try testing.expectEqualSlices(usize, &.{ 0, 0, 0 }, &unlocked);
+}
+
+test "TreeDBM: synchronize refuses a read-only database (C++ Synchronize)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "sync-ro.tkt");
+    {
+        var w = try openTestDB(path, .{});
+        defer w.deinit(io);
+        try writeGeneration(&w, 1, 'a');
+    }
+    const sf = try file_mod.StdFile.create(testing.allocator);
+    var r = try TreeDBM.init(sf.asFile(), testing.allocator);
+    defer r.deinit(io);
+    try testing.expect(r.open(io, path, false, .{}).isOk());
+    try testing.expectEqual(Code.PRECONDITION_ERROR, r.synchronize(io, false).code);
+}
+
+test "TreeDBM: a tiny page cache keeps a tree_level>=2 store intact" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // One page per slot. Four branches give this store far more inner pages
+    // than the 64 inner slots hold, so inner pages are evicted as well as
+    // leaves (with the default 256 branches there are fewer inner pages than
+    // slots and no inner page is ever evicted).
+    try exerciseLevelTwoStore(try tmpDbPath(&tmp, &pb, "tiny-cache.tkt"), 1000, .{ .max_page_size = 512, .max_branches = 4, .max_cached_pages = 8 });
+}
+
+test "TreeDBM: reorganising a leaf refuses a key that leads to another leaf" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "trace-mismatch.tkt"), .{ .max_page_size = 512, .max_branches = 4 });
+    defer db.deinit(io);
+
+    var kb: [16]u8 = undefined;
+    for (0..300) |i| {
+        try testing.expect(db.set(io, levelTwoKey(&kb, i), "value", true, null).isOk());
+    }
+    try testing.expect(db.impl.tree_level >= 2);
+    const impl = db.impl;
+
+    // The queued key of the first leaf leads back to it.
+    {
+        impl.mutex.lockUncancelable(io);
+        defer impl.mutex.unlock(io);
+        const leaf = try impl.loadLeafNode(io, impl.first_id, false);
+        defer impl.releaseLeafNode(io, leaf.id);
+        try testing.expect((try impl.divideNodes(io, leaf, leaf.records.items[0].key)).isOk());
+    }
+    try testing.expect((try auditTree(&db)).isConsistent());
+
+    // A key outside the leaf leads elsewhere: the tree is damaged, so the
+    // reorganisation must stop instead of adding a link to the wrong parent.
+    {
+        impl.mutex.lockUncancelable(io);
+        defer impl.mutex.unlock(io);
+        const leaf = try impl.loadLeafNode(io, impl.first_id, false);
+        defer impl.releaseLeafNode(io, leaf.id);
+        try testing.expectError(error.BrokenData, impl.divideNodes(io, leaf, "zzzz"));
+    }
+}
+
+test "TreeDBM: iterator moves read leaf records under the leaf lock" {
+    // A writer reorders leaf.records under the exclusive leaf lock while it
+    // holds the database lock only shared, so C++ TreeDBMIteratorImpl reads a
+    // leaf's records under std::shared_lock on the leaf. A hook runs where
+    // each move reads a leaf's records and tries to take the leaf lock
+    // exclusively: that must fail. Single-threaded, no waiting.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "iter-leaf-lock.tkt"), .{});
+    defer db.deinit(io);
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |k| {
+        try testing.expect(db.set(io, k, "v", true, null).isOk());
+    }
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+
+    const Probe = struct {
+        var reads: usize = 0;
+        var unlocked: usize = 0;
+        fn check(leaf: *TreeLeafNode) void {
+            reads += 1;
+            if (leaf.mutex.tryLock(std.testing.io)) {
+                unlocked += 1;
+                leaf.mutex.unlock(std.testing.io);
+            }
+        }
+    };
+    const Move = enum { first, last, next, previous, jump, jump_lower, jump_upper };
+    var reads: [7]usize = @splat(0);
+    var unlocked: [7]usize = @splat(0);
+    inline for (@typeInfo(Move).@"enum".field_values, 0..) |value, i| {
+        const move: Move = @enumFromInt(value);
+        try testing.expect(cur.jump(io, "c").isOk());
+        Probe.reads = 0;
+        Probe.unlocked = 0;
+        leaf_read_hook = &Probe.check;
+        const st = switch (move) {
+            .first => cur.first(io),
+            .last => cur.last(io),
+            .next => cur.next(io),
+            .previous => cur.previous(io),
+            .jump => cur.jump(io, "c"),
+            .jump_lower => cur.jumpLower(io, "c", true),
+            .jump_upper => cur.jumpUpper(io, "c", true),
+        };
+        leaf_read_hook = null;
+        try testing.expect(st.isOk());
+        reads[i] = Probe.reads;
+        unlocked[i] = Probe.unlocked;
+    }
+    for (std.enums.values(Move), 0..) |move, i| {
+        if (reads[i] == 0 or unlocked[i] != 0) std.debug.print("{s}: {d} leaf reads, {d} without the leaf lock\n", .{ @tagName(move), reads[i], unlocked[i] });
+    }
+    for (reads) |r| try testing.expect(r > 0);
+    const none: [7]usize = @splat(0);
+    try testing.expectEqualSlices(usize, &none, &unlocked);
+}
+
+test "TreeDBM: a read-only scan keeps the leaf cache within its capacity" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // One page per slot, so a scan of the whole file must evict as it goes.
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "scan-cache.tkt"), .{ .max_page_size = 512, .max_cached_pages = 8 });
+    defer db.deinit(io);
+    // 3000 records fill 333 leaves, above the 4 * NUM_PAGE_SLOTS = 256 pages
+    // the cache may hold after the scan.
+    var kb: [16]u8 = undefined;
+    for (0..3000) |i| {
+        try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
+    }
+    const impl = db.impl;
+    const Counter = struct {
+        n: usize = 0,
+        fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+        fn processFull(self: *@This(), _: []const u8, _: []const u8) RecordAction {
+            self.n += 1;
+            return .noop;
+        }
+    };
+    var counter = Counter{};
+    try testing.expect(db.processEach(io, &counter, false).isOk());
+    try testing.expectEqual(@as(usize, 3000), counter.n);
+
+    var cached: usize = 0;
+    for (&impl.leaf_slots) |*slot| cached += slot.cache.count();
+    // Every leaf of the file was loaded by the scan; a cache with one page per
+    // slot must not have kept them all. adjustCaches trims one slot every
+    // ADJUST_CACHES_INV_FREQ leaf steps, so a slot holds the pages it took since
+    // its last trim on top of its one page.
+    try testing.expect((try auditTree(&db)).tree_leaves > 4 * NUM_PAGE_SLOTS);
+    try testing.expect(cached <= 4 * NUM_PAGE_SLOTS);
+}
+
+test "TreeDBM: reorganisations are queued under the queue's own lock" {
+    // Writers queue reorganisations while they hold the database lock only
+    // shared, so several can insert at once; C++ keeps reorg_ids_ in an
+    // AtomicSet for that reason. A hook runs right before each insertion and
+    // tries the queue's lock: that must fail. Single-threaded, no waiting.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "queue-lock.tkt"), .{ .max_page_size = 512, .max_branches = 8 });
+    defer db.deinit(io);
+    const Probe = struct {
+        var inserts: usize = 0;
+        var unlocked: usize = 0;
+        fn check(queue: *ReorgQueue) void {
+            inserts += 1;
+            if (queue.mutex.tryLock()) {
+                unlocked += 1;
+                queue.mutex.unlock();
+            }
+        }
+    };
+    Probe.inserts = 0;
+    Probe.unlocked = 0;
+    reorg_insert_hook = &Probe.check;
+    defer reorg_insert_hook = null;
+    // Small pages: the writes divide leaves, and each division is queued.
+    var kb: [16]u8 = undefined;
+    for (0..200) |i| {
+        try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
+    }
+    try testing.expect(db.close(io).isOk());
+    try testing.expect(Probe.inserts > 0);
+    try testing.expectEqual(@as(usize, 0), Probe.unlocked);
+}
+
+test "TreeDBM: removals through processEach queue a reorganisation" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "each-reorg.tkt"), .{ .max_page_size = 512 });
+    defer db.deinit(io);
+    var kb: [16]u8 = undefined;
+    for (0..400) |i| {
+        try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
+    }
+    // Upstream C++ stores this as 44 leaf pages (tq-tree/oracle.cc, counted
+    // in the file after Synchronize).
+    const leaves_before = (try auditTree(&db)).tree_leaves;
+    try testing.expectEqual(@as(usize, 44), leaves_before);
+
+    // Remove nine of every ten records.
+    const Remover = struct {
+        n: usize = 0,
+        removed: usize = 0,
+        fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+        fn processFull(self: *@This(), _: []const u8, _: []const u8) RecordAction {
+            self.n += 1;
+            if (self.n % 10 == 0) return .noop;
+            self.removed += 1;
+            return .remove;
+        }
+    };
+    var remover = Remover{};
+    try testing.expect(db.processEach(io, &remover, true).isOk());
+    try testing.expectEqual(@as(usize, 360), remover.removed);
+
+    // Queued leaves are reorganised by the next write. Upstream C++ ends with
+    // 4 leaf pages here and this port with 3 (a divergence reported for
+    // triage, not pinned), so only the bound is asserted.
+    for (0..3) |i| {
+        const k = std.fmt.bufPrint(&kb, "zz-{d}", .{i}) catch unreachable;
+        try testing.expect(db.set(io, k, "v", true, null).isOk());
+    }
+    const leaves_after = (try auditTree(&db)).tree_leaves;
+    if (leaves_after >= @divTrunc(leaves_before, 2)) std.debug.print("leaves before={d} after={d}\n", .{ leaves_before, leaves_after });
+    try testing.expect(leaves_after < @divTrunc(leaves_before, 2));
+    try testing.expect((try auditTree(&db)).isConsistent());
+    try testing.expectEqual(@as(i64, 43), db.countSimple());
+}
+
+test "TreeDBM: underfull inner pages are merged after removals" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const params: TuningParameters = .{ .max_page_size = 512, .max_branches = 8 };
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "inner-merge.tkt"), params);
+    defer db.deinit(io);
+    // 1500 records already give tree_level 3.
+    const n = 1500;
+    var kb: [16]u8 = undefined;
+    for (0..n) |i| {
+        try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
+    }
+    const level_full = db.impl.tree_level;
+    try testing.expect(level_full >= 3);
+
+    // Keep one key in twenty.
+    for (0..n) |i| {
+        if (i % 20 == 0) continue;
+        try testing.expect(db.remove(io, levelTwoKey(&kb, i)).isOk());
+    }
+    try testing.expect(db.synchronize(io, false).isOk());
+    try testing.expect((try auditTree(&db)).isConsistent());
+    try testing.expectEqual(@as(i64, n / 20), db.countSimple());
+
+    const impl = db.impl;
+    const half: usize = @intCast(@divTrunc(params.max_branches, 2));
+    // Walk the inner pages from the root.
+    var stack = ArrayList(i64).empty;
+    defer stack.deinit(std.testing.allocator);
+    try stack.append(std.testing.allocator, impl.root_id);
+    while (stack.pop()) |id| {
+        const node = try impl.loadInnerNode(io, id, false);
+        defer impl.releaseInnerNode(io, id);
+        if (node.links.items.len < half) {
+            // Allowed only for the root or for a page that is the only child
+            // of its parent.
+            if (id != impl.root_id) {
+                // Find its parent to prove it is an only child.
+                var is_only_child = false;
+                var ps = ArrayList(i64).empty;
+                defer ps.deinit(std.testing.allocator);
+                try ps.append(std.testing.allocator, impl.root_id);
+                while (ps.pop()) |pid| {
+                    const p = try impl.loadInnerNode(io, pid, false);
+                    defer impl.releaseInnerNode(io, pid);
+                    if (p.heir_id == id) {
+                        is_only_child = p.links.items.len == 0;
+                        break;
+                    }
+                    if (p.heir_id >= INNER_NODE_ID_BASE) try ps.append(std.testing.allocator, p.heir_id);
+                    for (p.links.items) |lnk| if (lnk.child >= INNER_NODE_ID_BASE) try ps.append(std.testing.allocator, lnk.child);
+                }
+                try testing.expect(is_only_child);
+            }
+        }
+        if (node.heir_id >= INNER_NODE_ID_BASE) try stack.append(std.testing.allocator, node.heir_id);
+        for (node.links.items) |lnk| if (lnk.child >= INNER_NODE_ID_BASE) try stack.append(std.testing.allocator, lnk.child);
+    }
+    // With n / 20 records left the tree is shallower than the full one.
+    try testing.expect(impl.tree_level < level_full);
+}
+
+test "TreeDBM: merging inner pages releases only page ids" {
+    // mergeNodes merges an underfull inner page into its previous sibling,
+    // or into its next one (always when it is its parent's heir), and the
+    // page merged away is freed. Every id handed to releaseInnerNode must
+    // still be an inner page id, since one read from a freed page is
+    // whatever the allocator left there, and every sibling that stays must
+    // be released, or close reports it as still referenced. Removing most
+    // keys of the middle third of the tree runs both kinds of merge, with
+    // pages on both sides.
+    const io = std.testing.io;
+    const Probe = struct {
+        var released: usize = 0;
+        var bad: usize = 0;
+        var first_bad: i64 = 0;
+        var merged_with_prev: usize = 0;
+        var merged_with_next: usize = 0;
+        fn release(impl: *TreeDBMImpl, id: i64) void {
+            released += 1;
+            const valid = id >= INNER_NODE_ID_BASE and id <= INNER_NODE_ID_BASE + impl.num_inner_nodes;
+            if (!valid) {
+                if (bad == 0) first_bad = id;
+                bad += 1;
+            }
+        }
+        fn merge(with_next: bool) void {
+            if (with_next) merged_with_next += 1 else merged_with_prev += 1;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const params: TuningParameters = .{ .max_page_size = 512, .max_branches = 8 };
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "inner-release.tkt"), params);
+    defer db.deinit(io);
+    // 1500 records already give tree_level 3.
+    const n = 1500;
+    var kb: [16]u8 = undefined;
+    for (0..n) |i| {
+        try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
+    }
+    try testing.expect(db.impl.tree_level >= 3);
+
+    inner_release_hook = &Probe.release;
+    inner_merge_hook = &Probe.merge;
+    var removed: i64 = 0;
+    var remove_failures: usize = 0;
+    for (n / 3..2 * n / 3) |i| {
+        if (i % 20 == 0) continue;
+        if (!db.remove(io, levelTwoKey(&kb, i)).isOk()) remove_failures += 1;
+        removed += 1;
+    }
+    inner_release_hook = null;
+    inner_merge_hook = null;
+    if (Probe.merged_with_prev == 0 or Probe.merged_with_next == 0 or Probe.bad != 0) {
+        std.debug.print("inner merges: {d} into the previous page, {d} into the next; {d} releases, {d} not a page id (first 0x{x})\n", .{
+            Probe.merged_with_prev, Probe.merged_with_next, Probe.released, Probe.bad, @as(u64, @bitCast(Probe.first_bad)),
+        });
+    }
+    try testing.expectEqual(@as(usize, 0), remove_failures);
+    // Precondition: both kinds of merge ran.
+    try testing.expect(Probe.merged_with_prev > 0);
+    try testing.expect(Probe.merged_with_next > 0);
+    try testing.expectEqual(@as(usize, 0), Probe.bad);
+    try testing.expect((try auditTree(&db)).isConsistent());
+    try testing.expectEqual(@as(i64, n) - removed, db.countSimple());
+    try testing.expect(db.close(io).isOk());
+}
+
+test "TreeDBM: queued reorganisations run under the exclusive database lock" {
+    // divideNodes and mergeNodes use an inner page after releasing it, which
+    // is safe only while the exclusive lock keeps every flush and eviction
+    // out. C++ runs ReorganizeTree under std::lock_guard on mutex_ in Process,
+    // ProcessFirst, ProcessEach, Synchronize and Close (tkrzw_dbm_tree.cc:553,
+    // 657, 714, 919, 511). reorg_release_hook
+    // runs right after such a release and tries the database lock shared from
+    // the same thread: that must fail. Single-threaded, no waiting.
+    const io = std.testing.io;
+    const Probe = struct {
+        var hits: usize = 0;
+        var unlocked: usize = 0;
+        fn check(impl: *TreeDBMImpl) void {
+            hits += 1;
+            if (impl.mutex.tryLockShared(std.testing.io)) {
+                unlocked += 1;
+                impl.mutex.unlockShared(std.testing.io);
+            }
+        }
+    };
+    const Op = enum { set, process_first, process_each, synchronize, close };
+    var statuses: [5]Code = undefined;
+    var hits: [5]usize = undefined;
+    var unlocked: [5]usize = undefined;
+    inline for (@typeInfo(Op).@"enum".field_values, 0..) |value, op_index| {
+        const op: Op = @enumFromInt(value);
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var db = try openTestDB(try tmpDbPath(&tmp, &pb, "reorg-lock.tkt"), .{ .max_page_size = 512, .max_branches = 8 });
+        defer db.deinit(io);
+        // Write until a leaf under an inner page is queued for division; the
+        // next writing call runs the queue.
+        var kb: [16]u8 = undefined;
+        var i: usize = 0;
+        while (db.impl.tree_level < 1 or db.impl.reorg_ids.count() == 0) : (i += 1) {
+            try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
+        }
+        Probe.hits = 0;
+        Probe.unlocked = 0;
+        reorg_release_hook = &Probe.check;
+        var noop = NoopProc{};
+        const st = switch (op) {
+            .set => db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null),
+            .process_first => db.processFirst(io, &noop, true),
+            .process_each => db.processEach(io, &noop, true),
+            .synchronize => db.synchronize(io, false),
+            .close => db.close(io),
+        };
+        reorg_release_hook = null;
+        statuses[op_index] = st.code;
+        hits[op_index] = Probe.hits;
+        unlocked[op_index] = Probe.unlocked;
+    }
+    try testing.expectEqualSlices(Code, &.{ .SUCCESS, .SUCCESS, .SUCCESS, .SUCCESS, .SUCCESS }, &statuses);
+    // Precondition: each call ran a reorganisation that reached the hook.
+    for (hits) |h| try testing.expect(h > 0);
+    try testing.expectEqualSlices(usize, &.{ 0, 0, 0, 0, 0 }, &unlocked);
+}
+
+test "TreeDBM: processFirst over emptied leaves releases each page once" {
+    // A writing processEach empties the leaves at the front. The read-only
+    // processFirst that follows runs no queued reorganisation (C++
+    // ProcessFirst only does so for a writing call), so it steps over every
+    // empty leaf before it reaches a record, loading and releasing each one.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "first-over-empty.tkt"), .{ .max_page_size = 512, .max_branches = 4 });
+    defer db.deinit(io);
+    var kb: [16]u8 = undefined;
+    for (0..2000) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+        try testing.expect(db.set(io, k, "v", true, null).isOk());
+    }
+    const Remover = struct {
+        pub fn processFull(_: *@This(), key: []const u8, _: []const u8) RecordAction {
+            return if (std.mem.order(u8, key, "k001500") == .lt) .remove else .noop;
+        }
+        pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+    };
+    var remover = Remover{};
+    try testing.expect(db.processEach(io, &remover, true).isOk());
+
+    // Precondition: the walk starts on empty leaves.
+    var empty_in_front: usize = 0;
+    var id = db.impl.first_id;
+    while (id != 0) {
+        const leaf = try db.impl.loadLeafNode(io, id, false);
+        defer db.impl.releaseLeafNode(io, leaf.id);
+        if (leaf.records.items.len > 0) break;
+        empty_in_front += 1;
+        id = leaf.next_id;
+    }
+    try testing.expect(empty_in_front > 1);
+
+    const Reader = struct {
+        key: [16]u8 = undefined,
+        len: usize = 0,
+        pub fn processFull(r: *@This(), key: []const u8, _: []const u8) RecordAction {
+            @memcpy(r.key[0..key.len], key);
+            r.len = key.len;
+            return .noop;
+        }
+        pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+    };
+    for (0..3) |_| {
+        var reader = Reader{};
+        try testing.expect(db.processFirst(io, &reader, false).isOk());
+        try testing.expectEqualStrings("k001500", reader.key[0..reader.len]);
+    }
+    // Every page that was loaded has been released exactly once.
+    var held: usize = 0;
+    var over_released: usize = 0;
+    for (&db.impl.leaf_slots) |*slot| {
+        var it = slot.cache.map.iterator();
+        while (it.next()) |e| {
+            const rc = e.value_ptr.*.ref_count.load(.acquire);
+            if (rc > 0) held += 1;
+            if (rc < 0) over_released += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), held);
+    try testing.expectEqual(@as(usize, 0), over_released);
+    try testing.expect(db.close(io).isOk());
+}
+
+// ---------------------------------------------------------------------------
+// Red tests for defects found in review that predate fix/tree-cxx-parity.
+// Expected values were checked against upstream C++ Tkrzw 1.0.34 running the
+// same scenario.
+// ---------------------------------------------------------------------------
+
+fn fillSmallPages(db: *TreeDBM, n: usize) !void {
+    var kb: [16]u8 = undefined;
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+        try testing.expect(db.set(std.testing.io, k, "v", true, null).isOk());
+    }
+}
+
+/// Counts the keys k000000..k(n-1) that do not read back as "v" although
+/// they are outside [gone_lo, gone_hi), or that read back although inside.
+fn wrongReads(db: *TreeDBM, n: usize, gone_lo: usize, gone_hi: usize) !usize {
+    var kb: [16]u8 = undefined;
+    var got = std.ArrayList(u8).empty;
+    defer got.deinit(testing.allocator);
+    var wrong: usize = 0;
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+        got.clearRetainingCapacity();
+        const found = db.get(std.testing.io, k, &got).isOk();
+        const kept = i < gone_lo or i >= gone_hi;
+        if (found != kept or (kept and !std.mem.eql(u8, "v", got.items))) wrong += 1;
+    }
+    return wrong;
+}
+
+fn leafInChain(db: *TreeDBM, wanted: i64) !bool {
+    const io = std.testing.io;
+    var id = db.impl.first_id;
+    while (id != 0) {
+        if (id == wanted) return true;
+        const leaf = try db.impl.loadLeafNode(io, id, false);
+        defer db.impl.releaseLeafNode(io, leaf.id);
+        id = leaf.next_id;
+    }
+    return false;
+}
+
+const RemoveRange = struct {
+    lo: []const u8,
+    hi: []const u8,
+    pub fn processFull(p: *@This(), key: []const u8, _: []const u8) RecordAction {
+        const inside = std.mem.order(u8, key, p.lo) != .lt and std.mem.order(u8, key, p.hi) == .lt;
+        return if (inside) .remove else .noop;
+    }
+    pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+        return .noop;
+    }
+};
+
+const NoopProc = struct {
+    pub fn processFull(_: *@This(), _: []const u8, _: []const u8) RecordAction {
+        return .noop;
+    }
+    pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+        return .noop;
+    }
+};
+
+const CountProc = struct {
+    n: usize = 0,
+    pub fn processFull(p: *@This(), _: []const u8, _: []const u8) RecordAction {
+        p.n += 1;
+        return .noop;
+    }
+    pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+        return .noop;
+    }
+};
+
+test "TreeDBM: leaves emptied by processEach are merged at the next write" {
+    // C++ CheckLeafNodeToMerge (tkrzw_dbm_tree.cc:1663) merges any non-root
+    // leaf under half a page; it has no exception for an empty leaf. The
+    // removed range starts after the first leaf, so the first-leaf exclusion
+    // (tested separately) plays no part. Upstream C++ on this scenario, built
+    // without libc++ hardening: count 501, every record reads back, 20 leaf
+    // pages, none empty. With FreeBSD's default hardening it traps instead:
+    // its ProcessImpl calls records.front() on the emptied leaf (undefined
+    // behaviour; unhardened it reads the removed record's key, which is what
+    // this port's fallback key does).
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "each-drain.tkt"), .{ .max_page_size = 512, .max_branches = 4 });
+    defer db.deinit(io);
+    try fillSmallPages(&db, 2000);
+    var proc = RemoveRange{ .lo = "k000100", .hi = "k001600" };
+    try testing.expect(db.processEach(io, &proc, true).isOk());
+    // Precondition: the pass emptied leaves, and not the first one.
+    const emptied = try auditTree(&db);
+    try testing.expect(emptied.empty_leaves > 1);
+    {
+        const first = try db.impl.loadLeafNode(io, db.impl.first_id, false);
+        defer db.impl.releaseLeafNode(io, first.id);
+        try testing.expect(first.records.items.len > 0);
+    }
+    // A plain write runs every queued reorganisation.
+    try testing.expect(db.set(io, "z", "v", true, null).isOk());
+    const after = try auditTree(&db);
+    const wrong = try wrongReads(&db, 2000, 100, 1600);
+    const count = db.countSimple();
+    try testing.expect(db.close(io).isOk());
+    if (after.empty_leaves != 0 or !after.isConsistent() or count != 501 or wrong != 0) {
+        std.debug.print("empty leaves {d} -> {d}; consistent={}; count={d}; wrong reads={d}\n", .{ emptied.empty_leaves, after.empty_leaves, after.isConsistent(), count, wrong });
+    }
+    try testing.expectEqual(@as(usize, 0), after.empty_leaves);
+    try testing.expect(after.isConsistent());
+    try testing.expectEqual(@as(i64, 501), count);
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "TreeDBM: the first leaf is merged when it falls under half a page" {
+    // C++ CheckLeafNodeToMerge excludes only the root. Upstream C++ on this
+    // scenario: first_id goes from 1 to 2, the leaf pages go from 80 to 79,
+    // and every remaining record reads back.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var db = try openTestDB(try tmpDbPath(&tmp, &pb, "first-leaf.tkt"), .{ .max_page_size = 512, .max_branches = 4 });
+    defer db.deinit(io);
+    try fillSmallPages(&db, 2000);
+    try testing.expect(db.set(io, "z", "v", true, null).isOk());
+    const first_before = db.impl.first_id;
+    const before = try auditTree(&db);
+    try testing.expect(db.remove(io, "k000000").isOk());
+    // Precondition: one removal takes the first leaf under half a page. It is
+    // checked before the next write, which may already merge the leaf.
+    {
+        const first = try db.impl.loadLeafNode(io, first_before, false);
+        defer db.impl.releaseLeafNode(io, first.id);
+        if (first.page_size >= @divTrunc(db.impl.max_page_size, 2)) {
+            std.debug.print("first leaf: {d} bytes after one removal, half a page is {d}\n", .{ first.page_size, @divTrunc(db.impl.max_page_size, 2) });
+        }
+        try testing.expect(first.page_size < @divTrunc(db.impl.max_page_size, 2));
+    }
+    for ([_][]const u8{ "k000001", "k000002" }) |k| try testing.expect(db.remove(io, k).isOk());
+    // An overwrite with a value of the same size runs the queued
+    // reorganisation and neither grows nor shrinks a leaf.
+    try testing.expect(db.set(io, "k000500", "v", true, null).isOk());
+    const after = try auditTree(&db);
+    const first_after = db.impl.first_id;
+    const wrong = try wrongReads(&db, 2000, 0, 3);
+    try testing.expect(db.close(io).isOk());
+    try testing.expect(first_after != first_before);
+    try testing.expectEqual(before.tree_leaves - 1, after.tree_leaves);
+    try testing.expect(after.isConsistent());
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "TreeDBM: writing processFirst and processEach run the queued reorganisation first" {
+    // C++ ProcessFirst and ProcessEach (tkrzw_dbm_tree.cc:658-664, 715-721)
+    // run ReorganizeTree under the exclusive lock before a writable call, so
+    // a writable call whose processor changes nothing still merges the leaf
+    // that was queued, and leaves the queue empty.
+    const io = std.testing.io;
+    var queued_after_op = [2]usize{ 0, 0 };
+    var still_in_chain = [2]bool{ false, false };
+    for ([_]bool{ true, false }, 0..) |use_first, op_index| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var db = try openTestDB(try tmpDbPath(&tmp, &pb, "reorg-first.tkt"), .{ .max_page_size = 512, .max_branches = 4 });
+        defer db.deinit(io);
+        try fillSmallPages(&db, 2000);
+        // Remove records until a removal leaves its leaf under half a page and
+        // queues it (each remove first runs what was queued before it).
+        var kb: [16]u8 = undefined;
+        var i: usize = 1000;
+        while (db.impl.reorg_ids.count() == 0 and i < 1100) : (i += 1) {
+            const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+            try testing.expect(db.remove(io, k).isOk());
+        }
+        // Precondition: exactly one leaf is queued, and it is in the tree.
+        try testing.expectEqual(@as(usize, 1), db.impl.reorg_ids.count());
+        var keys = db.impl.reorg_ids.map.keyIterator();
+        const queued_id = keys.next().?.*;
+        try testing.expect(try leafInChain(&db, queued_id));
+        var noop = NoopProc{};
+        const st = if (use_first) db.processFirst(io, &noop, true) else db.processEach(io, &noop, true);
+        queued_after_op[op_index] = db.impl.reorg_ids.count();
+        still_in_chain[op_index] = try leafInChain(&db, queued_id);
+        const audit = try auditTree(&db);
+        const wrong = try wrongReads(&db, 2000, 1000, i);
+        try testing.expect(db.close(io).isOk());
+        try testing.expect(st.isOk());
+        try testing.expect(audit.isConsistent());
+        try testing.expectEqual(@as(usize, 0), wrong);
+        if (still_in_chain[op_index] or queued_after_op[op_index] != 0) {
+            std.debug.print("{s}: queued leaf {d} still in the tree={}, {d} queued after\n", .{ if (use_first) "processFirst" else "processEach", queued_id, still_in_chain[op_index], queued_after_op[op_index] });
+        }
+    }
+    try testing.expectEqualSlices(bool, &.{ false, false }, &still_in_chain);
+    try testing.expectEqualSlices(usize, &.{ 0, 0 }, &queued_after_op);
+}
+
+test "TreeDBM: writing processFirst and processEach are refused on a read-only database" {
+    // C++ ProcessFirst and ProcessEach return PRECONDITION_ERROR "not
+    // writable database" for a writable call on a read-only handle, and
+    // serve read-only calls. Upstream C++ on this scenario (PopFirst, and
+    // ProcessEach removing every record) leaves the count at 501.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "ro-process.tkt");
+    {
+        var db = try openTestDB(path, .{ .max_page_size = 512, .max_branches = 4 });
+        defer db.deinit(io);
+        try fillSmallPages(&db, 501);
+        try testing.expect(db.close(io).isOk());
+    }
+    const sf = try file_mod.StdFile.create(testing.allocator);
+    var db = try TreeDBM.init(sf.asFile(), testing.allocator);
+    defer db.deinit(io);
+    try testing.expect(db.openAdvanced(io, path, false, .{}, .{}).isOk());
+    // Control: read-only calls on the read-only handle still work.
+    var each_reader = CountProc{};
+    const read_each_st = db.processEach(io, &each_reader, false);
+    var first_reader = CountProc{};
+    const read_first_st = db.processFirst(io, &first_reader, false);
+
+    const pop_st = db.popFirst(io, null, null);
+    const count_after_pop = db.countSimple();
+    var proc = RemoveRange{ .lo = "k000000", .hi = "k001000" };
+    const each_st = db.processEach(io, &proc, true);
+    const count_after_each = db.countSimple();
+    _ = db.close(io);
+    if (!read_each_st.isOk() or each_reader.n != 501 or !read_first_st.isOk() or first_reader.n != 1 or
+        pop_st.code != .PRECONDITION_ERROR or count_after_pop != 501 or each_st.code != .PRECONDITION_ERROR or count_after_each != 501)
+    {
+        std.debug.print("read-only reads: processEach {any} visited {d}, processFirst {any} visited {d}; popFirst: {any}, count 501 -> {d}; processEach: {any}, count -> {d}\n", .{ read_each_st.code, each_reader.n, read_first_st.code, first_reader.n, pop_st.code, count_after_pop, each_st.code, count_after_each });
+    }
+    try testing.expect(read_each_st.isOk());
+    try testing.expectEqual(@as(usize, 501), each_reader.n);
+    try testing.expect(read_first_st.isOk());
+    try testing.expectEqual(@as(usize, 1), first_reader.n);
+    try testing.expectEqual(@as(@TypeOf(pop_st.code), .PRECONDITION_ERROR), pop_st.code);
+    try testing.expectEqual(@as(i64, 501), count_after_pop);
+    try testing.expectEqual(@as(@TypeOf(each_st.code), .PRECONDITION_ERROR), each_st.code);
+    try testing.expectEqual(@as(i64, 501), count_after_each);
+}
+
+test "TreeDBM: explicit num_buckets works across synchronize, rebuild, and reopen (#33)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for ([_]i64{ 1000, 1024, 4096, 65536 }) |nb| {
+        const name = try std.fmt.allocPrint(testing.allocator, "nb-{d}.tkt", .{nb});
+        defer testing.allocator.free(name);
+        const path = try tmpDbPath(&tmp, &pb, name);
+        {
+            var db = try openTestDB(path, .{
+                .num_buckets = nb,
+                .max_page_size = 512,
+                .max_branches = 8,
+            });
+            defer db.deinit(io);
+            try fillSmallPages(&db, 80);
+            try testing.expect(db.synchronize(io, false).isOk());
+            try testing.expect(db.rebuild(io).isOk());
+            try testing.expect(db.validateRecords(io, -1, -1).isOk());
+            try testing.expect(db.close(io).isOk());
+        }
+        {
+            const sf = try file_mod.StdFile.create(testing.allocator);
+            var db = try TreeDBM.init(sf.asFile(), testing.allocator);
+            defer db.deinit(io);
+            try testing.expect(db.open(io, path, false, .{}).isOk());
+            try testing.expectEqual(@as(i64, 80), db.countSimple());
+            var val = ArrayList(u8).empty;
+            defer val.deinit(testing.allocator);
+            var kb: [16]u8 = undefined;
+            for (0..80) |i| {
+                val.clearRetainingCapacity();
+                const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+                try testing.expect(db.get(io, k, &val).isOk());
+                try testing.expectEqualStrings("v", val.items);
+            }
+            var props = try db.inspect(testing.allocator, io);
+            defer {
+                for (props.items) |kv| {
+                    testing.allocator.free(kv[0]);
+                    testing.allocator.free(kv[1]);
+                }
+                props.deinit(testing.allocator);
+            }
+            try testing.expect(props.items.len > 10);
+            try testing.expect(db.close(io).isOk());
+        }
+    }
+}
+
+test "TreeDBM: #34 parity (processEach UpdateLogger + cursor next/previous past end)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "parity34.tkt");
+
+    const LogState = struct {
+        sets: usize = 0,
+        removes: usize = 0,
+        fn onSet(ctx: *anyopaque, _: []const u8, _: []const u8) Status {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sets += 1;
+            return Status.init(.SUCCESS);
+        }
+        fn onRemove(ctx: *anyopaque, _: []const u8) Status {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.removes += 1;
+            return Status.init(.SUCCESS);
+        }
+        fn onClear(_: *anyopaque) Status {
+            return Status.init(.SUCCESS);
+        }
+    };
+    var log_state: LogState = .{};
+    var logger: UpdateLogger = .{
+        .ctx = @ptrCast(@alignCast(&log_state)),
+        .vtable = &.{
+            .writeSet = LogState.onSet,
+            .writeRemove = LogState.onRemove,
+            .writeClear = LogState.onClear,
+        },
+    };
+
+    var db = try openTestDB(path, .{});
+    defer db.deinit(io);
+    try testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try testing.expect(db.set(io, "b", "2", true, null).isOk());
+
+    // Cursor next/previous past the end returns SUCCESS, and the following get returns NOT_FOUND.
+    {
+        var cur = try db.makeCursor(io);
+        defer cur.deinit(io);
+        try testing.expect(cur.last(io).isOk());
+        try testing.expect(cur.next(io).isOk());
+        try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+        try testing.expect(cur.first(io).isOk());
+        try testing.expect(cur.previous(io).isOk());
+        try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    }
+
+    // Writing processEach calls UpdateLogger for both set and remove.
+    db.setUpdateLogger(&logger);
+    const EachMut = struct {
+        pub fn processFull(_: *@This(), k: []const u8, _: []const u8) RecordAction {
+            if (std.mem.eql(u8, k, "a")) return .{ .set = "updated" };
+            return .remove;
+        }
+        pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+    };
+    var mut = EachMut{};
+    try testing.expect(db.processEach(io, &mut, true).isOk());
+    try testing.expectEqual(@as(usize, 1), log_state.sets);
+    try testing.expectEqual(@as(usize, 1), log_state.removes);
+    try testing.expect(db.close(io).isOk());
+}
+
+test "TreeDBM: CRC-32 and Zlib compression round-trip through underlying HashDBM (#26)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "tree-crc-zlib.tkt");
+    {
+        var db = try openTestDB(path, .{
+            .record_crc_mode = .crc_32,
+            .record_comp_mode = .zlib,
+            .max_page_size = 512,
+            .max_branches = 8,
+        });
+        defer db.deinit(io);
+        try fillSmallPages(&db, 60);
+        try testing.expect(db.synchronize(io, false).isOk());
+        try testing.expect(db.validateRecords(io, -1, -1).isOk());
+        try testing.expect(db.close(io).isOk());
+    }
+    {
+        const sf = try file_mod.StdFile.create(testing.allocator);
+        var db = try TreeDBM.init(sf.asFile(), testing.allocator);
+        defer db.deinit(io);
+        try testing.expect(db.open(io, path, false, .{}).isOk());
+        try testing.expectEqual(@as(i64, 60), db.countSimple());
+        try testing.expect(db.validateRecords(io, -1, -1).isOk());
+        var val = ArrayList(u8).empty;
+        defer val.deinit(testing.allocator);
+        try testing.expect(db.get(io, "k000030", &val).isOk());
+        try testing.expectEqualStrings("v", val.items);
+        try testing.expect(db.close(io).isOk());
+    }
+}
+
+test "TreeDBM: allocation failure inside inner-page merge leaves no leaked page refs or duplicate links (#15)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const base_path = try tmpDbPath(&tmp, &pb, "oom-base.tkt");
+
+    // Prepare a tree_level >= 3 store on disk once.
+    {
+        var db = try openTestDB(base_path, .{ .max_page_size = 256, .max_branches = 4 });
+        defer db.deinit(io);
+        try fillSmallPages(&db, 400);
+        try testing.expect(db.impl.tree_level >= 2);
+        try testing.expect(db.close(io).isOk());
+    }
+
+    // Fail at each of the first 25 allocations during the heavy removal pass that
+    // triggers inner-page merges. After each run, close must succeed with no page
+    // left referenced, auditTree must stay consistent, and every surviving key must reopen.
+    for (0..25) |fail_idx| {
+        var cp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const name = try std.fmt.allocPrint(testing.allocator, "oom-{d}.tkt", .{fail_idx});
+        defer testing.allocator.free(name);
+        const run_path = try tmpDbPath(&tmp, &cp_buf, name);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, base_path, testing.allocator, .unlimited);
+        defer testing.allocator.free(bytes);
+        {
+            const f = try std.Io.Dir.cwd().createFile(io, run_path, .{});
+            defer f.close(io);
+            try f.writeStreamingAll(io, bytes);
+        }
+
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+        const fa = failing.allocator();
+        const sf = try file_mod.StdFile.create(fa);
+        var db = try TreeDBM.init(sf.asFile(), fa);
+        defer db.deinit(io);
+        try testing.expect(db.openAdvanced(io, run_path, true, .{}, .{ .max_page_size = 256, .max_branches = 4 }).isOk());
+
+        // Remove keys 100..250 with failing armed right before the merge-triggering removals.
+        var kb: [16]u8 = undefined;
+        var expected_surviving: i64 = 400;
+        for (100..250) |i| {
+            const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+            if (i == 160) {
+                failing.alloc_index = 0;
+                failing.has_induced_failure = false;
+                failing.fail_index = fail_idx;
+            }
+            const st = db.remove(io, k);
+            if (st.isOk()) expected_surviving -= 1 else break;
+        }
+        // Disarm FailingAllocator so audit and close can allocate cleanly and prove
+        // no page reference was leaked and no child is linked twice.
+        failing.fail_index = std.math.maxInt(usize);
+        try testing.expect(failing.has_induced_failure);
+        const audit = try auditTree(&db);
+        try testing.expect(audit.isConsistent());
+        try testing.expect(db.close(io).isOk());
+
+        // Reopen and verify exact record count matches what succeeded.
+        const sf2 = try file_mod.StdFile.create(testing.allocator);
+        var db2 = try TreeDBM.init(sf2.asFile(), testing.allocator);
+        defer db2.deinit(io);
+        try testing.expect(db2.open(io, run_path, false, .{}).isOk());
+        try testing.expectEqual(expected_surviving, db2.countSimple());
+        try testing.expect(db2.close(io).isOk());
+    }
 }

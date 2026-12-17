@@ -422,86 +422,132 @@ pub fn primaryHash(data: []const u8, num_buckets: u64) u64 {
     return hash % num_buckets;
 }
 
-test "hashMurmur is deterministic and non-trivial" {
-    const h1 = hashMurmur("hello", 0);
-    const h2 = hashMurmur("hello", 0);
-    const h3 = hashMurmur("world", 0);
-    try std.testing.expectEqual(h1, h2);
-    try std.testing.expect(h1 != h3);
-}
-
-test "hashMurmur empty input" {
-    // Must not crash and must be deterministic.
-    const h = hashMurmur("", 0);
-    try std.testing.expectEqual(h, hashMurmur("", 0));
-}
-
-test "hashMurmur seed affects output" {
-    const h0 = hashMurmur("test", 0);
-    const h1 = hashMurmur("test", 1);
-    try std.testing.expect(h0 != h1);
-}
-
-test "primaryHash result is in [0, num_buckets)" {
-    const data = "somekey";
-    const buckets: u64 = 1000;
-    const h = primaryHash(data, buckets);
-    try std.testing.expect(h < buckets);
-}
-
-test "primaryHash with large bucket count stays in range" {
-    const data = "anotherkey";
-    const buckets: u64 = 0x1_0000_0001; // exceeds u32
-    const h = primaryHash(data, buckets);
-    try std.testing.expect(h < buckets);
-}
-
-test "secondaryHash result is in [0, num_shards)" {
-    const inputs = [_][]const u8{ "", "a", "shardkey", "another-longer-key-value" };
-    const shard_counts = [_]u64{ 1, 2, 7, 1000, 0xFFFFFFFF, 0x1_0000_0001 };
-    for (inputs) |data| {
-        for (shard_counts) |n| {
-            const h = secondaryHash(data, n);
-            try std.testing.expect(h < n);
+const crc8_table: [256]u8 = blk: {
+    @setEvalBranchQuota(10_000);
+    var t: [256]u8 = undefined;
+    for (0..256) |i| {
+        var c: u8 = @intCast(i);
+        for (0..8) |_| {
+            c = (c << 1) ^ (if ((c & 0x80) != 0) @as(u8, 0x07) else 0);
         }
+        t[i] = c;
+    }
+    break :blk t;
+};
+
+const crc16_table: [256]u16 = blk: {
+    @setEvalBranchQuota(10_000);
+    var t: [256]u16 = undefined;
+    for (0..256) |i| {
+        var c: u16 = @as(u16, @intCast(i)) << 8;
+        for (0..8) |_| {
+            c = if ((c & 0x8000) != 0) (0x1021 ^ (c << 1)) else (c << 1);
+        }
+        t[i] = c;
+    }
+    break :blk t;
+};
+
+const crc32_table: [256]u32 = blk: {
+    @setEvalBranchQuota(10_000);
+    var t: [256]u32 = undefined;
+    for (0..256) |i| {
+        var c: u32 = @intCast(i);
+        for (0..8) |_| {
+            c = if ((c & 1) != 0) (0xEDB88320 ^ (c >> 1)) else (c >> 1);
+        }
+        t[i] = c;
+    }
+    break :blk t;
+};
+
+/// Continuous CRC-8 matching tkrzw::HashCRC8Continuous (poly 0x07, default seed 0).
+pub fn hashCRC8Continuous(data: []const u8, finish: bool, seed: u32) u32 {
+    _ = finish;
+    var crc: u8 = @intCast(seed & 0xFF);
+    for (data) |b| {
+        crc = crc8_table[crc ^ b];
+    }
+    return crc;
+}
+
+/// Continuous CRC-16 matching tkrzw::HashCRC16Continuous (CCITT poly 0x1021, default seed 0).
+pub fn hashCRC16Continuous(data: []const u8, finish: bool, seed: u32) u32 {
+    var crc: u16 = @intCast(seed & 0xFFFF);
+    _ = finish;
+    for (data) |b| {
+        crc = crc16_table[((crc >> 8) ^ b) & 0xFF] ^ (crc << 8);
+    }
+    return crc;
+}
+
+/// Continuous CRC-32 matching tkrzw::HashCRC32Continuous (IEEE 802.3, default seed 0xFFFFFFFF).
+pub fn hashCRC32Continuous(data: []const u8, finish: bool, seed: u32) u32 {
+    var crc: u32 = seed;
+    for (data) |b| {
+        crc = (crc >> 8) ^ crc32_table[(crc & 0xFF) ^ b];
+    }
+    if (finish) {
+        crc ^= 0xFFFFFFFF;
+    }
+    return crc;
+}
+
+// Expected values in the hashMurmur, hashFNV, primaryHash and secondaryHash
+// tests come from upstream libtkrzw.a (HashMurmur, HashFNV, PrimaryHash,
+// SecondaryHash); oracle program:
+// /var/db/hermes/cache/scratch/tq-small/oracle.cc. These hashes place
+// records in HashDBM buckets and ShardDBM shards, so they are file format.
+
+/// "abcdefghijklmnopq": prefixes of length 0..17 run every MurmurHash2 tail
+/// length (0..7) with zero, one and two 8-byte blocks in front.
+const hash_alpha = "abcdefghijklmnopq";
+
+test "hashMurmur matches upstream HashMurmur" {
+    try std.testing.expectEqual(@as(u64, 0x1e68d17c457bf117), hashMurmur("hello", 0));
+    try std.testing.expectEqual(@as(u64, 0x55b11e5415198c8d), hashMurmur("", 19780211));
+    try std.testing.expectEqual(@as(u64, 0x2f4a8724618f4c63), hashMurmur("test", 0));
+    try std.testing.expectEqual(@as(u64, 0x16777dd5c8886774), hashMurmur("test", 1));
+    // Upstream HashMurmur(hash_alpha[0..n], 0) for n = 0..17.
+    const expected = [_]u64{
+        0x0000000000000000, 0x071717d2d36b6b11, 0x62be85b2fe53d1f8, 0x9cc9c33498a95efb,
+        0xec1044c45cc5097a, 0x1182974836d6dbb7, 0xb78e3425fc996779, 0x241aa52b0a62005d,
+        0xd8af1439131683cf, 0x4d8d312b7bbade2b, 0x69b1f8a6f7101032, 0xae63a0029c9fda09,
+        0xdb344e16fb40b59b, 0x3f64ad962a8fb8c2, 0xed12b3ba6d1b8fb9, 0xf73c30aa9d446f50,
+        0x03387d9d7cfe4ff8, 0x00c4fd7c24f4c164,
+    };
+    for (expected, 0..) |want, n| {
+        try std.testing.expectEqual(want, hashMurmur(hash_alpha[0..n], 0));
     }
 }
 
-test "secondaryHash is deterministic" {
-    const data = "deterministic-key";
-    const n: u64 = 997;
-    const h1 = secondaryHash(data, n);
-    const h2 = secondaryHash(data, n);
-    try std.testing.expectEqual(h1, h2);
+test "hashFNV matches upstream HashFNV" {
+    try std.testing.expectEqual(@as(u64, 0x822a6b2163b0fe1b), hashFNV("hello"));
+    // Upstream HashFNV(hash_alpha[0..n]) for n = 0..3 and 17.
+    try std.testing.expectEqual(@as(u64, 0xcbf29ce484222325), hashFNV(""));
+    try std.testing.expectEqual(@as(u64, 0x38ddff03a3a766ac), hashFNV(hash_alpha[0..1]));
+    try std.testing.expectEqual(@as(u64, 0xc8e75a1326d7367a), hashFNV(hash_alpha[0..2]));
+    try std.testing.expectEqual(@as(u64, 0x18815c99447a7543), hashFNV(hash_alpha[0..3]));
+    try std.testing.expectEqual(@as(u64, 0x4199b7e124444eec), hashFNV(hash_alpha));
 }
 
-test "secondaryHash bit-folding differs from plain modulo for small num_shards" {
-    // With num_shards <= u32, folding is applied. Verify at least one input
-    // produces a different result than the unfolded FNV % num_shards would.
-    const shards: u64 = 1000;
-    const inputs = [_][]const u8{ "abc", "hello", "shardkey", "tkrzw", "another" };
-    var any_diff = false;
-    for (inputs) |data| {
-        const folded = secondaryHash(data, shards);
-        const plain = hashFNV(data) % shards;
-        if (folded != plain) {
-            any_diff = true;
-            break;
-        }
-    }
-    try std.testing.expect(any_diff);
+test "primaryHash matches upstream PrimaryHash on both sides of the fold limit" {
+    try std.testing.expectEqual(@as(u64, 83), primaryHash("somekey", 1000));
+    // 0xFFFFFFFF buckets is the largest count that still folds.
+    try std.testing.expectEqual(@as(u64, 2862885121), primaryHash("anotherkey", 0xFFFF_FFFF));
+    try std.testing.expectEqual(@as(u64, 687773028), primaryHash("anotherkey", 0x1_0000_0001));
 }
 
-test "secondaryHash skips folding when num_shards exceeds u32" {
-    // For num_shards > u32 max, folding must not be applied: the result must
-    // equal the raw FNV hash modulo num_shards.
-    const data = "largeshardkey";
-    const shards: u64 = 0x1_0000_0001;
-    const expected = hashFNV(data) % shards;
-    try std.testing.expectEqual(expected, secondaryHash(data, shards));
+test "secondaryHash matches upstream SecondaryHash on both sides of the fold limit" {
+    try std.testing.expectEqual(@as(u64, 949), secondaryHash("somekey", 1000));
+    try std.testing.expectEqual(@as(u64, 740690027), secondaryHash("shardkey", 0xFFFF_FFFF));
+    try std.testing.expectEqual(@as(u64, 4274326374), secondaryHash("largeshardkey", 0x1_0000_0001));
+    // One shard: everything goes to shard 0.
+    try std.testing.expectEqual(@as(u64, 0), secondaryHash("somekey", 1));
 }
 
 test "getHashBucketSize small values" {
+    // Upstream GetHashBucketSize gives 1, 1, 50, 100 (oracle.cc).
     try std.testing.expectEqual(@as(i64, 1), getHashBucketSize(0));
     try std.testing.expectEqual(@as(i64, 1), getHashBucketSize(1));
     try std.testing.expectEqual(@as(i64, 50), getHashBucketSize(50));
@@ -509,10 +555,12 @@ test "getHashBucketSize small values" {
 }
 
 test "getHashBucketSize returns next prime above 100" {
+    // Upstream GetHashBucketSize gives 101, 103 and 1009 (oracle.cc).
     // 101 is prime, so min_size=101 should return 101.
     try std.testing.expectEqual(@as(i64, 101), getHashBucketSize(101));
     // 102 is not prime; next prime is 103.
     try std.testing.expectEqual(@as(i64, 103), getHashBucketSize(102));
+    try std.testing.expectEqual(@as(i64, 1009), getHashBucketSize(1000));
 }
 
 test "isPrimeNumber correctness" {
@@ -560,6 +608,30 @@ test "hashMurmur3_128: reference vector 32 bytes seed=0" {
     try std.testing.expectEqual(@as(u64, 0x77ced13066ddfb5b), r.h2);
 }
 
+test "hashMurmur3_128: non-uniform inputs pin byte order in the block loop" {
+    // The all-'a' vectors above read the same bytes in any order. These do
+    // not. Values from the mmh3 package (Appleby's smhasher C code); script:
+    // /var/db/hermes/cache/scratch/tq-small/mmh3_ref.py. The first is the
+    // published MurmurHash3_x64_128 vector for this sentence.
+    const Case = struct { data: []const u8, seed: u64, h1: u64, h2: u64 };
+    const bytes32: [32]u8 = std.simd.iota(u8, 32);
+    const cases = [_]Case{
+        // 43 bytes: two blocks and an 11-byte tail.
+        .{ .data = "The quick brown fox jumps over the lazy dog", .seed = 0, .h1 = 0xe34bbc7bbc071b6c, .h2 = 0x7a433ca9c49a9347 },
+        // 0x00..0x1f: two blocks, no tail.
+        .{ .data = &bytes32, .seed = 0, .h1 = 0xc66d9022b62f500f, .h2 = 0x1c050a6e34c31151 },
+        // 17 bytes: one block and a 1-byte tail.
+        .{ .data = "abcdefghijklmnopq", .seed = 0, .h1 = 0x7564747f88bda657, .h2 = 0xecda499da1110de4 },
+        // Non-zero seed.
+        .{ .data = "deterministic", .seed = 42, .h1 = 0x8af6aa9f56dda5af, .h2 = 0xf59dd6af838852d1 },
+    };
+    for (cases) |c| {
+        const r = hashMurmur3_128(c.data, c.seed);
+        try std.testing.expectEqual(c.h1, r.h1);
+        try std.testing.expectEqual(c.h2, r.h2);
+    }
+}
+
 test "hashMurmur3_128: all tail lengths 1..15 produce distinct hashes" {
     var results: [15]Hash128 = undefined;
     for (1..16) |len| {
@@ -589,26 +661,10 @@ test "hashMurmur3_128: byte order sensitivity" {
     try std.testing.expect(a.h1 != b.h1);
 }
 
-test "hashMurmur3_128: deterministic" {
-    const r1 = hashMurmur3_128("deterministic", 42);
-    const r2 = hashMurmur3_128("deterministic", 42);
-    try std.testing.expectEqual(r1.h1, r2.h1);
-    try std.testing.expectEqual(r1.h2, r2.h2);
-}
-
 test "hashMurmur3_128: seed sensitivity" {
     const r0 = hashMurmur3_128("test", 0);
     const r1 = hashMurmur3_128("test", 1);
     try std.testing.expect(r0.h1 != r1.h1);
-}
-
-test "hashMurmur3_128: distinct keys produce distinct hashes" {
-    const rh = hashMurmur3_128("hello", 0);
-    const rw = hashMurmur3_128("world", 0);
-    const re = hashMurmur3_128("", 0);
-    try std.testing.expect(rh.h1 != rw.h1 or rh.h2 != rw.h2);
-    try std.testing.expect(rh.h1 != re.h1 or rh.h2 != re.h2);
-    try std.testing.expect(rw.h1 != re.h1 or rw.h2 != re.h2);
 }
 
 test "hashMurmur3_128: tail boundary length 8 vs 9" {

@@ -206,36 +206,49 @@ test "sizeVarNum boundary values" {
     try std.testing.expectEqual(@as(usize, 10), sizeVarNum(std.math.maxInt(u64)));
 }
 
-test "writeVarNum length matches sizeVarNum" {
-    const cases = [_]u64{ 0, 1, 127, 128, 16383, 16384, std.math.maxInt(u64) };
+/// Upstream WriteVarNum output (libtkrzw.a, oracle program
+/// /var/db/hermes/cache/scratch/tq-small/oracle.cc). Covers every group
+/// boundary used by the tests plus non-uniform values in the 4-, 9- and
+/// 10-byte branches.
+const upstream_varnums = [_]struct { num: u64, bytes: []const u8 }{
+    .{ .num = 0, .bytes = &.{0x00} },
+    .{ .num = 1, .bytes = &.{0x01} },
+    .{ .num = 127, .bytes = &.{0x7f} },
+    .{ .num = 128, .bytes = &.{ 0x81, 0x00 } },
+    .{ .num = 16383, .bytes = &.{ 0xff, 0x7f } },
+    .{ .num = 16384, .bytes = &.{ 0x81, 0x80, 0x00 } },
+    .{ .num = 2097151, .bytes = &.{ 0xff, 0xff, 0x7f } },
+    .{ .num = 2097152, .bytes = &.{ 0x81, 0x80, 0x80, 0x00 } },
+    .{ .num = 0x1234567, .bytes = &.{ 0x89, 0x8d, 0x8a, 0x67 } },
+    .{ .num = 0x123456789ABCDEF0, .bytes = &.{ 0x92, 0x9a, 0x95, 0xcf, 0x89, 0xd5, 0xf3, 0xbd, 0x70 } },
+    .{ .num = 1 << 63, .bytes = &.{ 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00 } },
+    .{ .num = std.math.maxInt(u64), .bytes = &.{ 0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f } },
+};
+
+test "writeVarNum writes upstream bytes" {
     var buf: [10]u8 = undefined;
-    for (cases) |v| {
-        const written = writeVarNum(&buf, v);
-        try std.testing.expectEqual(sizeVarNum(v), written);
+    for (upstream_varnums) |c| {
+        const written = writeVarNum(&buf, c.num);
+        try std.testing.expectEqualSlices(u8, c.bytes, buf[0..written]);
+        try std.testing.expectEqual(c.bytes.len, sizeVarNum(c.num));
     }
 }
 
-test "round-trip encode/decode with readVarNum" {
-    const cases = [_]u64{ 0, 1, 127, 128, 16383, 16384, std.math.maxInt(u64) };
-    var buf: [10]u8 = undefined;
-    for (cases) |v| {
-        const written = writeVarNum(&buf, v);
+test "readVarNum decodes upstream bytes" {
+    for (upstream_varnums) |c| {
         var decoded: u64 = 0;
-        const read = readVarNum(buf[0..written], &decoded);
-        try std.testing.expectEqual(written, read);
-        try std.testing.expectEqual(v, decoded);
+        const read = readVarNum(c.bytes, &decoded);
+        try std.testing.expectEqual(c.bytes.len, read);
+        try std.testing.expectEqual(c.num, decoded);
     }
 }
 
-test "round-trip encode/decode with readVarNumUnsafe" {
-    const cases = [_]u64{ 0, 1, 127, 128, 16383, 16384, std.math.maxInt(u64) };
-    var buf: [10]u8 = undefined;
-    for (cases) |v| {
-        const written = writeVarNum(&buf, v);
+test "readVarNumUnsafe decodes upstream bytes" {
+    for (upstream_varnums) |c| {
         var decoded: u64 = 0;
-        const read = readVarNumUnsafe(&buf, &decoded);
-        try std.testing.expectEqual(written, read);
-        try std.testing.expectEqual(v, decoded);
+        const read = readVarNumUnsafe(c.bytes.ptr, &decoded);
+        try std.testing.expectEqual(c.bytes.len, read);
+        try std.testing.expectEqual(c.num, decoded);
     }
 }
 

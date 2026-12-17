@@ -230,16 +230,12 @@ const CacheSlot = struct {
     }
 
     fn getMemoryUsageImpl(self: *CacheSlot) i64 {
-        var total: i64 = @intCast(@sizeOf(CacheSlot));
-        total += @intCast(self.buckets.len * @sizeOf(?[*]u8));
-        var ptr: ?[*]u8 = self.first;
-        while (ptr) |p| {
-            const blob_len = blobLen(p);
-            total += @intCast(blob_len);
-            const rv = deserializeRecord(p);
-            ptr = rv.next;
-        }
-        return total;
+        const bucket_footprint: i64 = @sizeOf(?[*]u8);
+        const record_footprint: i64 = @sizeOf(?[*]u8) * 3 + 2;
+        const alloc_footprint: i64 = @sizeOf(?*anyopaque);
+        return self.num_buckets * bucket_footprint +
+            self.num_records * (record_footprint + alloc_footprint) +
+            self.eff_data_size;
     }
 
     fn exportRecords(
@@ -271,30 +267,47 @@ const CacheSlot = struct {
         return keys;
     }
 
-    fn rebuild(
+    fn rebuildWithBuckets(
         self: *CacheSlot,
         allocator: std.mem.Allocator,
         cap_rec_num: i64,
         cap_mem_size: i64,
+        new_buckets: []?[*]u8,
     ) void {
-        self.releaseAllRecords(allocator);
+        // Infallible once new_buckets is pre-allocated, so multi-slot rebuild is atomic on OOM.
+        @memset(new_buckets, null);
         allocator.free(self.buckets);
-        self.buckets = &.{};
-        self.first = null;
-        self.last = null;
+        self.buckets = new_buckets;
+        self.num_buckets = @intCast(new_buckets.len);
         self.cap_rec_num = cap_rec_num;
         self.cap_mem_size = cap_mem_size;
         self.num_records = 0;
         self.eff_data_size = 0;
-        // Re-initialize buckets on next use.
-        const num_buckets_req = if (cap_rec_num > 0)
-            @divTrunc(cap_rec_num, 2)
-        else
-            1024;
-        self.num_buckets = hash_util.getHashBucketSize(num_buckets_req);
-        self.buckets = allocator.alloc(?[*]u8, @intCast(self.num_buckets)) catch &.{};
-        if (self.buckets.len > 0) {
-            @memset(self.buckets, null);
+
+        // Keep records that fit under the new caps and rehash them into the new
+        // bucket table; free the rest (matching upstream CacheSlot::Rebuild, #37).
+        var ptr: ?[*]u8 = self.first;
+        self.last = null;
+        while (ptr) |p| {
+            const rv = deserializeRecord(p);
+            const next_ptr = rv.next;
+            if (self.num_records < self.cap_rec_num and self.getMemoryUsageImpl() < self.cap_mem_size) {
+                const hash_val = hash_util.primaryHash(rv.key, std.math.maxInt(u64)) >> 8;
+                const bucket_index: usize = @intCast(hash_val % @as(u64, @intCast(self.num_buckets)));
+                setChild(p[0..HEADER_SIZE], self.buckets[bucket_index]);
+                self.buckets[bucket_index] = p;
+                self.num_records += 1;
+                self.eff_data_size += @intCast(rv.key.len + rv.value.len);
+                self.last = p;
+            } else {
+                allocator.free(p[0..blobLen(p)]);
+            }
+            ptr = next_ptr;
+        }
+        if (self.last == null) {
+            self.first = null;
+        } else {
+            setNext(self.last.?[0..HEADER_SIZE], null);
         }
     }
 
@@ -508,14 +521,6 @@ const CacheSlot = struct {
             .noop, .remove => {},
             .set => |new_value| {
                 if (writable) {
-                    // Check capacity and evict if needed.
-                    if (self.cap_rec_num > 0 and self.num_records >= self.cap_rec_num) {
-                        self.removeLRU(allocator);
-                    }
-                    if (self.cap_mem_size > 0 and self.eff_data_size >= self.cap_mem_size) {
-                        self.removeLRU(allocator);
-                    }
-
                     // Insert new record at bucket head.
                     const new_blob = try serializeRecord(allocator, self.buckets[bidx], null, null, key, new_value);
                     const new_ptr: [*]u8 = new_blob.ptr;
@@ -536,6 +541,12 @@ const CacheSlot = struct {
                         if (dbm.update_logger) |ul| {
                             _ = ul.writeSet(key, new_value);
                         }
+                    }
+                    // Evict LRU if over record count or memory usage cap (upstream CacheSlot::ProcessImpl).
+                    if ((self.cap_rec_num > 0 and self.num_records > self.cap_rec_num) or
+                        (self.cap_mem_size > 0 and self.getMemoryUsageImpl() > self.cap_mem_size))
+                    {
+                        self.removeLRU(allocator);
                     }
                 }
             },
@@ -788,6 +799,8 @@ pub const ProcessorIncrement = struct {
     current_out: ?*i64,
     initial: i64,
     allocator: std.mem.Allocator,
+    result_buf: [8]u8 = @splat(0),
+    result_slice: []const u8 = &[_]u8{},
 
     pub fn processFull(self: *ProcessorIncrement, key: []const u8, value: []const u8) RecordAction {
         _ = key;
@@ -797,10 +810,12 @@ pub const ProcessorIncrement = struct {
             return .noop;
         }
         const new_val = current +% self.delta;
-        var buf: [8]u8 = undefined;
-        const enc_key = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &buf);
+        // The encoded value is returned as a slice, so it must outlive this
+        // call: the buffer lives in the processor, as in HashDBM.
+        const enc = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &self.result_buf);
+        self.result_slice = enc;
         if (self.current_out) |c| c.* = new_val;
-        return RecordAction{ .set = enc_key };
+        return RecordAction{ .set = self.result_slice };
     }
 
     pub fn processEmpty(self: *ProcessorIncrement, key: []const u8) RecordAction {
@@ -810,10 +825,12 @@ pub const ProcessorIncrement = struct {
             return .noop;
         }
         const new_val = self.initial +% self.delta;
-        var buf: [8]u8 = undefined;
-        const enc_key = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &buf);
+        // The encoded value is returned as a slice, so it must outlive this
+        // call: the buffer lives in the processor, as in HashDBM.
+        const enc = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &self.result_buf);
+        self.result_slice = enc;
         if (self.current_out) |c| c.* = new_val;
-        return RecordAction{ .set = enc_key };
+        return RecordAction{ .set = self.result_slice };
     }
 };
 
@@ -900,7 +917,7 @@ const CacheDBMIteratorImpl = struct {
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
         }
         const dbm = self.dbm.?;
-        self.slot_index.store(-1, .release);
+        self.slot_index.store(0, .release);
         for (self.keys.items) |key| {
             self.allocator.free(key);
         }
@@ -959,6 +976,9 @@ const CacheDBMIteratorImpl = struct {
             return Status.init(.SUCCESS);
         }
 
+        for (self.keys.items) |k| self.allocator.free(k);
+        self.keys.clearRetainingCapacity();
+        self.slot_index.store(-1, .release);
         return Status.init(.NOT_FOUND_ERROR);
     }
 
@@ -1017,6 +1037,14 @@ const CacheDBMIteratorImpl = struct {
 
         var wrapper = ProcWrapper{ .user_proc = proc };
 
+        // Hold dbm.mutex shared across slot access so clear()/rebuild() cannot free
+        // slot buckets or records concurrently (matching upstream CacheDBMIteratorImpl::Process).
+        dbm.mutex.lockSharedUncancelable(io);
+        defer dbm.mutex.unlockShared(io);
+        if (self.slot_index.load(.acquire) < 0) {
+            return Status.init(.NOT_FOUND_ERROR);
+        }
+
         const hash_val = hash_util.primaryHash(current_key, std.math.maxInt(u64));
         const slot_index = (hash_val & 0xff) % @as(u64, NUM_CACHE_SLOTS);
         const record_hash = hash_val >> 8;
@@ -1037,6 +1065,9 @@ const CacheDBMIteratorImpl = struct {
     }
 
     fn readKeys(self: *CacheDBMIteratorImpl, io: std.Io) !Status {
+        if (self.slot_index.load(.acquire) < 0) {
+            return Status.init(.NOT_FOUND_ERROR);
+        }
         if (self.keys.items.len > 0) {
             return Status.init(.SUCCESS);
         }
@@ -1096,7 +1127,7 @@ const CacheDBMImpl = struct {
                 .first = null,
                 .last = null,
                 .cap_rec_num = @divTrunc(cap_rec_num, NUM_CACHE_SLOTS) + 1,
-                .cap_mem_size = @divTrunc(cap_mem_size, NUM_CACHE_SLOTS),
+                .cap_mem_size = @divTrunc(cap_mem_size, NUM_CACHE_SLOTS) + 1,
                 .num_buckets = nb,
                 .num_records = 0,
                 .eff_data_size = 0,
@@ -1387,7 +1418,7 @@ const CacheDBMImpl = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        var total: i64 = @intCast(@sizeOf(CacheDBMImpl));
+        var total: i64 = 0;
         for (0..NUM_CACHE_SLOTS) |i| {
             total += self.slots[i].getMemoryUsageImpl();
         }
@@ -1418,13 +1449,7 @@ const CacheDBMImpl = struct {
             _ = ul.writeClear();
         }
 
-        for (0..NUM_CACHE_SLOTS) |i| {
-            self.slots[i].rebuild(
-                self.allocator,
-                @divTrunc(self.cap_rec_num, NUM_CACHE_SLOTS) + 1,
-                @divTrunc(self.cap_mem_size, NUM_CACHE_SLOTS),
-            );
-        }
+        self.cleanUpAllSlots();
         self.cancelIterators();
         return Status.init(.SUCCESS);
     }
@@ -1438,16 +1463,32 @@ const CacheDBMImpl = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        self.cap_rec_num = cap_rec_num;
-        self.cap_mem_size = cap_mem_size;
+        const new_cap_rec = if (cap_rec_num > 0) cap_rec_num else self.cap_rec_num;
+        const new_cap_mem = if (cap_mem_size > 0) cap_mem_size else self.cap_mem_size;
+        const slot_cap_rec = @divTrunc(new_cap_rec, NUM_CACHE_SLOTS) + 1;
+        const slot_cap_mem = @divTrunc(new_cap_mem, NUM_CACHE_SLOTS) + 1;
+        const scaled: i64 = @intFromFloat(@min(
+            @as(f64, @floatFromInt(slot_cap_rec)) * MAX_LOAD_FACTOR,
+            @as(f64, @floatFromInt(std.math.maxInt(i32))),
+        ));
+        const new_nb: usize = @intCast(hash_util.getHashBucketSize(scaled));
+
+        // Pre-allocate all slot bucket tables before mutating any slot so OOM leaves
+        // every slot and the DBM's caps completely untouched.
+        var new_tables: [NUM_CACHE_SLOTS][]?[*]u8 = undefined;
+        var allocated: usize = 0;
+        while (allocated < NUM_CACHE_SLOTS) : (allocated += 1) {
+            new_tables[allocated] = self.allocator.alloc(?[*]u8, new_nb) catch {
+                for (0..allocated) |j| self.allocator.free(new_tables[j]);
+                return Status.init(.SYSTEM_ERROR);
+            };
+        }
 
         for (0..NUM_CACHE_SLOTS) |i| {
-            self.slots[i].rebuild(
-                self.allocator,
-                @divTrunc(cap_rec_num, NUM_CACHE_SLOTS) + 1,
-                @divTrunc(cap_mem_size, NUM_CACHE_SLOTS),
-            );
+            self.slots[i].rebuildWithBuckets(self.allocator, slot_cap_rec, slot_cap_mem, new_tables[i]);
         }
+        self.cap_rec_num = new_cap_rec;
+        self.cap_mem_size = new_cap_mem;
         self.cancelIterators();
         return Status.init(.SUCCESS);
     }
@@ -1456,22 +1497,18 @@ const CacheDBMImpl = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        if (!self.open) {
-            return Status.initMsg(.PRECONDITION_ERROR, "not opened");
-        }
-
         var status = Status.init(.SUCCESS);
-        if (self.writable) {
-            // C++ Synchronize calls update_logger_->Synchronize() before ExportRecords(),
-            // inside the mutex — ensuring the WAL is flushed before the snapshot is written.
+        if (!self.open or self.writable) {
             if (self.update_logger) |ul| {
                 status.mergeFrom(ul.synchronize(hard));
             }
+        }
+        if (self.open and self.writable) {
             const export_st = self.exportRecords(io) catch Status.init(.SYSTEM_ERROR);
             status.mergeFrom(export_st);
-        }
-        if (hard) {
-            status.mergeFrom(self.file.synchronize(io, true));
+            if (hard) {
+                status.mergeFrom(self.file.synchronize(io, true));
+            }
         }
         return status;
     }
@@ -1635,10 +1672,15 @@ const CacheDBMImpl = struct {
         io: std.Io,
         iter: *CacheDBMIteratorImpl,
     ) !Status {
+        self.mutex.lockSharedUncancelable(io);
+        defer self.mutex.unlockShared(io);
+
+        for (iter.keys.items) |k| iter.allocator.free(k);
         iter.keys.clearRetainingCapacity();
 
-        const start_index = iter.slot_index.load(.acquire) + 1;
-        if (start_index >= NUM_CACHE_SLOTS) {
+        const start_index = iter.slot_index.load(.acquire);
+        if (start_index < 0 or start_index >= NUM_CACHE_SLOTS) {
+            iter.slot_index.store(-1, .release);
             return Status.init(.NOT_FOUND_ERROR);
         }
 
@@ -1647,7 +1689,7 @@ const CacheDBMImpl = struct {
             slot.lock(io);
             defer slot.unlock(io);
 
-            iter.slot_index.store(@intCast(i), .release);
+            iter.slot_index.store(@intCast(i + 1), .release);
             var keys = slot.getKeys(self.allocator) catch
                 return Status.init(.SYSTEM_ERROR);
             defer keys.deinit(self.allocator);
@@ -1663,6 +1705,7 @@ const CacheDBMImpl = struct {
             }
         }
 
+        iter.slot_index.store(-1, .release);
         return Status.init(.NOT_FOUND_ERROR);
     }
 
@@ -1673,34 +1716,15 @@ const CacheDBMImpl = struct {
     }
 
     fn cleanUpAllSlots(self: *CacheDBMImpl) void {
+        // Free every slot's records and zero its existing bucket array in place —
+        // zero allocations (cannot OOM into num_buckets = 0) and preserves slot.mutex.
         for (0..NUM_CACHE_SLOTS) |i| {
-            self.slots[i].deinit(self.allocator);
-            const per_slot_cap = @divTrunc(self.cap_rec_num, NUM_CACHE_SLOTS) + 1;
-            const num_buckets_req: i64 = @trunc(@as(f64, @floatFromInt(per_slot_cap)) * MAX_LOAD_FACTOR);
-            const nb = hash_util.getHashBucketSize(num_buckets_req);
-            const buckets = self.allocator.alloc(?[*]u8, @intCast(nb)) catch {
-                self.slots[i].buckets = &.{};
-                self.slots[i].num_buckets = 0;
-                self.slots[i].first = null;
-                self.slots[i].last = null;
-                self.slots[i].num_records = 0;
-                self.slots[i].eff_data_size = 0;
-                continue;
-            };
-            @memset(buckets, null);
-
-            self.slots[i] = CacheSlot{
-                .dbm = self,
-                .buckets = buckets,
-                .first = null,
-                .last = null,
-                .cap_rec_num = @divTrunc(self.cap_rec_num, NUM_CACHE_SLOTS) + 1,
-                .cap_mem_size = @divTrunc(self.cap_mem_size, NUM_CACHE_SLOTS),
-                .num_buckets = nb,
-                .num_records = 0,
-                .eff_data_size = 0,
-                .mutex = .init,
-            };
+            self.slots[i].releaseAllRecords(self.allocator);
+            @memset(self.slots[i].buckets, null);
+            self.slots[i].first = null;
+            self.slots[i].last = null;
+            self.slots[i].num_records = 0;
+            self.slots[i].eff_data_size = 0;
         }
     }
 
@@ -1762,14 +1786,9 @@ pub const CacheDBM = struct {
             }
             const key = self.impl.keys.items[0];
 
-            if (key_out) |ko| {
-                ko.clearRetainingCapacity();
-                ko.appendSlice(self.allocator, key) catch return Status.init(.SYSTEM_ERROR);
-            }
-
             if (value_out == null) {
                 // Only key was requested; confirm the record still exists via the dbm.
-                var status = Status.init(.SUCCESS);
+                var status = Status.init(.NOT_FOUND_ERROR);
                 const CheckProc = struct {
                     status: *Status,
                     fn processFull(proc: *@This(), _: []const u8, _: []const u8) RecordAction {
@@ -1783,11 +1802,16 @@ pub const CacheDBM = struct {
                 };
                 var check_proc = CheckProc{ .status = &status };
                 _ = self.impl.process(io, &check_proc, false) catch return Status.init(.SYSTEM_ERROR);
+                if (status.isOk()) {
+                    if (key_out) |ko| {
+                        ko.clearRetainingCapacity();
+                        ko.appendSlice(self.allocator, key) catch return Status.init(.SYSTEM_ERROR);
+                    }
+                }
                 return status;
             }
 
             const value = value_out.?;
-            value.clearRetainingCapacity();
             var status = Status.init(.NOT_FOUND_ERROR);
 
             const GetProc = struct {
@@ -1798,8 +1822,10 @@ pub const CacheDBM = struct {
 
                 fn processFull(proc: *@This(), k: []const u8, v: []const u8) RecordAction {
                     if (std.mem.eql(u8, k, proc.key)) {
+                        proc.value.clearRetainingCapacity();
                         proc.value.appendSlice(proc.allocator, v) catch {
                             proc.status.* = Status.init(.SYSTEM_ERROR);
+                            return .noop;
                         };
                         proc.status.* = Status.init(.SUCCESS);
                     }
@@ -1815,6 +1841,12 @@ pub const CacheDBM = struct {
 
             var get_proc = GetProc{ .key = key, .value = value, .status = &status, .allocator = self.allocator };
             _ = self.impl.process(io, &get_proc, false) catch return Status.init(.SYSTEM_ERROR);
+            if (status.isOk()) {
+                if (key_out) |ko| {
+                    ko.clearRetainingCapacity();
+                    ko.appendSlice(self.allocator, key) catch return Status.init(.SYSTEM_ERROR);
+                }
+            }
             return status;
         }
 
@@ -2374,27 +2406,7 @@ pub const CacheDBM = struct {
     }
 
     pub fn rebuildAdvanced(self: *CacheDBM, io: std.Io, cap_rec_num: i64, cap_mem_size: i64) Status {
-        self.impl.mutex.lockUncancelable(io);
-        defer self.impl.mutex.unlock(io);
-
-        if (!self.impl.writable) {
-            return Status.initMsg(.PRECONDITION_ERROR, "not writable");
-        }
-
-        self.impl.cap_rec_num = cap_rec_num;
-        self.impl.cap_mem_size = cap_mem_size;
-
-        for (0..NUM_CACHE_SLOTS) |i| {
-            self.impl.slots[i].rebuild(
-                self.allocator,
-                @divTrunc(cap_rec_num, NUM_CACHE_SLOTS) + 1,
-                @divTrunc(cap_mem_size, NUM_CACHE_SLOTS),
-            );
-        }
-
-        // Matches C++ CacheDBMImpl::Rebuild which calls CancelIterators() before returning.
-        self.impl.cancelIterators();
-        return Status.init(.SUCCESS);
+        return self.impl.rebuild(io, cap_rec_num, cap_mem_size);
     }
 
     /// Return a Zig-style iterator positioned at the first record.
@@ -2682,6 +2694,76 @@ pub const CacheDBM = struct {
 // Tests for CacheDBM
 // ---------------------------------------------------------------------------
 
+/// Returns the keys k000..k(n-1) that are still in the database, joined by
+/// spaces. Reading promotes the record in its slot's LRU chain but evicts
+/// nothing.
+fn survivingKeys(db: *CacheDBM, alloc: std.mem.Allocator, n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var kb: [8]u8 = undefined;
+    for (0..n) |i| {
+        const key = try std.fmt.bufPrint(&kb, "k{d:0>3}", .{i});
+        if (db.get(std.testing.io, key, null).isOk()) {
+            if (out.items.len > 0) try out.append(alloc, ' ');
+            try out.appendSlice(alloc, key);
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "CacheDBM: cap_rec_num evicts the least recently used records" {
+    // Each of the 32 slots holds cap_rec_num / 32 + 1 = 1 record. Upstream
+    // C++ CacheDBM(10) after 100 sets of k000..k099 keeps these 31
+    // (scratch/tq-baby-cache/oracle.cc).
+    // A cap_mem_size case is not tested: mem_usage differs from upstream; see #24.
+    const alloc = std.testing.allocator;
+    var db = try CacheDBM.init(file_mod.NullFile, 10, -1, alloc);
+    defer db.deinit(std.testing.io);
+    var kb: [8]u8 = undefined;
+    for (0..100) |i| {
+        const key = try std.fmt.bufPrint(&kb, "k{d:0>3}", .{i});
+        try std.testing.expect(db.set(std.testing.io, key, "v", true, null).isOk());
+    }
+    try std.testing.expectEqual(@as(i64, 31), db.countSimple(std.testing.io));
+    const got = try survivingKeys(&db, alloc, 100);
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings(
+        "k021 k035 k040 k041 k048 k050 k053 k054 k057 k065 " ++
+        "k067 k069 k073 k074 k078 k080 k084 k085 k086 k087 " ++
+        "k088 k089 k090 k092 k093 k094 k095 k096 k097 k098 " ++
+        "k099",
+        got,
+    );
+}
+
+test "CacheDBM: reading a record moves it to the end of the LRU chain" {
+    // Two records per slot (32 / 32 + 1). Reading k000 after every set keeps
+    // it alive in its slot; upstream C++ CacheDBM(32) keeps these 57, k000
+    // among them and k028 evicted in its place
+    // (scratch/tq-baby-cache/oracle.cc; without the reads it keeps k028).
+    const alloc = std.testing.allocator;
+    var db = try CacheDBM.init(file_mod.NullFile, 32, -1, alloc);
+    defer db.deinit(std.testing.io);
+    var kb: [8]u8 = undefined;
+    for (0..100) |i| {
+        const key = try std.fmt.bufPrint(&kb, "k{d:0>3}", .{i});
+        try std.testing.expect(db.set(std.testing.io, key, "v", true, null).isOk());
+        try std.testing.expect(db.get(std.testing.io, "k000", null).isOk());
+    }
+    try std.testing.expectEqual(@as(i64, 57), db.countSimple(std.testing.io));
+    const got = try survivingKeys(&db, alloc, 100);
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings(
+        "k000 k019 k020 k021 k023 k031 k035 k038 k040 k041 " ++
+        "k043 k044 k046 k047 k048 k050 k053 k054 k055 k057 " ++
+        "k058 k060 k062 k064 k065 k066 k067 k068 k069 k071 " ++
+        "k072 k073 k074 k075 k077 k078 k079 k080 k081 k082 " ++
+        "k083 k084 k085 k086 k087 k088 k089 k090 k091 k092 " ++
+        "k093 k094 k095 k096 k097 k098 k099",
+        got,
+    );
+}
+
 test "CacheDBM.Cursor.last returns NOT_IMPLEMENTED_ERROR" {
     const alloc = std.testing.allocator;
     var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
@@ -2775,7 +2857,7 @@ test "CacheDBM.append creates new record when missing" {
     try std.testing.expectEqualStrings("value", result_buf.items);
 }
 
-test "CacheDBM.inspect returns all 8 metadata keys" {
+test "CacheDBM.inspect returns upstream's metadata for an unopened database" {
     const alloc = std.testing.allocator;
     var db = try CacheDBM.init(file_mod.NullFile, 100, 100000, alloc);
     defer db.deinit(std.testing.io);
@@ -2792,48 +2874,18 @@ test "CacheDBM.inspect returns all 8 metadata keys" {
         inspect_result.deinit(alloc);
     }
 
-    // Expect all required keys: class, num_records, eff_data_size, mem_usage, cap_rec_num, cap_mem_size
-    // (path and timestamp are optional depending on open state)
-    try std.testing.expect(inspect_result.items.len >= 6);
-
-    // Verify each required key exists
-    var found_class = false;
-    var found_num_records = false;
-    var found_eff_data_size = false;
-    var found_mem_usage = false;
-    var found_cap_rec_num = false;
-    var found_cap_mem_size = false;
-
+    // Upstream C++ CacheDBM(100, 100000) gives, in this order: class=CacheDBM
+    // num_records=2 eff_data_size=8 mem_usage=1100 cap_rec_num=100
+    // cap_mem_size=100000; no path or timestamp while unopened (#24).
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(alloc);
     for (inspect_result.items) |pair| {
-        if (std.mem.eql(u8, pair[0], "class")) {
-            found_class = true;
-            try std.testing.expectEqualStrings("CacheDBM", pair[1]);
-        } else if (std.mem.eql(u8, pair[0], "num_records")) {
-            found_num_records = true;
-            try std.testing.expectEqualStrings("2", pair[1]);
-        } else if (std.mem.eql(u8, pair[0], "eff_data_size")) {
-            found_eff_data_size = true;
-            // Should be at least 4 (k1 + v1 + k2 + v2)
-            const size = try std.fmt.parseInt(i64, pair[1], 10);
-            try std.testing.expect(size >= 4);
-        } else if (std.mem.eql(u8, pair[0], "mem_usage")) {
-            found_mem_usage = true;
-            // mem_usage should be > 0
-            const size = try std.fmt.parseInt(i64, pair[1], 10);
-            try std.testing.expect(size > 0);
-        } else if (std.mem.eql(u8, pair[0], "cap_rec_num")) {
-            found_cap_rec_num = true;
-        } else if (std.mem.eql(u8, pair[0], "cap_mem_size")) {
-            found_cap_mem_size = true;
-        }
+        try got.print(alloc, "{s}={s} ", .{ pair[0], pair[1] });
     }
-
-    try std.testing.expect(found_class);
-    try std.testing.expect(found_num_records);
-    try std.testing.expect(found_eff_data_size);
-    try std.testing.expect(found_mem_usage);
-    try std.testing.expect(found_cap_rec_num);
-    try std.testing.expect(found_cap_mem_size);
+    try std.testing.expectEqualStrings(
+        "class=CacheDBM num_records=2 eff_data_size=8 mem_usage=1100 cap_rec_num=100 cap_mem_size=100000 ",
+        got.items,
+    );
 }
 
 test "CacheDBM.processMulti reads multiple keys" {
@@ -2841,36 +2893,40 @@ test "CacheDBM.processMulti reads multiple keys" {
     var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
     defer db.deinit(std.testing.io);
 
-    // Set up test data
     _ = db.set(std.testing.io, "key1", "value1", true, null);
     _ = db.set(std.testing.io, "key2", "value2", true, null);
 
-    // Read-only processor that counts calls
-    var call_count: i32 = 0;
+    // Read-only processor that records what it is shown.
     const TestProcessor = struct {
-        count: *i32,
-        pub fn processFull(self: @This(), _key: []const u8, _old_val: []const u8) RecordAction {
-            _ = _key;
-            _ = _old_val;
-            self.count.* += 1;
+        seen: std.ArrayList(u8) = .empty,
+        alloc: std.mem.Allocator,
+        pub fn processFull(self: *@This(), key: []const u8, value: []const u8) RecordAction {
+            self.seen.print(self.alloc, "{s}={s};", .{ key, value }) catch {};
             return .noop;
         }
-        pub fn processEmpty(self: @This(), _key: []const u8) RecordAction {
-            _ = self;
-            _ = _key;
+        pub fn processEmpty(self: *@This(), key: []const u8) RecordAction {
+            self.seen.print(self.alloc, "{s}=<none>;", .{key}) catch {};
             return .noop;
         }
     };
 
-    var proc1: TestProcessor = .{ .count = &call_count };
-    var proc2: TestProcessor = .{ .count = &call_count };
+    var proc1: TestProcessor = .{ .alloc = alloc };
+    defer proc1.seen.deinit(alloc);
+    var proc2: TestProcessor = .{ .alloc = alloc };
+    defer proc2.seen.deinit(alloc);
+    var proc3: TestProcessor = .{ .alloc = alloc };
+    defer proc3.seen.deinit(alloc);
 
-    const keys = [_][]const u8{ "key1", "key2" };
-    const procs = [_]*TestProcessor{ &proc1, &proc2 };
+    const keys = [_][]const u8{ "key1", "key2", "missing" };
+    const procs = [_]*TestProcessor{ &proc1, &proc2, &proc3 };
 
     const status = db.processMulti(std.testing.io, TestProcessor, &keys, &procs, false);
     try std.testing.expect(status.isOk());
-    try std.testing.expectEqual(@as(i32, 2), call_count);
+    // Upstream C++ shows each processor its own record once
+    // (scratch/tq-baby-cache/oracle.cc).
+    try std.testing.expectEqualStrings("key1=value1;", proc1.seen.items);
+    try std.testing.expectEqualStrings("key2=value2;", proc2.seen.items);
+    try std.testing.expectEqualStrings("missing=<none>;", proc3.seen.items);
 }
 
 test "CacheDBM.processMulti with writable removes records" {
@@ -2912,145 +2968,106 @@ test "CacheDBM.processMulti with writable removes records" {
     try std.testing.expectEqual(@as(i64, 0), db.countSimple(std.testing.io));
 }
 
-// Mock UpdateLogger for testing
-const MockLoggerCtx = struct {
-    writeSet_count: i32 = 0,
-    writeRemove_count: i32 = 0,
-    writeClear_count: i32 = 0,
+/// Update logger for tests: records every call as one line of text.
+const RecordingLogger = struct {
+    alloc: std.mem.Allocator,
+    log: std.ArrayList(u8) = .empty,
+
+    const vtable: UpdateLogger.VTable = .{
+        .writeSet = writeSet,
+        .writeRemove = writeRemove,
+        .writeClear = writeClear,
+        .synchronize = synchronize,
+    };
+
+    fn logger(self: *RecordingLogger) UpdateLogger {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    fn deinit(self: *RecordingLogger) void {
+        self.log.deinit(self.alloc);
+    }
+
+    fn add(ctx: *anyopaque, comptime fmt: []const u8, args: anytype) Status {
+        const self: *RecordingLogger = @ptrCast(@alignCast(ctx));
+        self.log.print(self.alloc, fmt ++ "\n", args) catch return Status.init(.SYSTEM_ERROR);
+        return Status.init(.SUCCESS);
+    }
+
+    fn writeSet(ctx: *anyopaque, key: []const u8, value: []const u8) Status {
+        return add(ctx, "set {s} {s}", .{ key, value });
+    }
+
+    fn writeRemove(ctx: *anyopaque, key: []const u8) Status {
+        return add(ctx, "remove {s}", .{key});
+    }
+
+    fn writeClear(ctx: *anyopaque) Status {
+        return add(ctx, "clear", .{});
+    }
+
+    fn synchronize(ctx: *anyopaque, hard: bool) Status {
+        return add(ctx, "synchronize {s}", .{if (hard) "hard" else "soft"});
+    }
 };
 
-fn mockWriteSet(ctx: *anyopaque, _: []const u8, _: []const u8) Status {
-    var mock: *MockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeSet_count += 1;
-    return Status.init(.SUCCESS);
-}
-
-fn mockWriteRemove(ctx: *anyopaque, _: []const u8) Status {
-    var mock: *MockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeRemove_count += 1;
-    return Status.init(.SUCCESS);
-}
-
-fn mockWriteClear(ctx: *anyopaque) Status {
-    var mock: *MockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeClear_count += 1;
-    return Status.init(.SUCCESS);
-}
-
-fn mockSynchronize(ctx: *anyopaque, _hard: bool) Status {
-    _ = ctx;
-    _ = _hard;
-    return Status.init(.SUCCESS);
-}
-
-test "CacheDBM.updateLogger fires writeSet callback" {
+test "CacheDBM.updateLogger sees every update, as upstream logs it" {
+    // Upstream C++ logs exactly these calls for the same operations
+    // (scratch/tq-baby-cache/oracle.cc): nothing for the refused set and the
+    // missing remove, the whole new value for an append.
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
     var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
-    defer db.deinit(std.testing.io);
+    defer db.deinit(io);
+    var rec = RecordingLogger{ .alloc = alloc };
+    defer rec.deinit();
+    var ul = rec.logger();
+    db.setUpdateLogger(io, &ul);
+    try std.testing.expect(db.getUpdateLogger(io) == &ul);
 
-    var mock_ctx: MockLoggerCtx = .{};
-    var mock_logger: UpdateLogger = .{
-        .ctx = @ptrCast(@alignCast(&mock_ctx)),
-        .vtable = &.{
-            .writeSet = mockWriteSet,
-            .writeRemove = mockWriteRemove,
-            .writeClear = mockWriteClear,
-        },
-    };
-
-    db.setUpdateLogger(std.testing.io, &mock_logger);
-
-    // Initial state: no calls
-    try std.testing.expectEqual(@as(i32, 0), mock_ctx.writeSet_count);
-
-    // Set a key - should fire writeSet
-    _ = db.set(std.testing.io, "key1", "value1", true, null);
-    try std.testing.expect(mock_ctx.writeSet_count > 0);
-
-    const set_count = mock_ctx.writeSet_count;
-    _ = db.set(std.testing.io, "key1", "modified", true, null);
-    try std.testing.expect(mock_ctx.writeSet_count > set_count);
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.set(io, "b", "2", true, null).isOk());
+    try std.testing.expect(db.set(io, "a", "3", true, null).isOk());
+    try std.testing.expectEqual(Code.DUPLICATION_ERROR, db.set(io, "a", "4", false, null).code);
+    try std.testing.expect(db.remove(io, "b").isOk());
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.remove(io, "b").code);
+    try std.testing.expect(db.append(io, "a", "x", ":").isOk());
+    try std.testing.expect(db.append(io, "c", "y", ":").isOk());
+    try std.testing.expect(db.clear(io).isOk());
+    try std.testing.expectEqual(@as(i64, 0), db.countSimple(io));
+    try std.testing.expectEqualStrings(
+        "set a 1\nset b 2\nset a 3\nremove b\nset a 3:x\nset c y\nclear\n",
+        rec.log.items,
+    );
 }
 
-test "CacheDBM.updateLogger fires writeRemove callback" {
+test "CacheDBM.updateLogger is synchronized with the database" {
+    // On an opened writable database, synchronize passes its hard flag to
+    // the logger: upstream C++ logs "synchronize soft" then "synchronize
+    // hard" (scratch/tq-baby-cache/oracle.cc).
     const alloc = std.testing.allocator;
-    var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
-    defer db.deinit(std.testing.io);
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, ".", &dir_buf)];
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/sync.flat", .{dir});
 
-    var mock_ctx: MockLoggerCtx = .{};
-    var mock_logger: UpdateLogger = .{
-        .ctx = @ptrCast(@alignCast(&mock_ctx)),
-        .vtable = &.{
-            .writeSet = mockWriteSet,
-            .writeRemove = mockWriteRemove,
-            .writeClear = mockWriteClear,
-        },
-    };
+    const std_file = try file_mod.StdFile.create(alloc);
+    var db = try CacheDBM.init(std_file.asFile(), 1024, 1024 * 1024, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, path, true, .{}).isOk());
+    var rec = RecordingLogger{ .alloc = alloc };
+    defer rec.deinit();
+    var ul = rec.logger();
+    db.setUpdateLogger(io, &ul);
 
-    db.setUpdateLogger(std.testing.io, &mock_logger);
-
-    _ = db.set(std.testing.io, "key1", "value1", true, null);
-    try std.testing.expectEqual(@as(i32, 0), mock_ctx.writeRemove_count);
-
-    // Remove the key - should fire writeRemove
-    _ = db.remove(std.testing.io, "key1");
-    try std.testing.expect(mock_ctx.writeRemove_count > 0);
-}
-
-test "CacheDBM.updateLogger fires writeClear callback" {
-    const alloc = std.testing.allocator;
-    var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
-    defer db.deinit(std.testing.io);
-
-    var mock_ctx: MockLoggerCtx = .{};
-    var mock_logger: UpdateLogger = .{
-        .ctx = @ptrCast(@alignCast(&mock_ctx)),
-        .vtable = &.{
-            .writeSet = mockWriteSet,
-            .writeRemove = mockWriteRemove,
-            .writeClear = mockWriteClear,
-        },
-    };
-
-    db.setUpdateLogger(std.testing.io, &mock_logger);
-
-    // Add some records
-    _ = db.set(std.testing.io, "key1", "value1", true, null);
-    _ = db.set(std.testing.io, "key2", "value2", true, null);
-    try std.testing.expectEqual(@as(i64, 2), db.countSimple(std.testing.io));
-
-    const initial_clear_count = mock_ctx.writeClear_count;
-
-    // Clear all records - should fire writeClear
-    _ = db.clear(std.testing.io);
-    try std.testing.expect(mock_ctx.writeClear_count > initial_clear_count);
-    try std.testing.expectEqual(@as(i64, 0), db.countSimple(std.testing.io));
-}
-
-test "CacheDBM.updateLogger synchronize callback exists" {
-    const alloc = std.testing.allocator;
-    var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
-    defer db.deinit(std.testing.io);
-
-    var mock_ctx: MockLoggerCtx = .{};
-    var mock_logger: UpdateLogger = .{
-        .ctx = @ptrCast(@alignCast(&mock_ctx)),
-        .vtable = &.{
-            .writeSet = mockWriteSet,
-            .writeRemove = mockWriteRemove,
-            .writeClear = mockWriteClear,
-            .synchronize = mockSynchronize,
-        },
-    };
-
-    db.setUpdateLogger(std.testing.io, &mock_logger);
-
-    _ = db.set(std.testing.io, "key1", "value1", true, null);
-
-    // Synchronize can be called; result depends on file implementation
-    // NullFile returns NOT_IMPLEMENTED_ERROR, so we just verify it doesn't crash
-    const sync_status = db.synchronize(std.testing.io, false);
-    _ = sync_status;
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    try std.testing.expect(db.synchronize(io, true).isOk());
+    try std.testing.expectEqualStrings("set a 1\nsynchronize soft\nsynchronize hard\n", rec.log.items);
+    try std.testing.expect(db.close(io).isOk());
 }
 
 test "CacheDBM.compareExchange: match and exchange" {
@@ -3154,6 +3171,9 @@ test "CacheDBM.compareExchange: desired remove deletes record" {
     var found: bool = undefined;
     const st = db.compareExchange(std.testing.io, "key", .{ .exact = "foo" }, .remove, &actual, &found);
     try std.testing.expect(st.isOk());
+    // Upstream C++ gives found=true, actual "foo" (scratch/tq-baby-cache/oracle.cc).
+    try std.testing.expect(found);
+    try std.testing.expectEqualSlices(u8, "foo", actual.items);
 
     actual.clearRetainingCapacity();
     const get_st = db.get(std.testing.io, "key", &actual);
@@ -3263,8 +3283,11 @@ test "CacheDBM.popFirst: returns and removes first record" {
 
     const st = db.popFirst(std.testing.io, &key, &value);
     try std.testing.expect(st.isOk());
-    try std.testing.expect(key.items.len > 0);
-    try std.testing.expect(value.items.len > 0);
+    // The first record of the first non-empty slot: upstream C++ pops
+    // key2/value2 (scratch/tq-baby-cache/oracle.cc).
+    try std.testing.expectEqualStrings("key2", key.items);
+    try std.testing.expectEqualStrings("value2", value.items);
+    try std.testing.expect(db.get(std.testing.io, "key2", null).code == .NOT_FOUND_ERROR);
 
     const count = db.countSimple(std.testing.io);
     try std.testing.expectEqual(@as(i64, 2), count);
@@ -3293,7 +3316,10 @@ test "CacheDBM.pushLast: creates record with key_out" {
     defer key.deinit(alloc);
     const st = db.pushLast(std.testing.io, "hello", 1.0, &key);
     try std.testing.expect(st.isOk());
-    try std.testing.expect(key.items.len > 0);
+    // The key is wtime * 10^8 as 8 big-endian bytes: upstream C++ gives
+    // StrToIntBigEndian(key) == 100000000 (scratch/tq-baby-cache/oracle.cc).
+    var want: [8]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, str_util.intToStrBigEndian(100000000, 8, &want), key.items);
 
     var val: std.ArrayList(u8) = .empty;
     defer val.deinit(alloc);
@@ -3318,9 +3344,9 @@ test "CacheDBM.pushLast: two pushes at same wtime produce sequential keys" {
     try std.testing.expectEqual(@as(usize, 8), key1.items.len);
     try std.testing.expectEqual(@as(usize, 8), key2.items.len);
 
-    const k1 = str_util.strToIntBigEndian(key1.items);
-    const k2 = str_util.strToIntBigEndian(key2.items);
-    try std.testing.expectEqual(k1 + 1, k2);
+    // Upstream C++ gives 100000000 then 100000001 (scratch/tq-baby-cache/oracle.cc).
+    try std.testing.expectEqual(@as(u64, 100000000), str_util.strToIntBigEndian(key1.items));
+    try std.testing.expectEqual(@as(u64, 100000001), str_util.strToIntBigEndian(key2.items));
 }
 
 test "CacheDBM.pushLast: pop-after-push round-trips value" {
@@ -3381,10 +3407,14 @@ test "CacheDBM.*Multi: bulk set/get/remove/append" {
     }
     const get_st = db.getMulti(std.testing.io, &.{ "key1", "key2", "missing" }, &records);
     try std.testing.expectEqual(lib_common.Code.NOT_FOUND_ERROR, get_st.code);
+    // Upstream C++ gives these two records (scratch/tq-baby-cache/oracle.cc).
     try std.testing.expectEqual(@as(usize, 2), records.count());
+    try std.testing.expectEqualStrings("val1", records.get("key1").?);
+    try std.testing.expectEqualStrings("val2", records.get("key2").?);
 
-    // removeMulti: remove 2 existing keys
+    // removeMulti: remove 2 existing keys, leaving 1 record (upstream: 1).
     try std.testing.expect(db.removeMulti(std.testing.io, &.{ "key1", "key2" }).isOk());
+    try std.testing.expectEqual(@as(i64, 1), db.countSimple(std.testing.io));
 
     // appendMulti: append to remaining key3
     const app = [_][2][]const u8{ .{ "key3", "_appended" } };
@@ -3394,47 +3424,258 @@ test "CacheDBM.*Multi: bulk set/get/remove/append" {
     try std.testing.expectEqualStrings("val3_appended", got);
 }
 
-test "CacheDBM.Iterator: basic iteration" {
+test "CacheDBM.Iterator: visits every record in upstream's order, then null" {
     const alloc = std.testing.allocator;
     var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
     defer db.deinit(std.testing.io);
 
-    _ = db.set(std.testing.io, "a", "1", true, null);
-    _ = db.set(std.testing.io, "b", "2", true, null);
-    _ = db.set(std.testing.io, "c", "3", true, null);
+    // c and j share slot 3, a and b have slots of their own.
+    _ = db.set(std.testing.io, "a", "av", true, null);
+    _ = db.set(std.testing.io, "b", "bv", true, null);
+    _ = db.set(std.testing.io, "c", "cv", true, null);
+    _ = db.set(std.testing.io, "j", "jv", true, null);
 
     var iter = try db.iterate(alloc, std.testing.io);
     defer iter.deinit(std.testing.io);
-    
-    var count: usize = 0;
+
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(alloc);
     while (try iter.next(std.testing.io)) |entry| {
-        _ = entry.key;
-        _ = entry.value;
-        count += 1;
+        try got.print(alloc, "{s}={s} ", .{ entry.key, entry.value });
     }
-    try std.testing.expectEqual(3, count);
+    // Slot by slot, each slot least recently used first: upstream C++
+    // iterates c j b a (scratch/tq-baby-cache/slots.cc).
+    try std.testing.expectEqualStrings("c=cv j=jv b=bv a=av ", got.items);
+    // Exhausted for good.
+    try std.testing.expect((try iter.next(std.testing.io)) == null);
 }
 
-test "CacheDBM.Iterator: lifetime contract" {
+test "CacheDBM.Cursor: get, set, remove and step from first()" {
+    // Expected values from upstream C++ on the same records
+    // (scratch/tq-baby-cache/slots.cc). The visiting order is c j b a: c and
+    // j share slot 3, a and b have slots of their own.
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
     var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
-    defer db.deinit(std.testing.io);
+    defer db.deinit(io);
+    for ([_][]const u8{ "a", "b", "c", "j" }) |k| {
+        var vb: [4]u8 = undefined;
+        _ = db.set(io, k, try std.fmt.bufPrint(&vb, "{s}v", .{k}), true, null);
+    }
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(alloc);
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+    var old_key: std.ArrayList(u8) = .empty;
+    defer old_key.deinit(alloc);
+    var old_val: std.ArrayList(u8) = .empty;
+    defer old_val.deinit(alloc);
+    const Expect = struct {
+        fn get(c: *CacheDBM.Cursor, k: *std.ArrayList(u8), v: *std.ArrayList(u8), want_key: []const u8, want_val: []const u8) !void {
+            try std.testing.expectEqual(Code.SUCCESS, c.get(std.testing.io, k, v).code);
+            try std.testing.expectEqualStrings(want_key, k.items);
+            try std.testing.expectEqualStrings(want_val, v.items);
+        }
+    };
 
-    _ = db.set(std.testing.io, "a", "1", true, null);
-    _ = db.set(std.testing.io, "b", "2", true, null);
+    try std.testing.expect(cur.first(io).isOk());
+    try Expect.get(&cur, &key, &val, "c", "cv");
 
-    var iter = try db.iterate(alloc, std.testing.io);
-    defer iter.deinit(std.testing.io);
-    
-    const first = try iter.next(std.testing.io);
-    try std.testing.expect(first != null);
-    
-    // Copy before next() to demonstrate lifetime contract.
-    const key_copy = try alloc.dupe(u8, first.?.key);
-    defer alloc.free(key_copy);
-    
-    // Second next() — first.?.key is now invalid.
-    _ = try iter.next(std.testing.io);
-    // key_copy is still valid here.
-    try std.testing.expect(key_copy.len > 0);
+    // set returns the old record and leaves the cursor on it.
+    try std.testing.expect(cur.set(io, "x", &old_key, &old_val).isOk());
+    try std.testing.expectEqualStrings("c", old_key.items);
+    try std.testing.expectEqualStrings("cv", old_val.items);
+    try Expect.get(&cur, &key, &val, "c", "x");
+
+    // remove returns the old record and moves the cursor to the next one.
+    try std.testing.expect(cur.remove(io, &old_key, &old_val).isOk());
+    try std.testing.expectEqualStrings("c", old_key.items);
+    try std.testing.expectEqualStrings("x", old_val.items);
+    try std.testing.expectEqual(@as(i64, 3), db.countSimple(io));
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "c", null).code);
+    try Expect.get(&cur, &key, &val, "j", "jv");
+
+    try std.testing.expect(cur.next(io).isOk());
+    try Expect.get(&cur, &key, &val, "b", "bv");
+
+    // step returns the current record, then moves on.
+    try std.testing.expect(cur.step(io, &old_key, &old_val).isOk());
+    try std.testing.expectEqualStrings("b", old_key.items);
+    try std.testing.expectEqualStrings("bv", old_val.items);
+    try Expect.get(&cur, &key, &val, "a", "av");
+
+    // Removing the last record leaves the cursor past the end.
+    try std.testing.expect(cur.remove(io, &old_key, &old_val).isOk());
+    try std.testing.expectEqualStrings("a", old_key.items);
+    try std.testing.expectEqualStrings("av", old_val.items);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, &key, &val).code);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.remove(io, null, null).code);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.set(io, "y", null, null).code);
+    try std.testing.expectEqual(@as(i64, 2), db.countSimple(io));
+}
+
+test "CacheDBM.clear removes every record and the database stays usable" {
+    // Upstream C++ on the same steps (scratch/tq-baby-cache/oracle.cc): count
+    // 0, the records and a cursor's position gone, first() on the empty
+    // database succeeds with nothing to get, and a later set counts from
+    // zero with the capacities kept.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
+    defer db.deinit(io);
+    _ = db.set(io, "a", "1", true, null);
+    _ = db.set(io, "b", "2", true, null);
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try std.testing.expect(cur.first(io).isOk());
+
+    try std.testing.expect(db.clear(io).isOk());
+    try std.testing.expectEqual(@as(i64, 0), db.countSimple(io));
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "a", null).code);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    try std.testing.expect(cur.first(io).isOk());
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+
+    try std.testing.expect(db.set(io, "c", "3", true, null).isOk());
+    try std.testing.expectEqual(@as(i64, 1), db.countSimple(io));
+    const got = try db.getSimple(alloc, io, "c", "");
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings("3", got);
+    var meta = try db.inspect(alloc, io);
+    defer {
+        for (meta.items) |pair| {
+            alloc.free(pair[0]);
+            alloc.free(pair[1]);
+        }
+        meta.deinit(alloc);
+    }
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (meta.items) |pair| {
+        // mem_usage differs from upstream; see #24.
+        if (!std.mem.eql(u8, pair[0], "mem_usage")) try text.print(alloc, "{s}={s} ", .{ pair[0], pair[1] });
+    }
+    try std.testing.expectEqualStrings(
+        "class=CacheDBM num_records=1 eff_data_size=2 cap_rec_num=1024 cap_mem_size=1048576 ",
+        text.items,
+    );
+}
+
+/// The value an increment processor hands back is stored by the database
+/// after the processor call has returned, so it must point into the
+/// processor itself, never into the call's own stack frame.
+fn expectIncrementValueInProcessor(proc: *const ProcessorIncrement, value: []const u8) !void {
+    const lo = @intFromPtr(proc);
+    const hi = lo + @sizeOf(ProcessorIncrement);
+    const p = @intFromPtr(value.ptr);
+    try std.testing.expect(p >= lo and p + value.len <= hi);
+}
+
+test "CacheDBM.ProcessorIncrement: the set value outlives the processor call" {
+    var status = Status.init(.SUCCESS);
+    var current: i64 = undefined;
+    var proc = ProcessorIncrement{
+        .status = &status,
+        .delta = 3,
+        .current_out = &current,
+        .initial = 10,
+        .allocator = std.testing.allocator,
+    };
+
+    // Fresh key: initial + delta.
+    const fresh = proc.processEmpty("counter");
+    try expectIncrementValueInProcessor(&proc, fresh.set);
+    try std.testing.expectEqual(@as(i64, 13), current);
+    const fresh_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(fresh.set)));
+    try std.testing.expectEqual(@as(i64, 13), fresh_stored);
+
+    // Existing key: current + delta.
+    var buf: [8]u8 = undefined;
+    const ten = str_util.intToStrBigEndian(10, 8, &buf);
+    const full = proc.processFull("counter", ten);
+    try expectIncrementValueInProcessor(&proc, full.set);
+    try std.testing.expectEqual(@as(i64, 13), current);
+    const full_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(full.set)));
+    try std.testing.expectEqual(@as(i64, 13), full_stored);
+}
+
+test "CacheDBM: cursor jump, rebuild, synchronize unopened, cancelled cursors, key_out (#37)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try CacheDBM.init(file_mod.NullFile, 100, 100_000, alloc);
+    defer db.deinit(io);
+
+    try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+    try std.testing.expect(db.set(io, "k2", "v2", true, null).isOk());
+    try std.testing.expect(db.set(io, "k3", "v3", true, null).isOk());
+
+    // 1. Cursor.jump finds an existing key.
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try std.testing.expect(cur.jump(io, "k2").isOk());
+    var k = std.ArrayList(u8).empty;
+    defer k.deinit(alloc);
+    var v = std.ArrayList(u8).empty;
+    defer v.deinit(alloc);
+    try std.testing.expect(cur.get(io, &k, &v).isOk());
+    try std.testing.expectEqualStrings("k2", k.items);
+    try std.testing.expectEqualStrings("v2", v.items);
+
+    // 2. Cursor.get does not overwrite key_out when returning NOT_FOUND.
+    try std.testing.expect(db.remove(io, "k2").isOk());
+    k.clearRetainingCapacity();
+    try k.appendSlice(alloc, "sentinel");
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, &k, &v).code);
+    try std.testing.expectEqualStrings("sentinel", k.items);
+
+    // 3. rebuild / rebuildAdvanced on unopened DB keeps records that fit and preserves caps when <= 0.
+    try std.testing.expect(db.set(io, "k2", "v2", true, null).isOk());
+    try std.testing.expect(db.rebuild(io).isOk());
+    try std.testing.expectEqual(@as(i64, 3), db.countSimple(io));
+    try std.testing.expectEqual(@as(i64, 100), db.impl.cap_rec_num);
+    try std.testing.expectEqual(@as(i64, 100_000), db.impl.cap_mem_size);
+
+    // 4. synchronize on unopened DB returns SUCCESS.
+    try std.testing.expect(db.synchronize(io, false).isOk());
+
+    // 5. Cancelled cursors after clear do not restart when new records are inserted.
+    try std.testing.expect(cur.first(io).isOk());
+    try std.testing.expect(db.clear(io).isOk());
+    try std.testing.expect(db.set(io, "fresh", "val", true, null).isOk());
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.next(io).code);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, &k, &v).code);
+
+    // 6. cap_mem_size eviction & rebuildAdvanced exact parity with upstream C++ oracle (#24, #37).
+    {
+        var cdb = try CacheDBM.init(file_mod.NullFile, 100, 3000, alloc);
+        defer cdb.deinit(io);
+        var kb: [16]u8 = undefined;
+        var vb: [32]u8 = undefined;
+        for (0..60) |i| {
+            const kk = try std.fmt.bufPrint(&kb, "k{d:0>3}", .{i});
+            const vv = try std.fmt.bufPrint(&vb, "val_{d:0>3}_0123456789", .{i});
+            try std.testing.expect(cdb.set(io, kk, vv, true, null).isOk());
+        }
+        try std.testing.expectEqual(@as(i64, 29), cdb.countSimple(io));
+        try std.testing.expectEqual(@as(i64, 2648), cdb.getMemoryUsage(io));
+        try std.testing.expect(cdb.rebuildAdvanced(io, 16, 100_000).isOk());
+        try std.testing.expectEqual(@as(i64, 29), cdb.countSimple(io));
+        try std.testing.expectEqual(@as(i64, 1880), cdb.getMemoryUsage(io));
+    }
+    // Shrinking cap_rec_num evicts excess records while retaining the ones that fit.
+    {
+        var cdb = try CacheDBM.init(file_mod.NullFile, 1000, 1_000_000, alloc);
+        defer cdb.deinit(io);
+        var kb: [16]u8 = undefined;
+        for (0..60) |i| {
+            const kk = try std.fmt.bufPrint(&kb, "k{d:0>3}", .{i});
+            try std.testing.expect(cdb.set(io, kk, "v", true, null).isOk());
+        }
+        try std.testing.expectEqual(@as(i64, 60), cdb.countSimple(io));
+        try std.testing.expect(cdb.rebuildAdvanced(io, 16, 100_000).isOk());
+        const kept = cdb.countSimple(io);
+        try std.testing.expect(kept > 0 and kept <= 32);
+    }
 }

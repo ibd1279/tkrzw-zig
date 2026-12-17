@@ -48,7 +48,12 @@ The port focuses on functional correctness and maintaining the original API surf
 ### Testing
 
 - Unit tests are embedded in source files with `test` blocks
-- Run all tests with `zig build test`
+- Run all tests with `zig build test --summary all --test-timeout 30s`. Always pass
+  `--test-timeout`, with a tight value: the tests do not time out on their own, so
+  a deadlock in a lock change would hang the run until something else killed it.
+  The limit is per test, not per run. The slowest test takes about 10 s in a cold
+  debug build of the whole suite and the whole suite about 50 s, so 30s leaves
+  about three times the slowest test's budget and still ends a hang quickly.
 - Run demo with `zig build run`
 - Integration tests validate all DBM implementations against common scenarios
 - Use `std.testing.tmpDir()` for tests that create files
@@ -100,7 +105,7 @@ zig build                 # Default build; also produces:
                           #   zig-out/lib/libtkrzw.a        (static library)
                           #   zig-out/lib/libtkrzw.dylib    (shared library, macOS)
                           #   zig-out/include/tkrzw.h       (installed C header)
-zig build test            # Run tests
+zig build test --summary all --test-timeout 30s   # Run tests (always with a timeout)
 zig build run             # Run demo
 ```
 

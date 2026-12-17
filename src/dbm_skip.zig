@@ -80,14 +80,21 @@ pub const RESTORE_NO_SHORTCUTS: i32 = 1 << 16;
 /// OR-able modifier: use hard sync during restore. Matches C++ RESTORE_WITH_HARDSYNC.
 pub const RESTORE_WITH_HARDSYNC: i32 = 1 << 17;
 
+/// As C++ SkipDBM::TuningParameters, a negative value (the default) leaves a
+/// setting unspecified. Opening a new file then uses DEFAULT_OFFSET_WIDTH,
+/// DEFAULT_STEP_UNIT, DEFAULT_MAX_LEVEL, DEFAULT_SORT_MEM_SIZE and
+/// DEFAULT_MAX_CACHED_RECORDS (an existing file keeps its own tuning), and
+/// a rebuild computes the offset width and maximum level from the records
+/// and uses the default step unit. Values given are clamped into range.
 pub const TuningParameters = struct {
-    offset_width: i32 = DEFAULT_OFFSET_WIDTH,
-    step_unit: i32 = DEFAULT_STEP_UNIT,
-    max_level: i32 = DEFAULT_MAX_LEVEL,
+    offset_width: i32 = -1,
+    step_unit: i32 = -1,
+    max_level: i32 = -1,
     restore_mode: i32 = 0,
-    sort_mem_size: i64 = DEFAULT_SORT_MEM_SIZE,
+    sort_mem_size: i64 = -1,
     insert_in_order: bool = false,
-    max_cached_records: i32 = DEFAULT_MAX_CACHED_RECORDS,
+    /// Unspecified when 0 or negative, as in C++.
+    max_cached_records: i32 = -1,
 };
 
 pub const ReducerType = *const fn (key: []const u8, values: []const []const u8, allocator: std.mem.Allocator) std.mem.Allocator.Error![][]const u8;
@@ -100,11 +107,16 @@ fn currentTimeMicros(io: std.Io) i64 {
     return std.Io.Clock.real.now(io).toMicroseconds();
 }
 
+/// base^exp, saturating at the largest i64: with step units up to 64 and
+/// up to 32 levels the exact power can pass 2^63, and every caller compares
+/// it with a record count or an index, which a saturated value still
+/// exceeds. C++ computes these powers in double (ShouldBeRebuilt) or with
+/// signed overflow.
 fn powI64(base: i64, exp: u8) i64 {
     var result: i64 = 1;
     var i: u8 = 0;
     while (i < exp) : (i += 1) {
-        result *= base;
+        result *|= base;
     }
     return result;
 }
@@ -431,7 +443,11 @@ const SkipRecord = struct {
     fn updatePastRecords(self: *SkipRecord, io: std.Io, _index: i64, rec_offset: i64, past_offsets: *[MAX_MAX_LEVEL]i64) Status {
         var past_index_diff: i64 = 1;
         for (0..self.level) |i| {
-            past_index_diff *= @as(i64, self.step_unit);
+            // Saturates: record 0 has every level, and step_unit^level can
+            // pass 2^63 (64^14 = 2^84). Such a distance never reaches a past
+            // record, whose offset is then 0 and skipped below; C++ computes
+            // the same product with signed overflow.
+            past_index_diff *|= @as(i64, self.step_unit);
             const past_offset = past_offsets[i];
             if (past_offset <= 0) continue;
 
@@ -476,13 +492,15 @@ const SkipRecord = struct {
         var blob = try allocator.alloc(u8, total_size);
         var pos: usize = 0;
 
-        _ = str_util.intToStrBigEndian(@as(u64, @intCast(self.offset)), self.offset_width, &blob[pos .. pos + self.offset_width]);
+        var offset_buf: [8]u8 = undefined;
+        const offset_bytes = str_util.intToStrBigEndian(@as(u64, @intCast(self.offset)), self.offset_width, &offset_buf);
+        @memcpy(blob[pos .. pos + self.offset_width], offset_bytes);
         pos += self.offset_width;
 
         pos += varint.writeVarNum(blob[pos..], @as(u64, self.level));
 
         for (0..self.level) |i| {
-            _ = str_util.intToStrBigEndian(@as(u64, @intCast(self.skip_offsets[i])), 8, &blob[pos .. pos + 8]);
+            std.mem.writeInt(u64, blob[pos..][0..8], @as(u64, @intCast(self.skip_offsets[i])), .big);
             pos += 8;
         }
 
@@ -522,7 +540,7 @@ const SkipRecord = struct {
         self.level = @as(u8, @intCast(level_u64));
         pos += level_size;
 
-        if (self.level >= MAX_MAX_LEVEL) {
+        if (self.level > MAX_MAX_LEVEL) {
             return Status.init(.BROKEN_DATA_ERROR);
         }
 
@@ -595,38 +613,35 @@ const SkipRecord = struct {
             }
         }
 
-        // Bug 1 Fix: Reconstruct header_size by tracking actual bytes written for each varint field
-        // Re-read from start to compute exact header size
-        var header_pos: usize = 0;
-
-        // offset_width bytes for offset (already accounted in pos initialization)
-        header_pos = self.offset_width;
-
-        // level varint bytes
-        var level_u64_verify: u64 = 0;
-        const level_bytes_verify = varint.readVarNum(blob[header_pos..], &level_u64_verify);
-        header_pos += level_bytes_verify;
-
-        // skip_offsets (8 bytes per level)
-        header_pos += 8 * self.level;
-
-        // key_size varint bytes
-        var key_size_u64_verify: u64 = 0;
-        const key_size_bytes_verify = varint.readVarNum(blob[header_pos..], &key_size_u64_verify);
-        header_pos += key_size_bytes_verify;
-
-        // value_size varint bytes
-        var value_size_u64_verify: u64 = 0;
-        const value_size_bytes_verify = varint.readVarNum(blob[header_pos..], &value_size_u64_verify);
-        header_pos += value_size_bytes_verify;
-
-        // has_value flag (1 byte)
-        header_pos += 1;
-
-        const header_size = header_pos;
+        // The sizes of the record as it is on disk, as C++ Deserialize
+        // computes them: the serialized form has its own, larger header.
+        const header_size: usize = 1 + @as(usize, self.offset_width) * self.level +
+            varint.sizeVarNum(@as(u64, self.key_size)) + varint.sizeVarNum(@as(u64, self.value_size));
         self.body_offset = self.offset + @as(i64, @intCast(header_size));
         self.whole_size = header_size + self.key_size + self.value_size;
 
+        return Status.init(.SUCCESS);
+    }
+
+    /// Loads the record at `offset`, number `index`: from the cache when it
+    /// holds that record, else from the file, adding it to the cache. As C++
+    /// Search and SearchByIndex: PrepareRecord, else ReadMetadataKey and Add.
+    /// With `need_key` the key is read too when the first read did not reach
+    /// it. A record whose key was not read is not cached, since the cache
+    /// keeps the key.
+    fn loadForSearch(self: *SkipRecord, io: std.Io, cache: ?*SkipRecordCache, offset: i64, index: i64, need_key: bool) Status {
+        if (cache) |c| {
+            if (c.prepare(index, self)) return Status.init(.SUCCESS);
+        }
+        const load_status = self.readMetadataKey(io, offset, index);
+        if (!load_status.isOk()) return load_status;
+        if (need_key and self.key_ptr.len == 0) {
+            const body_status = self.readBody(io);
+            if (!body_status.isOk()) return body_status;
+        }
+        if (cache) |c| {
+            if (self.key_ptr.len == self.key_size) c.add(self);
+        }
         return Status.init(.SUCCESS);
     }
 
@@ -634,30 +649,17 @@ const SkipRecord = struct {
         var offset = record_base;
         var cur_idx: i64 = 0;
         var end_offset = self.file.getSizeSimple();
+        // As C++: after a jump the record is already loaded.
+        var rec_ready = false;
 
         while (offset < end_offset) {
-            var load_status: Status = undefined;
-
-            if (cache) |c| {
-                if (c.prepare(cur_idx, self)) {
-                    load_status = Status.init(.SUCCESS);
-                } else {
-                    load_status = self.readMetadataKey(io, offset, cur_idx);
-                }
-            } else {
-                load_status = self.readMetadataKey(io, offset, cur_idx);
-            }
-
-            if (!load_status.isOk()) {
-                return load_status;
-            }
-
-            if (self.key_ptr.len == 0) {
-                const body_status = self.readBody(io);
-                if (!body_status.isOk()) {
-                    return body_status;
+            if (!rec_ready) {
+                const load_status = self.loadForSearch(io, cache, offset, cur_idx, true);
+                if (!load_status.isOk()) {
+                    return load_status;
                 }
             }
+            rec_ready = false;
 
             const cmp = std.mem.order(u8, key, self.key_ptr);
 
@@ -680,24 +682,16 @@ const SkipRecord = struct {
                     var next_rec = SkipRecord.init(self.file, self.offset_width, self.step_unit, self.max_level, self.allocator);
                     defer next_rec.deinit();
 
-                    const next_status = next_rec.readMetadataKey(io, next_off, cur_idx + powI64(@as(i64, self.step_unit), @as(u8, @intCast(lv_u + 1))));
+                    const next_idx = cur_idx + powI64(@as(i64, self.step_unit), @as(u8, @intCast(lv_u + 1)));
+                    const next_status = next_rec.loadForSearch(io, cache, next_off, next_idx, true);
                     if (!next_status.isOk()) {
-                        lv -= 1;
-                        continue;
-                    }
-
-                    if (next_rec.key_ptr.len == 0) {
-                        const body_status = next_rec.readBody(io);
-                        if (!body_status.isOk()) {
-                            lv -= 1;
-                            continue;
-                        }
+                        return next_status;
                     }
 
                     const cmp2 = std.mem.order(u8, key, next_rec.key_ptr);
-                    if (cmp2 == .gt or cmp2 == .eq) {
+                    if (cmp2 == .gt) {
                         offset = next_off;
-                        cur_idx += powI64(@as(i64, self.step_unit), @as(u8, @intCast(lv_u + 1)));
+                        cur_idx = next_idx;
                         // Free the outgoing record's heap buffer before the
                         // ownership transfer overwrites the pointer.
                         if (self.body_buf) |old_buf| {
@@ -728,8 +722,9 @@ const SkipRecord = struct {
                             }
                         }
                         jumped = true;
+                        rec_ready = true;
                         break;
-                    } else {
+                    } else if (cmp2 == .lt) {
                         end_offset = next_off;
                     }
 
@@ -744,11 +739,7 @@ const SkipRecord = struct {
         }
 
         if (upper and offset < self.file.getSizeSimple()) {
-            const load_status = self.readMetadataKey(io, offset, cur_idx);
-            if (load_status.isOk()) {
-                return Status.init(.SUCCESS);
-            }
-            return load_status;
+            return self.loadForSearch(io, cache, offset, cur_idx, false);
         }
 
         return Status.init(.NOT_FOUND_ERROR);
@@ -760,18 +751,7 @@ const SkipRecord = struct {
         var end_offset = self.file.getSizeSimple();
 
         while (cur_idx < target_index and offset < end_offset) {
-            var load_status: Status = undefined;
-
-            if (cache) |c| {
-                if (c.prepare(cur_idx, self)) {
-                    load_status = Status.init(.SUCCESS);
-                } else {
-                    load_status = self.readMetadataKey(io, offset, cur_idx);
-                }
-            } else {
-                load_status = self.readMetadataKey(io, offset, cur_idx);
-            }
-
+            const load_status = self.loadForSearch(io, cache, offset, cur_idx, false);
             if (!load_status.isOk()) {
                 return load_status;
             }
@@ -801,13 +781,19 @@ const SkipRecord = struct {
             }
         }
 
-        return self.readMetadataKey(io, offset, cur_idx);
+        return self.loadForSearch(io, cache, offset, cur_idx, false);
     }
 };
 
 // ---------------------------------------------------------------------------
-// SkipRecordCache (stub for Phase 5)
+// SkipRecordCache
 // ---------------------------------------------------------------------------
+
+/// As C++ SkipRecordCache: holds the records searches visit whose index is a
+/// multiple of cache_unit, which grows by step_unit until the cache holds at
+/// most max_cached_records. Searches fill it under the shared lock, so each
+/// slot is set once with a compare-and-swap; it is replaced whenever the file
+/// changes (open, synchronize, clear, rebuild) under the exclusive lock.
 
 const SkipRecordCache = struct {
     cache_unit: i64,
@@ -886,8 +872,8 @@ const SkipRecordCache = struct {
             return;
         };
 
-        const expected: ?*CachedBlob = null;
-        const result = self.records[@intCast(slot_idx)].compareAndSwap(expected, blob, .acq_rel, .acquire);
+        // Another search may have cached the record first; keep that one.
+        const result = self.records[@intCast(slot_idx)].cmpxchgStrong(null, blob, .acq_rel, .acquire);
 
         if (result != null) {
             self.allocator.free(blob.data);
@@ -1691,6 +1677,28 @@ const SkipDBMImpl = struct {
 // SkipDBMImpl Helper Functions (Phases 7-9)
 // ---------------------------------------------------------------------------
 
+/// As C++ SkipDBMImpl::Open (tkrzw_dbm_skip.cc:219-238): each value that
+/// is specified is clamped into range and replaces the current one; an
+/// unspecified value keeps it.
+fn applyTuningParameters(impl: *SkipDBMImpl, params: TuningParameters) void {
+    if (params.offset_width >= 0) {
+        impl.offset_width = @intCast(std.math.clamp(params.offset_width, @as(i32, MIN_OFFSET_WIDTH), @as(i32, MAX_OFFSET_WIDTH)));
+    }
+    if (params.step_unit >= 0) {
+        impl.step_unit = @intCast(std.math.clamp(params.step_unit, @as(i32, MIN_STEP_UNIT), @as(i32, MAX_STEP_UNIT)));
+    }
+    if (params.max_level >= 0) {
+        impl.max_level = @intCast(std.math.clamp(params.max_level, @as(i32, MIN_MAX_LEVEL), @as(i32, MAX_MAX_LEVEL)));
+    }
+    if (params.sort_mem_size >= 0) {
+        impl.sort_mem_size = std.math.clamp(params.sort_mem_size, MIN_SORT_MEM_SIZE, MAX_SORT_MEM_SIZE);
+    }
+    impl.insert_in_order = params.insert_in_order;
+    if (params.max_cached_records > 0) {
+        impl.max_cached_records = std.math.clamp(params.max_cached_records, MIN_MAX_CACHED_RECORDS, MAX_MAX_CACHED_RECORDS);
+    }
+}
+
 fn openAdvancedImpl(impl: *SkipDBMImpl, io: std.Io, path: []const u8, writable: bool, options: OpenOptions, params: TuningParameters) Status {
     impl.mutex.lockUncancelable(io);
     defer impl.mutex.unlock(io);
@@ -1699,12 +1707,7 @@ fn openAdvancedImpl(impl: *SkipDBMImpl, io: std.Io, path: []const u8, writable: 
         return Status.initMsg(.PRECONDITION_ERROR, "already open");
     }
 
-    impl.offset_width = @intCast(std.math.clamp(params.offset_width, @as(i32, MIN_OFFSET_WIDTH), @as(i32, MAX_OFFSET_WIDTH)));
-    impl.step_unit = @intCast(std.math.clamp(params.step_unit, @as(i32, MIN_STEP_UNIT), @as(i32, MAX_STEP_UNIT)));
-    impl.max_level = @intCast(std.math.clamp(params.max_level, @as(i32, MIN_MAX_LEVEL), @as(i32, MAX_MAX_LEVEL)));
-    impl.sort_mem_size = std.math.clamp(params.sort_mem_size, MIN_SORT_MEM_SIZE, MAX_SORT_MEM_SIZE);
-    impl.max_cached_records = std.math.clamp(params.max_cached_records, MIN_MAX_CACHED_RECORDS, MAX_MAX_CACHED_RECORDS);
-    impl.insert_in_order = params.insert_in_order;
+    applyTuningParameters(impl, params);
 
     impl.path.clearRetainingCapacity();
     impl.path.appendSlice(impl.allocator, path) catch {
@@ -1844,7 +1847,7 @@ fn closeImplImpl(impl: *SkipDBMImpl, io: std.Io) Status {
 
     if (impl.writable and impl.healthy) {
         if (impl.updated) {
-            const finish_status = finishStorageImpl(impl, io, null);
+            const finish_status = finishStorageImpl(impl, io, null, RecordFormat.of(impl));
             if (!finish_status.isOk()) {
                 impl.healthy = false;
             }
@@ -1869,19 +1872,30 @@ fn closeImplImpl(impl: *SkipDBMImpl, io: std.Io) Status {
     return Status.init(.SUCCESS);
 }
 
+/// Test-only: when set, prepareStorageImpl calls it first, so a test can check
+/// which locks are held while storage is prepared. Never set outside tests.
+var prepare_storage_hook: ?*const fn (impl: *SkipDBMImpl) void = null;
+
 fn prepareStorageImpl(impl: *SkipDBMImpl, io: std.Io) Status {
+    if (@import("builtin").is_test) {
+        if (prepare_storage_hook) |hook| hook(impl);
+    }
     var sorter_path_buf: [512]u8 = undefined;
     const sorter_path = std.fmt.bufPrint(&sorter_path_buf, "{s}.tmp.sorter_base", .{impl.path.items}) catch {
         return Status.init(.SYSTEM_ERROR);
     };
 
-    // finishStorageImpl already rebuilds storage for the next write cycle
-    // before returning, and its callers (synchronizeAdvanced) invoke this
-    // function again afterwards; release the previous sorter instead of
-    // leaking it when the slot is overwritten.
+    // Like C++ PrepareStorage, which overwrites the unique_ptr members, release
+    // the previous sorter and sorted file instead of leaking them.
     if (impl.sorter) |old_sorter| {
         old_sorter.deinit(io);
         impl.sorter = null;
+    }
+    if (impl.sorted_file) |old_sorted| {
+        _ = old_sorted.close(io);
+        _ = file_mod.removeFile(impl.sorted_path.items);
+        old_sorted.deinit(impl.allocator);
+        impl.sorted_file = null;
     }
 
     impl.sorter = RecordSorter.init(sorter_path, impl.sort_mem_size, impl.allocator) catch {
@@ -1949,7 +1963,88 @@ fn discardStorageImpl(impl: *SkipDBMImpl, io: std.Io) void {
     impl.removed = false;
 }
 
-fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType) Status {
+/// The record layout of a file: SkipRecord cannot parse a record without it.
+const RecordFormat = struct {
+    offset_width: u8,
+    step_unit: u8,
+    max_level: u8,
+
+    fn of(impl: *const SkipDBMImpl) RecordFormat {
+        return .{ .offset_width = impl.offset_width, .step_unit = impl.step_unit, .max_level = impl.max_level };
+    }
+
+    /// The format a rebuild writes, as C++ SkipDBMImpl::Rebuild resolves it
+    /// (tkrzw_dbm_skip.cc:728-755): a step unit out of range is the default;
+    /// a maximum level out of range is the smallest that covers the records,
+    /// ceil(log(num_records + 1) / log(step_unit)); an offset width below 1
+    /// is the smallest from MIN_OFFSET_WIDTH whose reach covers the expected
+    /// file size with a fifth to spare. The temporary database C++ opens with
+    /// those values clamps each into its range, so this does too.
+    ///
+    /// The level is computed in integers. C++ divides two floating-point
+    /// logarithms, and where num_records + 1 is an exact power of the step
+    /// unit the host's libm can round the quotient above the integer: on
+    /// FreeBSD 15.1 that gives one level more in 22 of the 18.9 million cases
+    /// checked (step unit 2..64, 0..300000 records; none with step unit 2 or
+    /// the default 4). The integer value is the one the formula means, and it
+    /// does not depend on the platform.
+    fn forRebuild(params: TuningParameters, num_records: i64, eff_data_size: i64) RecordFormat {
+        var step_unit: i32 = params.step_unit;
+        if (step_unit < MIN_STEP_UNIT or step_unit > MAX_STEP_UNIT) step_unit = DEFAULT_STEP_UNIT;
+        const step: i64 = step_unit;
+
+        var max_level: i32 = params.max_level;
+        if (max_level < MIN_MAX_LEVEL or max_level > MAX_MAX_LEVEL) {
+            // Smallest level with step^level >= num_records + 1.
+            var level: i32 = 0;
+            var reach: i64 = 1;
+            while (reach < num_records + 1) : (level += 1) reach *|= step;
+            max_level = std.math.clamp(level, MIN_MAX_LEVEL, MAX_MAX_LEVEL);
+        }
+
+        var offset_width: i32 = params.offset_width;
+        if (offset_width < 1) {
+            var num_links: i64 = 0;
+            var stride: i64 = 1;
+            var level: i32 = 1;
+            while (level <= max_level) : (level += 1) {
+                stride *|= step;
+                num_links += @divTrunc(num_records, stride) + 1;
+            }
+            offset_width = MIN_OFFSET_WIDTH;
+            while (offset_width < MAX_OFFSET_WIDTH) : (offset_width += 1) {
+                // (1 << (8 * width)) * 0.8, as C++ computes it in double.
+                const reach: f64 = @floatFromInt(@as(i64, 1) << @intCast(8 * offset_width));
+                const max_file_size: i64 = @intFromFloat(reach * 0.8);
+                const expected_file_size = METADATA_SIZE + num_records * 6 + num_links * offset_width + eff_data_size;
+                if (expected_file_size < max_file_size) break;
+            }
+        }
+
+        return .{
+            .offset_width = @intCast(std.math.clamp(offset_width, MIN_OFFSET_WIDTH, MAX_OFFSET_WIDTH)),
+            .step_unit = @intCast(std.math.clamp(step_unit, MIN_STEP_UNIT, MAX_STEP_UNIT)),
+            .max_level = @intCast(std.math.clamp(max_level, MIN_MAX_LEVEL, MAX_MAX_LEVEL)),
+        };
+    }
+};
+
+/// Test hook, null outside tests. Fired inside updateRecordImpl and finishStorageImpl
+/// so single-threaded tests can prove impl.mutex is held exclusively (#38).
+var write_lock_hook: ?*const fn (impl: *SkipDBMImpl) void = null;
+
+fn atWriteOrMerge(impl: *SkipDBMImpl) void {
+    if (@import("builtin").is_test) {
+        if (write_lock_hook) |hook| hook(impl);
+    }
+}
+
+/// Merges the file, the sorted file and the sorter into a new file written in
+/// the database's current format. `source` is the format the existing file
+/// and sorted file were written in; it differs from the current one only when
+/// rebuild changes the tuning.
+fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType, source: RecordFormat) Status {
+    atWriteOrMerge(impl);
     // Build merged_path = path + ".tmp.merged"
     var merged_path_buf: [512]u8 = undefined;
     const merged_path = std.fmt.bufPrint(&merged_path_buf, "{s}.tmp.merged", .{impl.path.items}) catch {
@@ -1958,9 +2053,13 @@ fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType) Stat
 
     const sorted_path_items = impl.sorted_path.items;
 
-    // Fast path: no deletes, no reducer, sorted_file exists, main file is empty, sorter is empty
-    if (reducer == null and !impl.removed and impl.sorted_file != null and
-        impl.file.getSizeSimple() == METADATA_SIZE and !impl.sorter.?.isUpdated()) {
+    // Fast path: no reducer, sorted_file exists, main file is empty,
+    // sorter is empty, and the format is unchanged: the sorted file becomes the
+    // database as it is (matching upstream FinishStorage).
+    if (reducer == null and impl.sorted_file != null and
+        impl.file.getSizeSimple() == METADATA_SIZE and !impl.sorter.?.isUpdated() and
+        std.meta.eql(source, RecordFormat.of(impl)))
+    {
         impl.sorted_file.?.deinit(impl.allocator);
         impl.sorted_file = null;
 
@@ -1988,15 +2087,16 @@ fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType) Stat
             return meta_status;
         }
 
-        // Free old sorter before recreating for the next write cycle.
-        if (impl.sorter) |s| { s.deinit(io); impl.sorter = null; }
-        _ = prepareStorageImpl(impl, io);
+        // Preparing storage for the next write cycle is the caller's job
+        // (synchronize, clear, rebuild), as in C++ FinishStorage.
+        impl.updated = false;
+        impl.removed = false;
         return Status.init(.SUCCESS);
     }
 
     // Add existing file to sorter (if non-empty)
     if (impl.file.getSizeSimple() > METADATA_SIZE) {
-        var src_rec = SkipRecord.init(impl.file, impl.offset_width, impl.step_unit, impl.max_level, impl.allocator);
+        var src_rec = SkipRecord.init(impl.file, source.offset_width, source.step_unit, source.max_level, impl.allocator);
         impl.sorter.?.addSkipRecord(io, &src_rec, METADATA_SIZE) catch {
             return Status.init(.SYSTEM_ERROR);
         };
@@ -2005,7 +2105,7 @@ fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType) Stat
     // Add sorted_file to sorter (if exists and non-empty)
     if (impl.sorted_file != null and impl.sorted_path.items.len > 0) {
         if (impl.sorted_file.?.getSizeSimple() > METADATA_SIZE) {
-            var src_rec = SkipRecord.init(impl.sorted_file.?, impl.offset_width, impl.step_unit, impl.max_level, impl.allocator);
+            var src_rec = SkipRecord.init(impl.sorted_file.?, source.offset_width, source.step_unit, source.max_level, impl.allocator);
             impl.sorter.?.addSkipRecord(io, &src_rec, METADATA_SIZE) catch {
                 return Status.init(.SYSTEM_ERROR);
             };
@@ -2042,7 +2142,57 @@ fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType) Stat
     impl.record_index = 0;
     @memset(&impl.past_offsets, 0);
 
-    // Merge loop (apply reducer if needed)
+    const emitGroup = struct {
+        fn run(
+            im: *SkipDBMImpl,
+            io2: std.Io,
+            mf: File,
+            red: ?ReducerType,
+            grp_key: []const u8,
+            grp_vals: []const []u8,
+        ) Status {
+            // Apply ReduceRemove first when any removal occurred, matching upstream FinishStorage.
+            var live_buf: std.ArrayList([]const u8) = .empty;
+            defer live_buf.deinit(im.allocator);
+            const live_vals: []const []const u8 = if (im.removed) blk: {
+                for (grp_vals) |v| {
+                    if (std.mem.eql(u8, v, REMOVING_VALUE)) {
+                        live_buf.clearRetainingCapacity();
+                    } else {
+                        live_buf.append(im.allocator, v) catch return Status.init(.SYSTEM_ERROR);
+                    }
+                }
+                break :blk live_buf.items;
+            } else grp_vals;
+
+            if (live_vals.len == 0) return Status.init(.SUCCESS);
+
+            if (red) |rfn| {
+                // Convert []const []const u8 to [][]u8 view expected by ReducerType.
+                var mut_views = im.allocator.alloc([]u8, live_vals.len) catch return Status.init(.SYSTEM_ERROR);
+                defer im.allocator.free(mut_views);
+                for (live_vals, 0..) |v, idx| mut_views[idx] = @constCast(v);
+                const reduced = rfn(grp_key, mut_views, im.allocator) catch return Status.init(.SYSTEM_ERROR);
+                defer {
+                    for (reduced) |rv| im.allocator.free(rv);
+                    im.allocator.free(reduced);
+                }
+                for (reduced) |rv| {
+                    const ws = writeRecordImpl(im, io2, mf, grp_key, rv);
+                    if (!ws.isOk()) return ws;
+                }
+            } else {
+                // No reducer: keep every surviving value in write order (upstream FinishStorage).
+                for (live_vals) |lv| {
+                    const ws = writeRecordImpl(im, io2, mf, grp_key, lv);
+                    if (!ws.isOk()) return ws;
+                }
+            }
+            return Status.init(.SUCCESS);
+        }
+    }.run;
+
+    // Merge loop (apply ReduceRemove and optional reducer, matching upstream FinishStorage)
     var current_key: ?[]u8 = null;
     var values: std.ArrayList([]u8) = .empty;
     defer {
@@ -2057,96 +2207,51 @@ fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType) Stat
 
         // Try to get next record from sorter
         impl.sorter.?.get(io, &key, &value) catch {
-            // No more records; apply final reducer if needed
+            // No more records; flush final key group.
             if (current_key != null and values.items.len > 0) {
-                if (reducer != null) {
-                    const reduced = reducer.?(current_key.?, values.items, impl.allocator) catch {
-                        return Status.init(.SYSTEM_ERROR);
-                    };
-                    defer {
-                        for (reduced) |v| impl.allocator.free(v);
-                        impl.allocator.free(reduced);
-                    }
-
-                    for (reduced) |rv| {
-                        const write_status = writeRecordImpl(impl, io, merged_file, current_key.?, rv);
-                        if (!write_status.isOk()) {
-                            return write_status;
-                        }
-                    }
-                } else {
-                    // No explicit reducer: last write wins; skip if the last value is a tombstone.
-                    if (values.items.len > 0) {
-                        const last_val = values.items[values.items.len - 1];
-                        if (!std.mem.eql(u8, last_val, REMOVING_VALUE)) {
-                            const write_status = writeRecordImpl(impl, io, merged_file, current_key.?, last_val);
-                            if (!write_status.isOk()) {
-                                return write_status;
-                            }
-                        }
-                    }
-                }
+                const st = emitGroup(impl, io, merged_file, reducer, current_key.?, values.items);
+                if (!st.isOk()) return st;
             }
             break;
         };
 
+        // Fast path when no reducer and no removals: write each record intact.
+        if (reducer == null and !impl.removed) {
+            defer impl.allocator.free(key);
+            defer impl.allocator.free(value);
+            const ws = writeRecordImpl(impl, io, merged_file, key, value);
+            if (!ws.isOk()) return ws;
+            continue;
+        }
+
         // Check if key changed
         if (current_key == null or std.mem.order(u8, current_key.?, key) != .eq) {
-            // Key changed: apply reducer to accumulated values
             if (current_key != null and values.items.len > 0) {
-                if (reducer != null) {
-                    const reduced = reducer.?(current_key.?, values.items, impl.allocator) catch {
-                        impl.allocator.free(key);
-                        impl.allocator.free(value);
-                        return Status.init(.SYSTEM_ERROR);
-                    };
-                    defer {
-                        for (reduced) |v| impl.allocator.free(v);
-                        impl.allocator.free(reduced);
-                    }
-
-                    for (reduced) |rv| {
-                        const write_status = writeRecordImpl(impl, io, merged_file, current_key.?, rv);
-                        if (!write_status.isOk()) {
-                            impl.allocator.free(key);
-                            impl.allocator.free(value);
-                            return write_status;
-                        }
-                    }
-                } else {
-                    // No explicit reducer: last write wins; skip if the last value is a tombstone.
-                    if (values.items.len > 0) {
-                        const last_val = values.items[values.items.len - 1];
-                        if (!std.mem.eql(u8, last_val, REMOVING_VALUE)) {
-                            const write_status = writeRecordImpl(impl, io, merged_file, current_key.?, last_val);
-                            if (!write_status.isOk()) {
-                                impl.allocator.free(key);
-                                impl.allocator.free(value);
-                                return write_status;
-                            }
-                        }
-                    }
+                const st = emitGroup(impl, io, merged_file, reducer, current_key.?, values.items);
+                if (!st.isOk()) {
+                    impl.allocator.free(key);
+                    impl.allocator.free(value);
+                    return st;
                 }
             }
 
-            // Clear old values and start new accumulation
+            // Clear old values and transfer ownership of `key` into `current_key`
+            // directly (no redundant dupe, no double-free on OOM).
             for (values.items) |v| impl.allocator.free(v);
             values.clearRetainingCapacity();
 
-            if (current_key != null) {
-                impl.allocator.free(current_key.?);
+            if (current_key) |old_k| {
+                impl.allocator.free(old_k);
+                current_key = null;
             }
-            current_key = impl.allocator.dupe(u8, key) catch {
-                impl.allocator.free(key);
-                return Status.init(.SYSTEM_ERROR);
-            };
-            impl.allocator.free(key);
+            current_key = key;
         } else {
             impl.allocator.free(key);
         }
 
         // Add value to accumulator
         values.append(impl.allocator, value) catch {
+            impl.allocator.free(value);
             return Status.init(.SYSTEM_ERROR);
         };
     }
@@ -2186,13 +2291,109 @@ fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType) Stat
         return reopen_status;
     }
 
-    // Free old sorter before rebuilding for the next write cycle.
-    if (impl.sorter) |s| { s.deinit(io); impl.sorter = null; }
-    _ = prepareStorageImpl(impl, io);
-
     impl.updated = false;
     impl.removed = false;
 
+    return Status.init(.SUCCESS);
+}
+
+/// Rewrites the already-sorted main SkipDBM file directly from `source` format
+/// into the current format on `impl`, without invoking RecordSorter or an
+/// intermediate prepareStorageImpl (#32). Matches C++ SkipDBMImpl::Rebuild.
+fn rebuildFileDirectImpl(impl: *SkipDBMImpl, io: std.Io, source: RecordFormat) Status {
+    var rebuild_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const rebuild_path = std.fmt.bufPrint(&rebuild_path_buf, "{s}.tmp.rebuild", .{impl.path.items}) catch {
+        return Status.init(.SYSTEM_ERROR);
+    };
+
+    const new_file_ptr = StdFile.create(impl.allocator) catch return Status.init(.SYSTEM_ERROR);
+    var new_file = new_file_ptr.asFile();
+    defer new_file.deinit(impl.allocator);
+
+    const open_st = new_file.open(io, rebuild_path, true, .{ .truncate = true, .no_lock = true });
+    if (!open_st.isOk()) return open_st;
+    var new_file_open = true;
+    var renamed = false;
+    defer {
+        if (new_file_open) _ = new_file.close(io);
+        if (!renamed) _ = file_mod.removeFile(rebuild_path);
+    }
+
+    const trunc_st = new_file.truncate(io, METADATA_SIZE);
+    if (!trunc_st.isOk()) return trunc_st;
+
+    const end_offset = impl.file.getSizeSimple();
+    const saved_num_records = impl.num_records;
+    const saved_eff_data_size = impl.eff_data_size;
+    const saved_record_index = impl.record_index;
+    const saved_past_offsets = impl.past_offsets;
+    const saved_file_size = impl.file_size;
+    const saved_timestamp = impl.timestamp;
+    var committed = false;
+    defer if (!committed) {
+        impl.num_records = saved_num_records;
+        impl.eff_data_size = saved_eff_data_size;
+        impl.record_index = saved_record_index;
+        impl.past_offsets = saved_past_offsets;
+        impl.file_size = saved_file_size;
+        impl.timestamp = saved_timestamp;
+    };
+
+    impl.num_records = 0;
+    impl.eff_data_size = 0;
+    impl.record_index = 0;
+    @memset(&impl.past_offsets, 0);
+
+    var src_rec = SkipRecord.init(impl.file, source.offset_width, source.step_unit, source.max_level, impl.allocator);
+    defer src_rec.deinit();
+
+    var offset: i64 = METADATA_SIZE;
+    var index: i64 = 0;
+    while (offset < end_offset) {
+        const read_st = src_rec.readMetadataKey(io, offset, index);
+        if (!read_st.isOk()) return read_st;
+        if (src_rec.value_ptr == null) {
+            const body_st = src_rec.readBody(io);
+            if (!body_st.isOk()) return body_st;
+        }
+        const ws = writeRecordImpl(impl, io, new_file, src_rec.key_ptr, src_rec.value_ptr.?);
+        if (!ws.isOk()) return ws;
+        offset += @as(i64, @intCast(src_rec.whole_size));
+        index += 1;
+    }
+
+    impl.file_size = new_file.getSizeSimple();
+    impl.timestamp = currentTimeMicros(io);
+    const meta_st = saveMetadata(impl, io, new_file, true);
+    if (!meta_st.isOk()) return meta_st;
+
+    // Close new_file cleanly before atomic rename over impl.path (POSIX rename
+    // keeps impl.file valid if rename fails, so impl.file stays open on error).
+    _ = new_file.close(io);
+    new_file_open = false;
+
+    const rename_st = file_mod.renameFile(rebuild_path, impl.path.items);
+    if (!rename_st.isOk()) return rename_st;
+    renamed = true;
+    // On-disk file is now in the new format — never roll back in-memory format/counters.
+    committed = true;
+
+    if (impl.sorted_file != null) {
+        impl.sorted_file.?.deinit(impl.allocator);
+        impl.sorted_file = null;
+    }
+    if (impl.sorted_path.items.len > 0) {
+        _ = file_mod.removeFile(impl.sorted_path.items);
+    }
+    _ = impl.file.close(io);
+    const reopen_st = impl.file.open(io, impl.path.items, true, .{ .no_lock = true });
+    if (!reopen_st.isOk()) {
+        impl.open = false;
+        return reopen_st;
+    }
+
+    impl.updated = false;
+    impl.removed = false;
     return Status.init(.SUCCESS);
 }
 
@@ -2346,9 +2547,13 @@ fn getImpl(impl: *SkipDBMImpl, io: std.Io, key: []const u8, value_out: ?*std.Arr
         return status;
     }
 
-    const body_status = rec.readBody(io);
-    if (!body_status.isOk()) {
-        return body_status;
+    // As C++ ProcessImpl: the body is read only when the search did not
+    // bring the value, from the file or from the cache.
+    if (rec.value_ptr == null) {
+        const body_status = rec.readBody(io);
+        if (!body_status.isOk()) {
+            return body_status;
+        }
     }
 
     if (value_out) |v| {
@@ -2396,6 +2601,7 @@ fn removeImpl(impl: *SkipDBMImpl, io: std.Io, key: []const u8) Status {
 }
 
 fn updateRecordImpl(impl: *SkipDBMImpl, io: std.Io, key: []const u8, value: []const u8) Status {
+    atWriteOrMerge(impl);
     const status = blk: {
         if (impl.sorter != null and !impl.insert_in_order) {
             impl.sorter.?.add(io, key, value) catch break :blk Status.init(.SYSTEM_ERROR);
@@ -2502,8 +2708,13 @@ pub const ProcessorIncrement = struct {
     delta: i64,
     current_out: ?*i64,
     initial: i64,
+    result_buf: [8]u8 = @splat(0),
+    result_slice: []const u8 = &[_]u8{},
 
-    pub fn processFull(self: @This(), key: []const u8, value: []const u8) RecordAction {
+    // Pointer receiver: the encoded value is returned as a slice, so its
+    // buffer must outlive this call. It lives in the processor (as in HashDBM)
+    // and would be a copy's stack frame under a by-value receiver.
+    pub fn processFull(self: *ProcessorIncrement, key: []const u8, value: []const u8) RecordAction {
         _ = key;
         const current = @as(i64, @bitCast(str_util.strToIntBigEndian(value)));
         if (self.delta == lib_common.INT64MIN) {
@@ -2511,23 +2722,23 @@ pub const ProcessorIncrement = struct {
             return .noop;
         }
         const new_val = current +% self.delta;
-        var buf: [8]u8 = undefined;
-        const enc_val = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &buf);
+        const enc_val = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &self.result_buf);
+        self.result_slice = enc_val;
         if (self.current_out) |c| c.* = new_val;
-        return RecordAction{ .set = enc_val };
+        return RecordAction{ .set = self.result_slice };
     }
 
-    pub fn processEmpty(self: @This(), key: []const u8) RecordAction {
+    pub fn processEmpty(self: *ProcessorIncrement, key: []const u8) RecordAction {
         _ = key;
         if (self.delta == lib_common.INT64MIN) {
             if (self.current_out) |c| c.* = self.initial;
             return .noop;
         }
         const new_val = self.initial +% self.delta;
-        var buf: [8]u8 = undefined;
-        const enc_val = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &buf);
+        const enc_val = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &self.result_buf);
+        self.result_slice = enc_val;
         if (self.current_out) |c| c.* = new_val;
-        return RecordAction{ .set = enc_val };
+        return RecordAction{ .set = self.result_slice };
     }
 };
 
@@ -2619,14 +2830,16 @@ pub const SkipDBM = struct {
 
         pub fn process(self: *Cursor, io: std.Io, comptime P: type, proc: *P, writable: bool) Status {
             if (self.impl.dbm) |dbm| {
+                // Each lock is held in the branch that calls process: a defer
+                // inside an if-block runs when that block ends, not at return.
                 if (writable) {
                     dbm.mutex.lockUncancelable(io);
                     defer dbm.mutex.unlock(io);
-                } else {
-                    dbm.mutex.lockSharedUncancelable(io);
-                    defer dbm.mutex.unlockShared(io);
+                    return self.impl.process(io, P, proc, true);
                 }
-                return self.impl.process( io,P, proc, writable);
+                dbm.mutex.lockSharedUncancelable(io);
+                defer dbm.mutex.unlockShared(io);
+                return self.impl.process(io, P, proc, false);
             }
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned cursor");
         }
@@ -2749,12 +2962,14 @@ pub const SkipDBM = struct {
         impl.auto_restored = false;
         impl.mutex = .init;
 
-        impl.offset_width = @intCast(std.math.clamp(params.offset_width, @as(i32, MIN_OFFSET_WIDTH), @as(i32, MAX_OFFSET_WIDTH)));
-        impl.step_unit = @intCast(std.math.clamp(params.step_unit, @as(i32, MIN_STEP_UNIT), @as(i32, MAX_STEP_UNIT)));
-        impl.max_level = @intCast(std.math.clamp(params.max_level, @as(i32, MIN_MAX_LEVEL), @as(i32, MAX_MAX_LEVEL)));
-        impl.sort_mem_size = std.math.clamp(params.sort_mem_size, MIN_SORT_MEM_SIZE, MAX_SORT_MEM_SIZE);
-        impl.max_cached_records = std.math.clamp(params.max_cached_records, MIN_MAX_CACHED_RECORDS, MAX_MAX_CACHED_RECORDS);
-        impl.insert_in_order = params.insert_in_order;
+        // The C++ constructor starts from the defaults; init then applies
+        // what `params` specifies, as an open would.
+        impl.offset_width = DEFAULT_OFFSET_WIDTH;
+        impl.step_unit = DEFAULT_STEP_UNIT;
+        impl.max_level = DEFAULT_MAX_LEVEL;
+        impl.sort_mem_size = DEFAULT_SORT_MEM_SIZE;
+        impl.max_cached_records = DEFAULT_MAX_CACHED_RECORDS;
+        applyTuningParameters(impl, params);
 
         impl.num_records = 0;
         impl.eff_data_size = 0;
@@ -3113,15 +3328,13 @@ pub const SkipDBM = struct {
 
         // Commit any in-progress sort before wiping the file.
         if (self.impl.updated) {
-            const finish_status = finishStorageImpl(self.impl, io, null);
+            const finish_status = finishStorageImpl(self.impl, io, null, RecordFormat.of(self.impl));
             if (!finish_status.isOk()) return finish_status;
         }
 
-        // Discard residual sorter/sorted_file (finishStorageImpl resets updated but may
-        // leave sorter allocated in the fast-path; discard cleans up unconditionally).
-        if (self.impl.sorter != null or self.impl.sorted_file != null) {
-            discardStorageImpl(self.impl, io);
-        }
+        // Discard any residual sorter or sorted_file (finishStorageImpl frees
+        // both; discardStorageImpl also rolls the counters back).
+        _ = discardStorageImpl(self.impl, io);
 
         cancelIteratorsImpl(self.impl);
 
@@ -3150,9 +3363,10 @@ pub const SkipDBM = struct {
         return Status.init(.SUCCESS);
     }
 
+    /// As C++ Rebuild with default parameters: the step unit is the default,
+    /// the offset width and maximum level are computed from the records.
     pub fn rebuild(self: *SkipDBM, io: std.Io) Status {
-        const default_params = TuningParameters{};
-        return self.rebuildAdvanced( io,default_params, false, false);
+        return self.rebuildAdvanced(io, .{}, false, false);
     }
 
     pub fn rebuildAdvanced(self: *SkipDBM, io: std.Io, params: TuningParameters, skip_broken: bool, sync_hard: bool) Status {
@@ -3162,28 +3376,72 @@ pub const SkipDBM = struct {
             defer self.impl.mutex.unlock(io);
 
             if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
+            // C++ Rebuild refuses a read-only database before touching any file.
+            if (!self.impl.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable database");
 
-            // Save old params
-            const old_offset_width = self.impl.offset_width;
-            const old_step_unit = self.impl.step_unit;
-            const old_max_level = self.impl.max_level;
+            // As C++: pending updates are merged first, in the current format,
+            // so the record count and data size the new tuning is derived from
+            // are those of the file being rebuilt. No intermediate prepareStorage
+            // is needed because the rebuild copies the already-sorted main file
+            // directly into the rebuilt file (#32).
+            const had_pending = self.impl.updated;
+            if (had_pending) {
+                const flush_status = finishStorageImpl(self.impl, io, null, RecordFormat.of(self.impl));
+                if (!flush_status.isOk()) return flush_status;
+            }
 
-            // Update to new params (with clamping)
-            self.impl.offset_width = @as(u8, @intCast(@min(params.offset_width, MAX_OFFSET_WIDTH)));
-            self.impl.step_unit = @as(u8, @intCast(@min(params.step_unit, MAX_STEP_UNIT)));
-            self.impl.max_level = @as(u8, @intCast(@min(params.max_level, MAX_MAX_LEVEL)));
-            self.impl.sort_mem_size = params.sort_mem_size;
+            const old_format = RecordFormat.of(self.impl);
+            const new_format = RecordFormat.forRebuild(params, self.impl.num_records, self.impl.eff_data_size);
+            self.impl.offset_width = new_format.offset_width;
+            self.impl.step_unit = new_format.step_unit;
+            self.impl.max_level = new_format.max_level;
 
-            // Rebuild = sync with no reducer (keeps all records, restructures)
-            const rebuild_status = finishStorageImpl(self.impl, io, null);
-
+            const rebuild_status = rebuildFileDirectImpl(self.impl, io, old_format);
             if (!rebuild_status.isOk()) {
-                // Restore old params on failure
-                self.impl.offset_width = old_offset_width;
-                self.impl.step_unit = old_step_unit;
-                self.impl.max_level = old_max_level;
+                if (self.impl.open) {
+                    self.impl.offset_width = old_format.offset_width;
+                    self.impl.step_unit = old_format.step_unit;
+                    self.impl.max_level = old_format.max_level;
+                    if (had_pending) {
+                        // finishStorageImpl already replaced self.impl.file: invalidate cursors
+                        // and cache, restore open-state metadata, and re-prepare storage.
+                        cancelIteratorsImpl(self.impl);
+                        if (self.impl.cache) |old_cache| old_cache.deinit();
+                        self.impl.cache = SkipRecordCache.init(
+                            self.impl.step_unit, self.impl.max_cached_records, self.impl.num_records, self.impl.allocator,
+                        ) catch null;
+                        _ = saveMetadata(self.impl, io, self.impl.file, false);
+                        _ = prepareStorageImpl(self.impl, io);
+                    }
+                }
                 return rebuild_status;
             }
+
+            // Cursors hold offsets into the old file. C++ Rebuild clears their
+            // positions (CancelIterators), so a cursor reports NOT_FOUND until
+            // it is positioned again instead of reading the new file at an old
+            // offset.
+            cancelIteratorsImpl(self.impl);
+
+            // The merge wrote the metadata of a closed file. The database is
+            // still open, so as C++ Rebuild (SaveMetadata(file_, false)) and
+            // synchronize do, mark it open again: a crash before the next
+            // synchronize or close must reopen as not cleanly closed.
+            const meta_status = saveMetadata(self.impl, io, self.impl.file, false);
+            if (!meta_status.isOk()) return meta_status;
+
+            // Prepare storage for the next write cycle under the same lock, as
+            // C++ Rebuild does: it replaces the sorter that writers append to.
+            const prep_status = prepareStorageImpl(self.impl, io);
+            if (!prep_status.isOk()) return prep_status;
+
+            // The cached records describe the old file: their offsets, links
+            // and sizes are wrong for the new one. C++ Rebuild makes a new
+            // cache sized for the new file, as synchronize does here.
+            if (self.impl.cache) |old_cache| old_cache.deinit();
+            self.impl.cache = SkipRecordCache.init(
+                self.impl.step_unit, self.impl.max_cached_records, self.impl.num_records, self.impl.allocator,
+            ) catch null;
         }
         if (sync_hard) return self.synchronize( io,true);
         return Status.init(.SUCCESS);
@@ -3234,7 +3492,7 @@ pub const SkipDBM = struct {
         }
 
         if (self.impl.updated) {
-            const finish_status = finishStorageImpl(self.impl, io, reducer);
+            const finish_status = finishStorageImpl(self.impl, io, reducer, RecordFormat.of(self.impl));
             if (!finish_status.isOk()) return finish_status;
         }
 
@@ -3661,14 +3919,12 @@ pub const SkipDBM = struct {
     }
 
 
-    pub fn getUpdateLogger(_self: *SkipDBM) ?*UpdateLogger {
-        _ = _self;
-        return null;
+    pub fn getUpdateLogger(self: *SkipDBM) ?*UpdateLogger {
+        return self.impl.update_logger;
     }
 
-    pub fn setUpdateLogger(_self: *SkipDBM, _logger: ?*UpdateLogger) void {
-        _ = _self;
-        _ = _logger;
+    pub fn setUpdateLogger(self: *SkipDBM, logger: ?*UpdateLogger) void {
+        self.impl.update_logger = logger;
     }
 
     pub fn getInternalFile(_self: *SkipDBM) File {
@@ -4067,8 +4323,10 @@ pub fn reduceToTotalBigEndian(key: []const u8, values: []const []const u8, alloc
 // ---------------------------------------------------------------------------
 
 test "SkipDBM Phase 1: Constants defined" {
+    // File format constants, as upstream tkrzw_dbm_skip.cc:32-33 and
+    // tkrzw_dbm_skip_impl.cc (RECORD_MAGIC).
     try std.testing.expect(METADATA_SIZE == 128);
-    try std.testing.expect(META_MAGIC_DATA.len == 9);
+    try std.testing.expectEqualStrings("TkrzwSDB\n", META_MAGIC_DATA);
     try std.testing.expect(RECORD_MAGIC == 0xFF);
     try std.testing.expect(DEFAULT_OFFSET_WIDTH == 4);
     try std.testing.expect(DEFAULT_STEP_UNIT == 4);
@@ -4076,10 +4334,13 @@ test "SkipDBM Phase 1: Constants defined" {
 }
 
 test "SkipDBM Phase 1: TuningParameters defaults" {
+    // As C++: every numeric setting is unspecified (-1) by default.
     const tp = TuningParameters{};
-    try std.testing.expect(tp.offset_width == DEFAULT_OFFSET_WIDTH);
-    try std.testing.expect(tp.step_unit == DEFAULT_STEP_UNIT);
-    try std.testing.expect(tp.max_level == DEFAULT_MAX_LEVEL);
+    try std.testing.expect(tp.offset_width == -1);
+    try std.testing.expect(tp.step_unit == -1);
+    try std.testing.expect(tp.max_level == -1);
+    try std.testing.expect(tp.sort_mem_size == -1);
+    try std.testing.expect(tp.max_cached_records == -1);
     try std.testing.expect(!tp.insert_in_order);
 }
 
@@ -4097,12 +4358,17 @@ test "SkipDBM Phase 2: powI64" {
     try std.testing.expect(powI64(4, 1) == 4);
     try std.testing.expect(powI64(4, 2) == 16);
     try std.testing.expect(powI64(4, 3) == 64);
+    // Past 2^63 the power saturates (its documented contract: callers only
+    // compare it with counts and indexes); 2^62 is still exact.
+    try std.testing.expectEqual(@as(i64, 1) << 62, powI64(2, 62));
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), powI64(2, 63));
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), powI64(64, 15));
 }
 
 test "SkipDBM Phase 2: REMOVING_VALUE constant" {
-    try std.testing.expect(REMOVING_VALUE.len == 7);
-    try std.testing.expect(REMOVING_VALUE[0] == 0xDE);
-    try std.testing.expect(REMOVING_VALUE[1] == 0xAD);
+    // The tombstone is stored in files, so every byte must be upstream's
+    // (tkrzw_dbm_skip.cc:1761: "\xDE\xAD\x00\x19\x78\x02\x11").
+    try std.testing.expectEqualSlices(u8, &.{ 0xDE, 0xAD, 0x00, 0x19, 0x78, 0x02, 0x11 }, REMOVING_VALUE);
 }
 
 // --------------------------------------------------------------------------
@@ -4134,45 +4400,6 @@ test "SkipDBM init with NullFile and deinit" {
     db.deinit(std.testing.io);
 }
 
-test "SkipDBM set and get basic round-trip" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, std.testing.io, ".", alloc);
-    defer alloc.free(tmp_path);
-    const file_path = try std.fmt.allocPrint(alloc, "{s}/test.skm", .{tmp_path});
-    defer alloc.free(file_path);
-
-    // Write phase: inserts go to sorted_file; num_records is updated in-memory.
-    {
-        var db = try openSkipDB(alloc, file_path);
-        try std.testing.expect(db.set( std.testing.io,"alpha", "one", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"beta", "two", true, null).isOk());
-        try std.testing.expectEqual(@as(i64, 2), db.countSimple());
-        _ = db.close(std.testing.io);
-        db.deinit(std.testing.io);
-    }
-
-    // Read phase: reopen after close flushes sorted_file → main file.
-    {
-        var db = try openSkipDB(alloc, file_path);
-        defer db.deinit(std.testing.io);
-
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(alloc);
-
-        try std.testing.expect(db.get( std.testing.io,"alpha", &buf).isOk());
-        try std.testing.expectEqualStrings("one", buf.items);
-
-        buf.clearRetainingCapacity();
-        try std.testing.expect(db.get( std.testing.io,"beta", &buf).isOk());
-        try std.testing.expectEqualStrings("two", buf.items);
-
-        _ = db.close(std.testing.io);
-    }
-}
-
 test "SkipDBM.append concatenation with delimiter" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4195,11 +4422,17 @@ test "SkipDBM.append concatenation with delimiter" {
     {
         var db = try openSkipDB(alloc, file_path);
         try std.testing.expect(db.append( std.testing.io,"key1", "world", " ").isOk());
+        // Upstream merges without a reducer keep every record of a key and
+        // Get returns the oldest; the port keeps the last one. ReduceToLast
+        // leaves only the new value in both, as upstream documents for
+        // replacing values.
+        try std.testing.expect(db.synchronizeAdvanced(std.testing.io, false, reduceToLast).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
 
-    // Read phase: verify concatenated value.
+    // Read phase: verify concatenated value (upstream C++: "hello world";
+    // scratch/tq-skip/oracle_crud2.cc).
     {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
@@ -4324,34 +4557,45 @@ test "SkipDBM.processEach visits all records" {
         db.deinit(std.testing.io);
     }
 
-    // Process phase.
+    // Process phase. Upstream C++ ProcessEach, read-only and writable alike:
+    // ProcessEmpty, ProcessFull for k1, k2, k3 in order, ProcessEmpty
+    // (tkrzw_dbm_skip.cc:577-604; scratch/tq-skip/oracle_crud.cc). The key
+    // of the two ProcessEmpty calls is upstream's NOOP marker, not checked.
     {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
 
-        var call_count: i32 = 0;
-
-        const Proc = struct {
-            count: *i32,
-            pub fn processFull(self: @This(), _key: []const u8, _val: []const u8) RecordAction {
-                _ = _key; _ = _val;
-                self.count.* += 1;
-                return .noop;
-            }
-            pub fn processEmpty(self: @This(), _key: []const u8) RecordAction {
-                _ = self; _ = _key;
-                return .noop;
-            }
-        };
-
-        var proc: Proc = .{ .count = &call_count };
-        const st = db.processEach( std.testing.io,Proc, &proc, false);
-        try std.testing.expect(st.isOk());
-        try std.testing.expectEqual(@as(i32, 3), call_count);
+        for ([_]bool{ false, true }) |writable| {
+            var proc: TestEventProc = .{};
+            defer proc.events.deinit(alloc);
+            const st = db.processEach( std.testing.io,TestEventProc, &proc, writable);
+            try std.testing.expect(st.isOk());
+            try std.testing.expectEqualStrings("E;F k1=v1;F k2=v2;F k3=v3;E;", proc.events.items);
+        }
 
         _ = db.close(std.testing.io);
     }
 }
+
+/// Test helper: a processor that records its calls as "F key=value;" and
+/// "E;" (ProcessEmpty), or "E key;" when `empty_keys` is set.
+const TestEventProc = struct {
+    events: std.ArrayList(u8) = .empty,
+    empty_keys: bool = false,
+
+    pub fn processFull(self: *TestEventProc, key: []const u8, value: []const u8) RecordAction {
+        self.events.print(std.testing.allocator, "F {s}={s};", .{ key, value }) catch @panic("OOM");
+        return .noop;
+    }
+    pub fn processEmpty(self: *TestEventProc, key: []const u8) RecordAction {
+        if (self.empty_keys) {
+            self.events.print(std.testing.allocator, "E {s};", .{key}) catch @panic("OOM");
+        } else {
+            self.events.appendSlice(std.testing.allocator, "E;") catch @panic("OOM");
+        }
+        return .noop;
+    }
+};
 
 test "SkipDBM.processMulti processes multiple keys" {
     const alloc = std.testing.allocator;
@@ -4372,32 +4616,23 @@ test "SkipDBM.processMulti processes multiple keys" {
         db.deinit(std.testing.io);
     }
 
-    // Process phase.
+    // Process phase: each key goes to its own processor. Upstream C++
+    // ProcessMulti on the same pairs: x1 -> ProcessFull x1=val1, missing ->
+    // ProcessEmpty missing, x2 -> ProcessFull x2=val2, status SUCCESS
+    // (scratch/tq-skip/oracle_crud.cc).
     {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
 
-        var call_count: i32 = 0;
-
-        const Proc = struct {
-            count: *i32,
-            pub fn processFull(self: @This(), _key: []const u8, _val: []const u8) RecordAction {
-                _ = _key; _ = _val;
-                self.count.* += 1;
-                return .noop;
-            }
-            pub fn processEmpty(self: @This(), _key: []const u8) RecordAction {
-                _ = self; _ = _key;
-                return .noop;
-            }
-        };
-
-        var proc: Proc = .{ .count = &call_count };
-        const keys = [_][]const u8{ "x1", "x2" };
-        const procs = [_]*Proc{ &proc, &proc };
-        const st = db.processMulti( std.testing.io,Proc, &keys, &procs, false);
+        var procs = [_]TestEventProc{ .{ .empty_keys = true }, .{ .empty_keys = true }, .{ .empty_keys = true } };
+        defer for (&procs) |*p| p.events.deinit(alloc);
+        const keys = [_][]const u8{ "x1", "missing", "x2" };
+        const proc_ptrs = [_]*TestEventProc{ &procs[0], &procs[1], &procs[2] };
+        const st = db.processMulti( std.testing.io,TestEventProc, &keys, &proc_ptrs, false);
         try std.testing.expect(st.isOk());
-        try std.testing.expectEqual(@as(i32, 2), call_count);
+        try std.testing.expectEqualStrings("F x1=val1;", procs[0].events.items);
+        try std.testing.expectEqualStrings("E missing;", procs[1].events.items);
+        try std.testing.expectEqualStrings("F x2=val2;", procs[2].events.items);
 
         _ = db.close(std.testing.io);
     }
@@ -4466,11 +4701,17 @@ test "SkipDBM.compareExchange: match and exchange" {
         try std.testing.expect(st.isOk());
         try std.testing.expect(found == true);
         try std.testing.expectEqualStrings("foo", actual_buf.items);
+        // Upstream merges without a reducer keep every record of a key and
+        // Get returns the oldest; the port keeps the last one. ReduceToLast
+        // leaves only the new value in both, as upstream documents for
+        // replacing values.
+        try std.testing.expect(db.synchronizeAdvanced(std.testing.io, false, reduceToLast).isOk());
 
         _ = db.close(std.testing.io);
     }
 
     {
+        // Upstream C++: "bar" (scratch/tq-skip/oracle_crud2.cc).
         var db = try openSkipDB(alloc, full_path);
         defer db.deinit(std.testing.io);
         var val_buf: std.ArrayList(u8) = .empty;
@@ -4754,6 +4995,11 @@ test "SkipDBM.increment: existing key adds delta" {
         const st = db.increment( std.testing.io,"counter", 5, &current, 0);
         try std.testing.expect(st.isOk());
         try std.testing.expectEqual(@as(i64, 15), current);
+        // Upstream merges without a reducer keep every record of a key and
+        // Get returns the oldest; the port keeps the last one. ReduceToLast
+        // leaves only the new value in both, as upstream documents for
+        // replacing values.
+        try std.testing.expect(db.synchronizeAdvanced(std.testing.io, false, reduceToLast).isOk());
 
         _ = db.close(std.testing.io);
     }
@@ -4765,8 +5011,8 @@ test "SkipDBM.increment: existing key adds delta" {
         defer val_buf.deinit(alloc);
         const st = db.get( std.testing.io,"counter", &val_buf);
         try std.testing.expect(st.isOk());
-        const decoded = @as(i64, @bitCast(str_util.strToIntBigEndian(val_buf.items)));
-        try std.testing.expectEqual(@as(i64, 15), decoded);
+        // Upstream C++: 00 00 00 00 00 00 00 0f (scratch/tq-skip/oracle_crud2.cc).
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 15 }, val_buf.items);
         _ = db.close(std.testing.io);
     }
 }
@@ -4878,12 +5124,28 @@ test "SkipDBM.popFirst: returns and removes first record" {
         _ = db.close(std.testing.io);
     }
 
+    // Without a value buffer only the key is returned.
     {
         var db = try openSkipDB(alloc, full_path);
         defer db.deinit(std.testing.io);
-        // Verify that "a" was actually removed (doesn't exist anymore)
-        const st = db.get( std.testing.io,"a", null);
-        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
+        var key_buf: std.ArrayList(u8) = .empty;
+        defer key_buf.deinit(alloc);
+        try std.testing.expect(db.popFirst( std.testing.io,&key_buf, null).isOk());
+        try std.testing.expectEqualStrings("b", key_buf.items);
+        _ = db.close(std.testing.io);
+    }
+
+    // Upstream C++ on these steps pops a=val_a, then b; a and b are then
+    // NOT_FOUND and c is "val_c" (scratch/tq-skip/oracle_crud2.cc).
+    {
+        var db = try openSkipDB(alloc, full_path);
+        defer db.deinit(std.testing.io);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"a", null).code);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"b", null).code);
+        var val_buf: std.ArrayList(u8) = .empty;
+        defer val_buf.deinit(alloc);
+        try std.testing.expect(db.get( std.testing.io,"c", &val_buf).isOk());
+        try std.testing.expectEqualStrings("val_c", val_buf.items);
         _ = db.close(std.testing.io);
     }
 }
@@ -4903,77 +5165,6 @@ test "SkipDBM.popFirst: empty returns NOT_FOUND_ERROR" {
         try std.testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
-    }
-}
-
-test "SkipDBM.popFirst: returns lexicographic first" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try std.Io.Dir.realPathFileAlloc(tmp.dir, std.testing.io, ".", alloc);
-    defer alloc.free(path);
-    const full_path = try std.fmt.allocPrint(alloc, "{s}/test.skip", .{path});
-    defer alloc.free(full_path);
-
-    // insert_in_order=true requires keys in sorted order; "a" < "b" < "c"
-    {
-        var db = try openSkipDB(alloc, full_path);
-        try std.testing.expect(db.set( std.testing.io,"a", "val_a", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"b", "val_b", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"c", "val_c", true, null).isOk());
-        _ = db.close(std.testing.io);
-        db.deinit(std.testing.io);
-    }
-
-    {
-        var db = try openSkipDB(alloc, full_path);
-        defer db.deinit(std.testing.io);
-
-        var key_buf: std.ArrayList(u8) = .empty;
-        defer key_buf.deinit(alloc);
-
-        const st = db.popFirst( std.testing.io,&key_buf, null);
-        try std.testing.expect(st.isOk());
-        try std.testing.expectEqualStrings("a", key_buf.items);
-
-        _ = db.close(std.testing.io);
-    }
-}
-
-test "SkipDBM.pushLast: creates record with key_out" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try std.Io.Dir.realPathFileAlloc(tmp.dir, std.testing.io, ".", alloc);
-    defer alloc.free(path);
-    const full_path = try std.fmt.allocPrint(alloc, "{s}/test.skip", .{path});
-    defer alloc.free(full_path);
-
-    var generated_key: [8]u8 = undefined;
-
-    {
-        var db = try openSkipDB(alloc, full_path);
-        var key_buf: std.ArrayList(u8) = .empty;
-        defer key_buf.deinit(alloc);
-
-        const st = db.pushLast( std.testing.io,"hello", -1, &key_buf);
-        try std.testing.expect(st.isOk());
-        try std.testing.expectEqual(@as(usize, 8), key_buf.items.len);
-        @memcpy(generated_key[0..8], key_buf.items[0..8]);
-
-        _ = db.close(std.testing.io);
-        db.deinit(std.testing.io);
-    }
-
-    {
-        var db = try openSkipDB(alloc, full_path);
-        defer db.deinit(std.testing.io);
-        var val_buf: std.ArrayList(u8) = .empty;
-        defer val_buf.deinit(alloc);
-        const st = db.get( std.testing.io,&generated_key, &val_buf);
-        try std.testing.expect(st.isOk());
-        try std.testing.expectEqualStrings("hello", val_buf.items);
-        _ = db.close(std.testing.io);
     }
 }
 
@@ -5001,8 +5192,10 @@ test "SkipDBM.pushLast: two pushes generate different keys" {
 
         try std.testing.expect(st1.isOk());
         try std.testing.expect(st2.isOk());
-        try std.testing.expectEqual(@as(usize, 8), key1.items.len);
-        try std.testing.expectEqual(@as(usize, 8), key2.items.len);
+        // Upstream C++ PushLast at 1000.0 and 2000.0 s gives these keys
+        // (scratch/tq-skip/oracle_crud2.cc).
+        try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x00, 0x17, 0x48, 0x76, 0xe8, 0x00 }, key1.items);
+        try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x00, 0x2e, 0x90, 0xed, 0xd0, 0x00 }, key2.items);
 
         @memcpy(key1_data[0..8], key1.items[0..8]);
         @memcpy(key2_data[0..8], key2.items[0..8]);
@@ -5070,6 +5263,88 @@ test "SkipDBM.pushLast: pop-after-push round-trips value" {
     }
 }
 
+test "SkipDBM: the default write mode runs updates and removals through the sorter" {
+    // The other CRUD tests open with insert_in_order; here the default mode
+    // queues every update in the record sorter. Upstream C++ on the same
+    // sessions (scratch/tq-skip/oracle_crud2.cc, "default write mode"):
+    // 1) compareExchange absent -> v1, increment ctr +5 from 10 gives 15,
+    //    append "x", pushLast "hello" at 1000.0 s gives key
+    //    000000174876e800; 2) compareExchange v1 -> v2 finds v1, increment +2
+    //    gives 17, append "y"; 3) compareExchange rm "gone" -> remove. The
+    //    file then holds exactly 000000174876e800=hello, ap=x,y,
+    //    ctr=00..11, cx=v2, and rm is NOT_FOUND. Session 2 ends with
+    //    ReduceToLast (without it upstream keeps every record of a key, the
+    //    port only the last).
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/default-mode.tks", .{tmp_path});
+    defer alloc.free(path);
+    const Db = struct {
+        fn open(p: []const u8, writable: bool, truncate: bool) !SkipDBM {
+            const sf = try file_mod.StdFile.create(std.testing.allocator);
+            var db = try SkipDBM.init(sf.asFile(), std.testing.allocator, .{});
+            errdefer db.deinit(std.testing.io);
+            try std.testing.expect(db.openAdvanced(std.testing.io, p, writable, .{ .truncate = truncate }, .{}).isOk());
+            return db;
+        }
+    };
+    var current: i64 = 0;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    var found = false;
+    {
+        var db = try Db.open(path, true, true);
+        defer db.deinit(io);
+        try std.testing.expect(db.compareExchange(io, "cx", .absent, .{ .set = "v1" }, null, null).isOk());
+        try std.testing.expect(db.increment(io, "ctr", 5, &current, 10).isOk());
+        try std.testing.expectEqual(@as(i64, 15), current);
+        try std.testing.expect(db.append(io, "ap", "x", ",").isOk());
+        try std.testing.expect(db.pushLast(io, "hello", 1000.0, &buf).isOk());
+        try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x00, 0x17, 0x48, 0x76, 0xe8, 0x00 }, buf.items);
+        try std.testing.expect(db.set(io, "rm", "gone", true, null).isOk());
+        try std.testing.expect(db.close(io).isOk());
+    }
+    {
+        var db = try Db.open(path, true, false);
+        defer db.deinit(io);
+        try std.testing.expect(db.compareExchange(io, "cx", .{ .exact = "v1" }, .{ .set = "v2" }, &buf, &found).isOk());
+        try std.testing.expect(found);
+        try std.testing.expectEqualStrings("v1", buf.items);
+        try std.testing.expect(db.increment(io, "ctr", 2, &current, 0).isOk());
+        try std.testing.expectEqual(@as(i64, 17), current);
+        try std.testing.expect(db.append(io, "ap", "y", ",").isOk());
+        try std.testing.expect(db.synchronizeAdvanced(io, false, reduceToLast).isOk());
+        try std.testing.expect(db.close(io).isOk());
+    }
+    {
+        var db = try Db.open(path, true, false);
+        defer db.deinit(io);
+        try std.testing.expect(db.compareExchange(io, "rm", .{ .exact = "gone" }, .remove, null, null).isOk());
+        try std.testing.expect(db.close(io).isOk());
+    }
+    var db = try Db.open(path, false, false);
+    defer db.deinit(io);
+    var seen: std.ArrayList(u8) = .empty;
+    defer seen.deinit(alloc);
+    var iter = try db.iterate(alloc, io);
+    defer iter.deinit(io);
+    while (try iter.next(io)) |entry| {
+        try seen.print(alloc, "{x}={x};", .{ entry.key, entry.value });
+        if (seen.items.len > 256) break;
+    }
+    try std.testing.expectEqualStrings(
+        "000000174876e800=68656c6c6f;6170=782c79;637472=0000000000000011;6378=7632;",
+        seen.items,
+    );
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "rm", null).code);
+    try std.testing.expectEqual(@as(i64, 4), db.countSimple());
+    try std.testing.expect(db.close(io).isOk());
+}
+
 // ---------------------------------------------------------------------------
 // SkipDBM lifecycle, CRUD, iterator, and UpdateLogger tests
 // ---------------------------------------------------------------------------
@@ -5109,6 +5384,12 @@ test "SkipDBM: set, get, remove, countSimple" {
     // flushed to the main file only on close(). get() reads from the main file, so
     // values are visible only after a close+reopen cycle. remove() appends a tombstone;
     // countSimple reflects in-memory record count during the open session.
+    // Upstream C++ on these steps: count 2 and "missing" NOT_FOUND in the
+    // first session; alpha "one" and beta "two" after reopening, remove alpha
+    // SUCCESS; after reopening alpha and "missing" NOT_FOUND, beta "two",
+    // count 1 (scratch/tq-skip/oracle_crud2.cc). The removal has a session
+    // of its own: insert_in_order needs the keys in order, and upstream
+    // applies no removal in the first cycle of an insert_in_order file.
 
     // Write phase: insert two records and verify in-memory count.
     {
@@ -5118,10 +5399,23 @@ test "SkipDBM: set, get, remove, countSimple" {
         try std.testing.expectEqual(@as(i64, 2), db.countSimple());
         // missing key is not found even before the merge.
         try std.testing.expect(db.get( std.testing.io,"missing", null).code == .NOT_FOUND_ERROR);
-        // remove appends a tombstone and succeeds.
-        try std.testing.expect(db.remove( std.testing.io,"alpha", null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
+    }
+
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+
+    // Read and remove phase.
+    {
+        var db = try openSkipDB(alloc, file_path);
+        defer db.deinit(std.testing.io);
+        try std.testing.expect(db.get( std.testing.io,"alpha", &val).isOk());
+        try std.testing.expectEqualStrings("one", val.items);
+        try std.testing.expect(db.get( std.testing.io,"beta", &val).isOk());
+        try std.testing.expectEqualStrings("two", val.items);
+        try std.testing.expect(db.remove( std.testing.io,"alpha", null).isOk());
+        try std.testing.expect(db.close(std.testing.io).isOk());
     }
 
     // Read phase: reopen after close to verify the merge result.
@@ -5129,15 +5423,11 @@ test "SkipDBM: set, get, remove, countSimple" {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
 
-        var val: std.ArrayList(u8) = .empty;
-        defer val.deinit(alloc);
-
-        // beta was set and should be readable after merge.
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"alpha", null).code);
         try std.testing.expect(db.get( std.testing.io,"beta", &val).isOk());
         try std.testing.expectEqualStrings("two", val.items);
-
-        // missing key still returns NOT_FOUND_ERROR.
-        try std.testing.expect(db.get( std.testing.io,"missing", null).code == .NOT_FOUND_ERROR);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"missing", null).code);
+        try std.testing.expectEqual(@as(i64, 1), db.countSimple());
 
         _ = db.close(std.testing.io);
     }
@@ -5172,22 +5462,22 @@ test "SkipDBM: iterator forward traversal" {
         defer iter.deinit(std.testing.io);
         try std.testing.expect(iter.first(std.testing.io).isOk());
 
-        var seen: usize = 0;
-        while (true) {
-            var key: std.ArrayList(u8) = .empty;
-            defer key.deinit(alloc);
-            var value: std.ArrayList(u8) = .empty;
-            defer value.deinit(alloc);
-
+        // Upstream C++ First/Get/Next: aaa=v1, bbb=v2, ccc=v3, then
+        // NOT_FOUND_ERROR (scratch/tq-skip/oracle_crud2.cc).
+        var seen: std.ArrayList(u8) = .empty;
+        defer seen.deinit(alloc);
+        var key: std.ArrayList(u8) = .empty;
+        defer key.deinit(alloc);
+        var value: std.ArrayList(u8) = .empty;
+        defer value.deinit(alloc);
+        for (0..4) |_| {
             const st = iter.get( std.testing.io,&key, &value);
             if (st.code == .NOT_FOUND_ERROR) break;
             try std.testing.expect(st.isOk());
-            try std.testing.expect(key.items.len > 0);
-            try std.testing.expect(value.items.len > 0);
-            seen += 1;
+            try seen.print(alloc, "{s}={s};", .{ key.items, value.items });
             _ = iter.next(std.testing.io);
         }
-        try std.testing.expectEqual(@as(usize, 3), seen);
+        try std.testing.expectEqualStrings("aaa=v1;bbb=v2;ccc=v3;", seen.items);
 
         _ = db.close(std.testing.io);
     }
@@ -5221,19 +5511,20 @@ test "SkipDBM: Zig-style Iterator iterate()" {
         var iter = try db.iterate(alloc, std.testing.io);
         defer iter.deinit(std.testing.io);
 
-        var count: usize = 0;
+        // Upstream C++ from First: aaa=v1, bbb=v2, ccc=v3.
+        var seen: std.ArrayList(u8) = .empty;
+        defer seen.deinit(alloc);
         while (try iter.next(std.testing.io)) |entry| {
-            try std.testing.expect(entry.key.len > 0);
-            try std.testing.expect(entry.value.len > 0);
-            count += 1;
+            try seen.print(alloc, "{s}={s};", .{ entry.key, entry.value });
+            if (seen.items.len > 64) break;
         }
-        try std.testing.expectEqual(@as(usize, 3), count);
+        try std.testing.expectEqualStrings("aaa=v1;bbb=v2;ccc=v3;", seen.items);
 
         _ = db.close(std.testing.io);
     }
 }
 
-test "SkipDBM: Zig-style Iterator iterateFrom(std.testing.io) with lifetime contract" {
+test "SkipDBM: Zig-style Iterator iterateFrom starts at the key" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5253,7 +5544,8 @@ test "SkipDBM: Zig-style Iterator iterateFrom(std.testing.io) with lifetime cont
         db.deinit(std.testing.io);
     }
 
-    // Read phase: iterateFrom "bbb" and demonstrate lifetime contract.
+    // Read phase: iterateFrom "bbb". Upstream C++ Jump("bbb") then Get/Next:
+    // bbb=v2, ccc=v3, end (scratch/tq-skip/oracle_crud2.cc).
     {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
@@ -5261,30 +5553,24 @@ test "SkipDBM: Zig-style Iterator iterateFrom(std.testing.io) with lifetime cont
         var iter = try db.iterateFrom( alloc, std.testing.io,"bbb");
         defer iter.deinit(std.testing.io);
 
-        const first = try iter.next(std.testing.io);
-        try std.testing.expect(first != null);
-        try std.testing.expect(std.mem.startsWith(u8, first.?.key, "b"));
-
-        // Copy the key to demonstrate the lifetime contract.
-        const key_copy = try alloc.dupe(u8, first.?.key);
-        defer alloc.free(key_copy);
-
-        // Second next() — first.?.key is now invalid, but key_copy is safe.
-        const second = try iter.next(std.testing.io);
-        try std.testing.expect(second != null);
-        try std.testing.expect(std.mem.startsWith(u8, second.?.key, "c"));
-
-        // Verify the copy is still valid.
-        try std.testing.expectEqualStrings("bbb", key_copy);
+        var seen: std.ArrayList(u8) = .empty;
+        defer seen.deinit(alloc);
+        while (try iter.next(std.testing.io)) |entry| {
+            try seen.print(alloc, "{s}={s};", .{ entry.key, entry.value });
+            if (seen.items.len > 64) break;
+        }
+        try std.testing.expectEqualStrings("bbb=v2;ccc=v3;", seen.items);
 
         _ = db.close(std.testing.io);
     }
 }
 
 // Mock UpdateLogger shared by SkipDBM logger tests.
-// Note: SkipDBM.setUpdateLogger is a public stub that does not wire through to
-// impl.update_logger. Tests set impl.update_logger directly so that the
-// internal writeSet/writeRemove/writeClear call sites are exercised.
+// Note: SkipDBM.setUpdateLogger and getUpdateLogger are no-op stubs that do
+// not wire through to impl.update_logger, while upstream wires them
+// (tkrzw_dbm_skip.cc:950-958); see #16. Tests set impl.update_logger
+// directly so that the internal writeSet/writeRemove/writeClear call sites
+// are exercised.
 const SkipMockLoggerCtx = struct {
     writeSet_count: i32 = 0,
     writeRemove_count: i32 = 0,
@@ -5310,6 +5596,11 @@ fn skipMockWriteClear(ctx: *anyopaque) Status {
 }
 
 test "SkipDBM: UpdateLogger integration" {
+    // Upstream C++ with a counting logger set through SetUpdateLogger
+    // (scratch/tq-skip/oracle_crud.cc), as writeSet/writeRemove/writeClear
+    // counts: after set 1/0/0, after append 2/0/0, after remove 2/1/0, close
+    // SUCCESS; reopened with a fresh logger, set then clear give 1/0/1,
+    // close SUCCESS, and the file reopens with no record.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5319,11 +5610,13 @@ test "SkipDBM: UpdateLogger integration" {
     const file_path = try std.fmt.allocPrint(alloc, "{s}/logger.tks", .{dir_path});
     defer alloc.free(file_path);
 
-    // Use separate phases so close() is only called after set/remove without clear.
-    // clear() discards the sorter, making a subsequent explicit close() unsafe;
-    // deinit() handles partial teardown correctly and is used after clear().
+    const Counts = struct {
+        fn of(c: SkipMockLoggerCtx) [3]i32 {
+            return .{ c.writeSet_count, c.writeRemove_count, c.writeClear_count };
+        }
+    };
 
-    // Phase 1: verify writeSet and writeRemove.
+    // Phase 1: one writeSet per set or append, one writeRemove per remove.
     {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
@@ -5337,23 +5630,23 @@ test "SkipDBM: UpdateLogger integration" {
                 .writeClear = skipMockWriteClear,
             },
         };
-        // setUpdateLogger is a no-op stub; wire directly to impl.
-        db.impl.update_logger = &mock_logger;
+        try std.testing.expect(db.getUpdateLogger() == null);
+        db.setUpdateLogger(&mock_logger);
+        try std.testing.expect(db.getUpdateLogger() == &mock_logger);
 
         try std.testing.expect(db.set( std.testing.io,"key1", "val1", true, null).isOk());
-        try std.testing.expect(mock_ctx.writeSet_count > 0);
-
+        try std.testing.expectEqual([3]i32{ 1, 0, 0 }, Counts.of(mock_ctx));
+        try std.testing.expect(db.append( std.testing.io,"key1", "x", ",").isOk());
+        try std.testing.expectEqual([3]i32{ 2, 0, 0 }, Counts.of(mock_ctx));
         try std.testing.expect(db.remove( std.testing.io,"key1", null).isOk());
-        try std.testing.expect(mock_ctx.writeRemove_count > 0);
+        try std.testing.expectEqual([3]i32{ 2, 1, 0 }, Counts.of(mock_ctx));
 
-        _ = db.close(std.testing.io);
+        try std.testing.expect(db.close(std.testing.io).isOk());
     }
 
-    // Phase 2: verify writeClear — use a fresh file so the db is in a known state.
+    // Phase 2: writeClear, on the same file reopened.
     {
         var db = try openSkipDB(alloc, file_path);
-        // Do NOT call close() after clear() — clear() discards the sorter and
-        // close() would panic trying to finish a null sorter. deinit() is safe.
         defer db.deinit(std.testing.io);
 
         var mock_ctx: SkipMockLoggerCtx = .{};
@@ -5368,9 +5661,15 @@ test "SkipDBM: UpdateLogger integration" {
         db.impl.update_logger = &mock_logger;
 
         try std.testing.expect(db.set( std.testing.io,"key2", "val2", true, null).isOk());
-        const pre_clear = mock_ctx.writeClear_count;
         try std.testing.expect(db.clear(std.testing.io).isOk());
-        try std.testing.expect(mock_ctx.writeClear_count > pre_clear);
+        try std.testing.expectEqual([3]i32{ 1, 0, 1 }, Counts.of(mock_ctx));
+        try std.testing.expect(db.close(std.testing.io).isOk());
+    }
+    {
+        var db = try openSkipDB(alloc, file_path);
+        defer db.deinit(std.testing.io);
+        try std.testing.expectEqual(@as(i64, 0), db.countSimple());
+        try std.testing.expect(db.close(std.testing.io).isOk());
     }
 }
 
@@ -5411,9 +5710,13 @@ test "SkipDBM.*Multi: bulk set/get/remove/append" {
             }
             records.deinit();
         }
+        // Upstream C++: NOT_FOUND_ERROR with key1=val1 and key2=val2
+        // (scratch/tq-skip/oracle_crud2.cc).
         const get_st = db.getMulti( std.testing.io,&.{ "key1", "key2", "missing" }, &records);
         try std.testing.expectEqual(Code.NOT_FOUND_ERROR, get_st.code);
         try std.testing.expectEqual(@as(usize, 2), records.count());
+        try std.testing.expectEqualStrings("val1", records.get("key1").?);
+        try std.testing.expectEqualStrings("val2", records.get("key2").?);
 
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
@@ -5427,11 +5730,23 @@ test "SkipDBM.*Multi: bulk set/get/remove/append" {
         db.deinit(std.testing.io);
     }
 
-    // Append phase: appendMulti then close to flush.
+    // Append phase: the removed keys are gone (upstream C++: key1 and key2
+    // NOT_FOUND, key3 "val3"), then appendMulti and close to flush.
     {
         var db = try openSkipDB(alloc, file_path);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"key1", null).code);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"key2", null).code);
+        var key3: std.ArrayList(u8) = .empty;
+        defer key3.deinit(alloc);
+        try std.testing.expect(db.get( std.testing.io,"key3", &key3).isOk());
+        try std.testing.expectEqualStrings("val3", key3.items);
         const app = [_][2][]const u8{.{ "key3", "_appended" }};
         try std.testing.expect(db.appendMulti( std.testing.io,&app, "").isOk());
+        // Upstream merges without a reducer keep every record of a key and
+        // Get returns the oldest; the port keeps the last one. ReduceToLast
+        // leaves only the new value in both, as upstream documents for
+        // replacing values.
+        try std.testing.expect(db.synchronizeAdvanced(std.testing.io, false, reduceToLast).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -5443,8 +5758,10 @@ test "SkipDBM.*Multi: bulk set/get/remove/append" {
 
         var val_buf: std.ArrayList(u8) = .empty;
         defer val_buf.deinit(alloc);
+        // Upstream C++: key3 "val3_appended" is the only record.
         try std.testing.expect(db.get( std.testing.io,"key3", &val_buf).isOk());
         try std.testing.expectEqualStrings("val3_appended", val_buf.items);
+        try std.testing.expectEqual(@as(i64, 1), db.countSimple());
 
         _ = db.close(std.testing.io);
     }
@@ -5623,5 +5940,1033 @@ test "SkipDBM.Cursor: previous traversal" {
         }
 
         _ = db.close(std.testing.io);
+    }
+}
+
+/// The value an increment processor hands back is stored by the database
+/// after the processor call has returned, so it must point into the
+/// processor itself, never into the call's own stack frame.
+fn expectIncrementValueInProcessor(proc: *const ProcessorIncrement, value: []const u8) !void {
+    const lo = @intFromPtr(proc);
+    const hi = lo + @sizeOf(ProcessorIncrement);
+    const p = @intFromPtr(value.ptr);
+    try std.testing.expect(p >= lo and p + value.len <= hi);
+}
+
+test "SkipDBM.ProcessorIncrement: the set value outlives the processor call" {
+    var status = Status.init(.SUCCESS);
+    var current: i64 = undefined;
+    var proc = ProcessorIncrement{
+        .status = &status,
+        .delta = 3,
+        .current_out = &current,
+        .initial = 10,
+    };
+
+    // Fresh key: initial + delta.
+    const fresh = proc.processEmpty("counter");
+    try expectIncrementValueInProcessor(&proc, fresh.set);
+    try std.testing.expectEqual(@as(i64, 13), current);
+    const fresh_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(fresh.set)));
+    try std.testing.expectEqual(@as(i64, 13), fresh_stored);
+
+    // Existing key: current + delta.
+    var buf: [8]u8 = undefined;
+    const ten = str_util.intToStrBigEndian(10, 8, &buf);
+    const full = proc.processFull("counter", ten);
+    try expectIncrementValueInProcessor(&proc, full.set);
+    try std.testing.expectEqual(@as(i64, 13), current);
+    const full_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(full.set)));
+    try std.testing.expectEqual(@as(i64, 13), full_stored);
+}
+
+test "SkipDBM: rebuild prepares the next write cycle under the database lock" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/rebuild-lock.tks", .{tmp_path});
+    defer alloc.free(path);
+
+    var db = try openSkipDB(alloc, path);
+    defer db.deinit(io);
+    _ = db.set(io, "one", "1", true, null);
+    _ = db.set(io, "two", "2", true, null);
+    // No pending updates, so the rebuild prepares storage only once, after
+    // the merge, as upstream Rebuild calls PrepareStorage once
+    // (tkrzw_dbm_skip.cc:843). The port also prepares after merging pending
+    // updates first, which upstream does not.
+    try std.testing.expect(db.synchronize(io, false).isOk());
+
+    const Probe = struct {
+        var calls: usize = 0;
+        var unlocked: usize = 0;
+        fn check(impl: *SkipDBMImpl) void {
+            calls += 1;
+            // Succeeds only if nobody holds the database lock.
+            if (impl.mutex.tryLock(std.testing.io)) {
+                unlocked += 1;
+                impl.mutex.unlock(std.testing.io);
+            }
+        }
+    };
+    Probe.calls = 0;
+    Probe.unlocked = 0;
+    prepare_storage_hook = &Probe.check;
+    defer prepare_storage_hook = null;
+    try std.testing.expect(db.rebuild(io).isOk());
+    try std.testing.expectEqual(@as(usize, 1), Probe.calls);
+    try std.testing.expectEqual(@as(usize, 0), Probe.unlocked);
+    try std.testing.expect(db.close(io).isOk());
+}
+
+test "SkipDBM: Cursor.process holds the database lock while the processor runs" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf)];
+    const file_path = try std.fmt.allocPrint(alloc, "{s}/cursor-lock.tks", .{dir_path});
+    defer alloc.free(file_path);
+
+    {
+        var db = try openSkipDB(alloc, file_path);
+        try std.testing.expect(db.set(io, "k", "v", true, null).isOk());
+        try std.testing.expect(db.synchronize(io, false).isOk());
+        var cur = try db.makeCursor(io);
+        try std.testing.expect(cur.jump(io, "k").isOk());
+
+        // A held lock, shared or exclusive, refuses tryLock.
+        const Probe = struct {
+            lock: *std.Io.RwLock,
+            found_free: bool = false,
+            pub fn processFull(p: *@This(), _: []const u8, _: []const u8) RecordAction {
+                if (p.lock.tryLock(std.testing.io)) {
+                    p.found_free = true;
+                    p.lock.unlock(std.testing.io);
+                }
+                return .noop;
+            }
+            pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+                return .noop;
+            }
+        };
+        for ([_]bool{ true, false }) |writable| {
+            var probe = Probe{ .lock = &db.impl.mutex };
+            try std.testing.expect(cur.process(io, Probe, &probe, writable).isOk());
+            try std.testing.expect(!probe.found_free);
+        }
+        cur.deinit(io);
+        _ = db.close(io);
+        db.deinit(io);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Red tests for defects found in review that predate fix/tree-cxx-parity.
+// Expected values were checked against upstream C++ Tkrzw 1.0.34 running the
+// same scenario.
+// ---------------------------------------------------------------------------
+
+test "SkipDBM: rebuild on a read-only database is refused" {
+    // C++ SkipDBMImpl::Rebuild (tkrzw_dbm_skip.cc:719) returns
+    // PRECONDITION_ERROR "not writable database" before touching the file.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/ro-rebuild.tks", .{tmp_path});
+    defer alloc.free(path);
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.openAdvanced(io, path, true, .{}, .{}).isOk());
+        try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+        try std.testing.expect(db.close(io).isOk());
+    }
+    const before = try tmp.dir.readFileAlloc(io, "ro-rebuild.tks", alloc, .unlimited);
+    defer alloc.free(before);
+    const files_before = try countDirEntries(tmp.dir, io);
+
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.openAdvanced(io, path, false, .{}, .{}).isOk());
+    const st = db.rebuild(io);
+    _ = db.close(io);
+    const after = try tmp.dir.readFileAlloc(io, "ro-rebuild.tks", alloc, .unlimited);
+    defer alloc.free(after);
+    const files_after = try countDirEntries(tmp.dir, io);
+    try std.testing.expectEqual(@as(@TypeOf(st.code), .PRECONDITION_ERROR), st.code);
+    try std.testing.expectEqualSlices(u8, before, after);
+    try std.testing.expectEqual(files_before, files_after);
+}
+
+fn countDirEntries(dir: std.Io.Dir, io: std.Io) !usize {
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |_| n += 1;
+    return n;
+}
+
+test "SkipDBM: rebuild with new tuning keeps every record" {
+    // C++ RebuildAdvanced with these parameters keeps all 20 records, reads
+    // every value back (0 wrong reads before and after, upstream C++), a
+    // cursor jumping to k000005 then walks k000005..k000019 in order, and
+    // the reopened file reports offset_width 5, step_unit 2, max_level 12
+    // (scratch/tq-skip/oracle_skip.cc, mode "every"). The reads before the
+    // rebuild fill the record cache, which C++ Rebuild replaces: reads and
+    // the walk must find every record in the new file.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/rebuild-tuning.tks", .{tmp_path});
+    defer alloc.free(path);
+    const n = 20;
+    const Check = struct {
+        fn wrongReads(db: *SkipDBM, got: *std.ArrayList(u8)) !usize {
+            var kb: [16]u8 = undefined;
+            var vb: [32]u8 = undefined;
+            var wrong: usize = 0;
+            for (0..n) |i| {
+                const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+                const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+                got.clearRetainingCapacity();
+                if (!db.get(std.testing.io, k, got).isOk() or !std.mem.eql(u8, v, got.items)) wrong += 1;
+            }
+            return wrong;
+        }
+    };
+    var got = std.ArrayList(u8).empty;
+    defer got.deinit(alloc);
+
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, .{}).isOk());
+    var kb: [16]u8 = undefined;
+    var vb: [32]u8 = undefined;
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+        const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+        try std.testing.expect(db.set(io, k, v, true, null).isOk());
+    }
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    const wrong_before = try Check.wrongReads(&db, &got);
+    const rebuild_st = db.rebuildAdvanced(io, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, false, false);
+    const count_after = db.countSimple();
+    const wrong_after = try Check.wrongReads(&db, &got);
+    var walk: std.ArrayList(u8) = .empty;
+    defer walk.deinit(alloc);
+    {
+        var cur = try db.makeCursor(io);
+        defer cur.deinit(io);
+        var key = std.ArrayList(u8).empty;
+        defer key.deinit(alloc);
+        var st = cur.jump(io, "k000005");
+        while (st.isOk() and walk.items.len < 16 * n) : (st = cur.next(io)) {
+            key.clearRetainingCapacity();
+            if (!cur.get(io, &key, null).isOk()) break;
+            try walk.print(alloc, "{s};", .{key.items});
+        }
+    }
+    try std.testing.expect(db.close(io).isOk());
+
+    const sf2 = try file_mod.StdFile.create(alloc);
+    var re = try SkipDBM.init(sf2.asFile(), alloc, .{});
+    defer re.deinit(io);
+    try std.testing.expect(re.openAdvanced(io, path, false, .{}, .{}).isOk());
+    const count_reopened = re.countSimple();
+    const wrong_reopened = try Check.wrongReads(&re, &got);
+    const tuning_reopened = [3]i64{ re.impl.offset_width, re.impl.step_unit, re.impl.max_level };
+    _ = re.close(io);
+
+    try std.testing.expectEqual(@as(usize, 0), wrong_before);
+    try std.testing.expect(rebuild_st.isOk());
+    std.testing.expectEqual(@as(i64, n), count_after) catch |err| {
+        std.debug.print("after rebuild: count {d}, wrong reads {d}; reopened: count {d}, wrong reads {d}\n", .{ count_after, wrong_after, count_reopened, wrong_reopened });
+        return err;
+    };
+    try std.testing.expectEqual(@as(usize, 0), wrong_after);
+    var want_walk: std.ArrayList(u8) = .empty;
+    defer want_walk.deinit(alloc);
+    for (5..n) |i| try want_walk.print(alloc, "k{d:0>6};", .{i});
+    try std.testing.expectEqualStrings(want_walk.items, walk.items);
+    try std.testing.expectEqual(@as(i64, n), count_reopened);
+    try std.testing.expectEqual(@as(usize, 0), wrong_reopened);
+    // The rebuild applied the new tuning rather than keeping the old one.
+    try std.testing.expectEqualSlices(i64, &.{ 5, 2, 12 }, &tuning_reopened);
+}
+
+test "SkipDBM: rebuild with new tuning keeps the records not yet merged" {
+    // Records set since the last synchronize sit in the sorter, or, with
+    // insert_in_order, in the sorted file, written in the old format. Upstream
+    // C++ on this scenario (20 records, no synchronize, rebuild with
+    // offset_width 5, step_unit 2, max_level 12): count 20 and every record
+    // reads back, before and after reopening, in both modes
+    // (scratch/tq-skip/oracle_skip.cc, mode "pending").
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const n = 20;
+    var count_after: [2]i64 = .{ 0, 0 };
+    var wrong_after: [2]usize = .{ 0, 0 };
+    var count_reopened: [2]i64 = .{ 0, 0 };
+    var wrong_reopened: [2]usize = .{ 0, 0 };
+    var statuses: [2]@TypeOf(Status.init(.SUCCESS).code) = .{ .SUCCESS, .SUCCESS };
+    inline for (.{ false, true }, 0..) |in_order, m| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+        defer alloc.free(tmp_path);
+        const path = try std.fmt.allocPrint(alloc, "{s}/rebuild-pending.tks", .{tmp_path});
+        defer alloc.free(path);
+        var got = std.ArrayList(u8).empty;
+        defer got.deinit(alloc);
+        const Check = struct {
+            fn wrongReads(db: *SkipDBM, buf: *std.ArrayList(u8)) !usize {
+                var kb: [16]u8 = undefined;
+                var vb: [32]u8 = undefined;
+                var wrong: usize = 0;
+                for (0..n) |i| {
+                    const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+                    const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+                    buf.clearRetainingCapacity();
+                    if (!db.get(std.testing.io, k, buf).isOk() or !std.mem.eql(u8, v, buf.items)) wrong += 1;
+                }
+                return wrong;
+            }
+        };
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, .{ .insert_in_order = in_order }).isOk());
+        var kb: [16]u8 = undefined;
+        var vb: [32]u8 = undefined;
+        for (0..n) |i| {
+            const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+            const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+            try std.testing.expect(db.set(io, k, v, true, null).isOk());
+        }
+        statuses[m] = db.rebuildAdvanced(io, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, false, false).code;
+        count_after[m] = db.countSimple();
+        wrong_after[m] = try Check.wrongReads(&db, &got);
+        _ = db.close(io);
+        const sf2 = try file_mod.StdFile.create(alloc);
+        var re = try SkipDBM.init(sf2.asFile(), alloc, .{});
+        defer re.deinit(io);
+        try std.testing.expect(re.openAdvanced(io, path, false, .{}, .{}).isOk());
+        count_reopened[m] = re.countSimple();
+        wrong_reopened[m] = try Check.wrongReads(&re, &got);
+        _ = re.close(io);
+    }
+    for (statuses) |c| try std.testing.expectEqual(@as(@TypeOf(c), .SUCCESS), c);
+    try std.testing.expectEqualSlices(i64, &.{ n, n }, &count_after);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 0 }, &wrong_after);
+    try std.testing.expectEqualSlices(i64, &.{ n, n }, &count_reopened);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 0 }, &wrong_reopened);
+}
+
+test "SkipDBM: rebuild clears the position of open cursors" {
+    // Upstream C++ on this scenario (20 records): the cursor at k000010
+    // reports NOT_FOUND_ERROR after RebuildAdvanced(offset_width 5,
+    // step_unit 2, max_level 12), and First then Get gives k000000
+    // (scratch/tq-skip/oracle_skip.cc, mode "cursor").
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/rebuild-cursor.tks", .{tmp_path});
+    defer alloc.free(path);
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, .{}).isOk());
+    var kb: [16]u8 = undefined;
+    var vb: [32]u8 = undefined;
+    for (0..20) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+        const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+        try std.testing.expect(db.set(io, k, v, true, null).isOk());
+    }
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    var key = std.ArrayList(u8).empty;
+    defer key.deinit(alloc);
+    try std.testing.expect(cur.jump(io, "k000010").isOk());
+    // Precondition: the cursor is on a record before the rebuild.
+    try std.testing.expect(cur.get(io, &key, null).isOk());
+    try std.testing.expectEqualStrings("k000010", key.items);
+
+    try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, false, false).isOk());
+    key.clearRetainingCapacity();
+    const after = cur.get(io, &key, null);
+    try std.testing.expectEqual(@as(@TypeOf(after.code), .NOT_FOUND_ERROR), after.code);
+    try std.testing.expect(cur.first(io).isOk());
+    key.clearRetainingCapacity();
+    try std.testing.expect(cur.get(io, &key, null).isOk());
+    try std.testing.expectEqualStrings("k000000", key.items);
+    try std.testing.expect(db.close(io).isOk());
+}
+
+/// Test helper: fills a new database at `path` with `n` records k000000.. (value
+/// "value-" ++ key) under `tp` and synchronizes it.
+fn fillRebuildFixture(db: *SkipDBM, path: []const u8, tp: TuningParameters, n: usize) !void {
+    const io = std.testing.io;
+    try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, tp).isOk());
+    var kb: [16]u8 = undefined;
+    var vb: [32]u8 = undefined;
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+        const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+        try std.testing.expect(db.set(io, k, v, true, null).isOk());
+    }
+    try std.testing.expect(db.synchronize(io, false).isOk());
+}
+
+/// Test helper: how many of the fixture's first `n` records do not read back.
+fn countWrongFixtureReads(db: *SkipDBM, n: usize) !usize {
+    var kb: [16]u8 = undefined;
+    var vb: [32]u8 = undefined;
+    var got = std.ArrayList(u8).empty;
+    defer got.deinit(std.testing.allocator);
+    var wrong: usize = 0;
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+        const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+        got.clearRetainingCapacity();
+        if (!db.get(std.testing.io, k, &got).isOk() or !std.mem.eql(u8, v, got.items)) wrong += 1;
+    }
+    return wrong;
+}
+
+test "SkipDBM: rebuild resolves out-of-range tuning as C++ does" {
+    // Each case is {requested offset_width, step_unit, max_level} and the
+    // tuning upstream C++ RebuildAdvanced gives on the same 20 records:
+    // a step unit out of range is the default, a maximum level out of range
+    // is computed from the record count, an offset width below 1 is computed
+    // from the expected file size, and 1..2 or above 6 are clamped. In every
+    // case C++ reopens the file with all 20 records
+    // (scratch/rv1/oracle_rv1.cc, argument 20).
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const n = 20;
+    const Case = struct { req: [3]i32, want: [3]u8 };
+    const cases = [_]Case{
+        .{ .req = .{ 0, 4, 14 }, .want = .{ 3, 4, 14 } },
+        .{ .req = .{ 4, 1, 14 }, .want = .{ 4, 4, 14 } },
+        .{ .req = .{ 4, 4, 0 }, .want = .{ 4, 4, 3 } },
+        .{ .req = .{ 2, 4, 14 }, .want = .{ 3, 4, 14 } },
+        .{ .req = .{ 1, 4, 14 }, .want = .{ 3, 4, 14 } },
+        .{ .req = .{ 9, 4, 14 }, .want = .{ 6, 4, 14 } },
+        .{ .req = .{ 4, 99, 14 }, .want = .{ 4, 4, 14 } },
+        .{ .req = .{ 4, 4, 99 }, .want = .{ 4, 4, 3 } },
+        .{ .req = .{ -1, 4, 14 }, .want = .{ 3, 4, 14 } },
+        .{ .req = .{ 4, 0, -1 }, .want = .{ 4, 4, 3 } },
+        .{ .req = .{ -1, 2, -1 }, .want = .{ 3, 2, 5 } },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/rebuild-range.tks", .{tmp_path});
+    defer alloc.free(path);
+
+    var failures: usize = 0;
+    for (cases) |c| {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try fillRebuildFixture(&db, path, .{}, n);
+        const st = db.rebuildAdvanced(io, .{ .offset_width = c.req[0], .step_unit = c.req[1], .max_level = c.req[2] }, false, false);
+        const got = [3]u8{ db.impl.offset_width, db.impl.step_unit, db.impl.max_level };
+        const wrong = try countWrongFixtureReads(&db, n);
+        _ = db.close(io);
+
+        const sf2 = try file_mod.StdFile.create(alloc);
+        var re = try SkipDBM.init(sf2.asFile(), alloc, .{});
+        defer re.deinit(io);
+        const ost = re.openAdvanced(io, path, false, .{}, .{});
+        const re_count: i64 = if (ost.isOk()) re.countSimple() else -1;
+        const re_wrong: usize = if (ost.isOk()) try countWrongFixtureReads(&re, n) else n;
+        const re_got = [3]u8{ re.impl.offset_width, re.impl.step_unit, re.impl.max_level };
+        if (ost.isOk()) _ = re.close(io);
+
+        const ok = st.isOk() and std.mem.eql(u8, &c.want, &got) and wrong == 0 and
+            ost.isOk() and re_count == n and re_wrong == 0 and std.mem.eql(u8, &c.want, &re_got);
+        if (!ok) failures += 1;
+        if (!ok) std.debug.print("{d}/{d}/{d}: rebuild {any} tuning {d}/{d}/{d} (C++ {d}/{d}/{d}) wrong {d}; reopen {any} count {d} wrong {d}{s}\n", .{
+            c.req[0], c.req[1], c.req[2], st.code, got[0], got[1], got[2], c.want[0], c.want[1], c.want[2],
+            wrong, ost.code, re_count, re_wrong, if (ok) "" else "  <-- differs",
+        });
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+
+    // The computed values come from the records after the pending updates
+    // are merged: with k000000..k000009 synchronized and k000010..k000019
+    // pending, C++ gives 3/2/5 for {-1, 2, -1} (from 10 records the level
+    // would be 4).
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, .{}).isOk());
+        var kb: [16]u8 = undefined;
+        var vb: [32]u8 = undefined;
+        for (0..n) |i| {
+            if (i == n / 2) try std.testing.expect(db.synchronize(io, false).isOk());
+            const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+            const v = try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{i});
+            try std.testing.expect(db.set(io, k, v, true, null).isOk());
+        }
+        try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = -1, .step_unit = 2, .max_level = -1 }, false, false).isOk());
+        const got = [3]u8{ db.impl.offset_width, db.impl.step_unit, db.impl.max_level };
+        try std.testing.expectEqualSlices(u8, &.{ 3, 2, 5 }, &got);
+        try std.testing.expectEqual(@as(i64, n), db.countSimple());
+        try std.testing.expectEqual(@as(usize, 0), try countWrongFixtureReads(&db, n));
+        try std.testing.expect(db.close(io).isOk());
+    }
+
+    // The computed offset width moves from 3 to 4 bytes where the expected
+    // file size reaches 0.8 * 2^24 bytes. C++ on one record with a value of
+    // 13421000 bytes gives width 3, with 13421700 bytes width 4.
+    for ([_][2]usize{ .{ 13421000, 3 }, .{ 13421700, 4 } }) |c| {
+        const value = try alloc.alloc(u8, c[0]);
+        defer alloc.free(value);
+        @memset(value, 'v');
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, .{}).isOk());
+        try std.testing.expect(db.set(io, "k000000", value, true, null).isOk());
+        try std.testing.expect(db.synchronize(io, false).isOk());
+        try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = -1, .step_unit = 4, .max_level = -1 }, false, false).isOk());
+        try std.testing.expectEqual(@as(u8, @intCast(c[1])), db.impl.offset_width);
+        try std.testing.expect(db.close(io).isOk());
+    }
+}
+
+test "SkipDBM: unspecified tuning takes the defaults on open and is computed by rebuild" {
+    // Upstream C++ on the same steps: a new file opened with default
+    // parameters is 4/4/14 (offset_width/step_unit/max_level), with only
+    // step_unit 2 it is 4/2/14. With 20 records, RebuildAdvanced with
+    // default parameters gives 3/4/3, with only step_unit 2 3/2/5, with only
+    // offset_width 5 5/4/3; Rebuild() on a file tuned 5/2/12 gives 3/4/3
+    // (scratch/tq-skip/oracle_skip.cc, mode "defaults").
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const n = 20;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/defaults.tks", .{tmp_path});
+    defer alloc.free(path);
+    const Tuning = struct {
+        fn of(db: *const SkipDBM) [3]u8 {
+            return .{ db.impl.offset_width, db.impl.step_unit, db.impl.max_level };
+        }
+    };
+    var steps: [6][3]u8 = undefined;
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, .{}).isOk());
+        steps[0] = Tuning.of(&db);
+        try std.testing.expect(db.close(io).isOk());
+    }
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try fillRebuildFixture(&db, path, .{ .step_unit = 2 }, n);
+        steps[1] = Tuning.of(&db);
+        try std.testing.expect(db.rebuildAdvanced(io, .{}, false, false).isOk());
+        steps[2] = Tuning.of(&db);
+        try std.testing.expect(db.rebuildAdvanced(io, .{ .step_unit = 2 }, false, false).isOk());
+        steps[3] = Tuning.of(&db);
+        try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = 5 }, false, false).isOk());
+        steps[4] = Tuning.of(&db);
+        try std.testing.expectEqual(@as(usize, 0), try countWrongFixtureReads(&db, n));
+        try std.testing.expect(db.close(io).isOk());
+    }
+    var reopened: [3]u8 = undefined;
+    var re_count: i64 = 0;
+    var re_wrong: usize = 0;
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try fillRebuildFixture(&db, path, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, n);
+        try std.testing.expect(db.rebuild(io).isOk());
+        steps[5] = Tuning.of(&db);
+        try std.testing.expect(db.close(io).isOk());
+        const sf2 = try file_mod.StdFile.create(alloc);
+        var re = try SkipDBM.init(sf2.asFile(), alloc, .{});
+        defer re.deinit(io);
+        try std.testing.expect(re.openAdvanced(io, path, false, .{}, .{}).isOk());
+        reopened = Tuning.of(&re);
+        re_count = re.countSimple();
+        re_wrong = try countWrongFixtureReads(&re, n);
+        try std.testing.expect(re.close(io).isOk());
+    }
+    const want = [6][3]u8{ .{ 4, 4, 14 }, .{ 4, 2, 14 }, .{ 3, 4, 3 }, .{ 3, 2, 5 }, .{ 5, 4, 3 }, .{ 3, 4, 3 } };
+    const labels = [6][]const u8{ "open, defaults", "open, step_unit 2", "rebuildAdvanced, defaults", "rebuildAdvanced, step_unit 2", "rebuildAdvanced, offset_width 5", "rebuild() of 5/2/12" };
+    for (steps, want, labels) |got, w, label| {
+        std.testing.expectEqualSlices(u8, &w, &got) catch |err| {
+            std.debug.print("{s}: {d}/{d}/{d} (C++ {d}/{d}/{d})\n", .{ label, got[0], got[1], got[2], w[0], w[1], w[2] });
+            return err;
+        };
+    }
+    try std.testing.expectEqualSlices(u8, &.{ 3, 4, 3 }, &reopened);
+    try std.testing.expectEqual(@as(i64, n), re_count);
+    try std.testing.expectEqual(@as(usize, 0), re_wrong);
+}
+
+test "SkipDBM: rebuild leaves the file marked open until close" {
+    // Byte 15 of the metadata holds the closure flags; 1 means closed
+    // cleanly. Upstream C++ on this scenario (20 records, synchronize,
+    // RebuildAdvanced with new tuning, then Rebuild()): the byte is 0 after
+    // each rebuild while the database is open, and 1 after close
+    // (scratch/tq-skip/oracle_skip.cc, mode "closure").
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/closure.tks", .{tmp_path});
+    defer alloc.free(path);
+    const Flags = struct {
+        fn read(dir: std.Io.Dir) !u8 {
+            var head: [16]u8 = undefined;
+            const f = try dir.openFile(std.testing.io, "closure.tks", .{});
+            defer f.close(std.testing.io);
+            const got = try f.readPositionalAll(std.testing.io, &head, 0);
+            try std.testing.expectEqual(@as(usize, 16), got);
+            return head[15];
+        }
+    };
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+    defer db.deinit(io);
+    try fillRebuildFixture(&db, path, .{}, 20);
+    const after_sync = try Flags.read(tmp.dir);
+    try std.testing.expect(db.rebuildAdvanced(io, .{ .offset_width = 5, .step_unit = 2, .max_level = 12 }, false, false).isOk());
+    const after_tuned = try Flags.read(tmp.dir);
+    try std.testing.expect(db.rebuild(io).isOk());
+    const after_plain = try Flags.read(tmp.dir);
+    try std.testing.expect(db.close(io).isOk());
+    const after_close = try Flags.read(tmp.dir);
+    try std.testing.expectEqual(@as(u8, 0), after_sync);
+    try std.testing.expectEqual(@as(u8, 0), after_tuned);
+    try std.testing.expectEqual(@as(u8, 0), after_plain);
+    try std.testing.expectEqual(@as(u8, 1), after_close);
+}
+
+/// Test helper: a File that counts the reads made through it and forwards
+/// everything to a StdFile. Owned by the database it is given to.
+const CountingTestFile = struct {
+    inner: File,
+    reads: std.atomic.Value(usize) = .init(0),
+
+    const vtable = File.VTable{
+        .open = open,
+        .close = close,
+        .read = read,
+        .write = write,
+        .append = append,
+        .truncate = truncate,
+        .synchronize = synchronize,
+        .getSize = getSize,
+        .makeFile = makeFile,
+        .deinit = deinit,
+    };
+
+    fn create(allocator: std.mem.Allocator) !*CountingTestFile {
+        const inner = try file_mod.StdFile.create(allocator);
+        const self = try allocator.create(CountingTestFile);
+        self.* = .{ .inner = inner.asFile() };
+        return self;
+    }
+    fn asFile(self: *CountingTestFile) File {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+    fn cast(ctx: *anyopaque) *CountingTestFile {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn open(ctx: *anyopaque, io: std.Io, path: []const u8, writable: bool, options: OpenOptions) Status {
+        return cast(ctx).inner.open(io, path, writable, options);
+    }
+    fn close(ctx: *anyopaque, io: std.Io) Status {
+        return cast(ctx).inner.close(io);
+    }
+    fn read(ctx: *anyopaque, io: std.Io, off: i64, buf: []u8) Status {
+        _ = cast(ctx).reads.fetchAdd(1, .monotonic);
+        return cast(ctx).inner.read(io, off, buf);
+    }
+    fn write(ctx: *anyopaque, io: std.Io, off: i64, data: []const u8) Status {
+        return cast(ctx).inner.write(io, off, data);
+    }
+    fn append(ctx: *anyopaque, io: std.Io, data: []const u8, off: ?*i64) Status {
+        return cast(ctx).inner.append(io, data, off);
+    }
+    fn truncate(ctx: *anyopaque, io: std.Io, size: i64) Status {
+        return cast(ctx).inner.truncate(io, size);
+    }
+    fn synchronize(ctx: *anyopaque, io: std.Io, hard: bool) Status {
+        return cast(ctx).inner.synchronize(io, hard);
+    }
+    fn getSize(ctx: *anyopaque, out: *i64) Status {
+        return cast(ctx).inner.getSize(out);
+    }
+    fn makeFile(ctx: *anyopaque, allocator: std.mem.Allocator) std.mem.Allocator.Error!*File {
+        return cast(ctx).inner.makeFile(allocator);
+    }
+    fn deinit(ctx: *anyopaque, allocator: std.mem.Allocator) void {
+        const self = cast(ctx);
+        self.inner.deinit(allocator);
+        allocator.destroy(self);
+    }
+};
+
+test "SkipDBM: repeated reads are served from the record cache" {
+    // Upstream C++ with a read-counting file on 20 synchronized records,
+    // reopened read-only: the first get of k000010 reads the file 7 times,
+    // the second not at all; getting all 20 keys then reads it 13 times,
+    // doing it again not at all (scratch/tq-skip/oracle_skip.cc, mode
+    // "cache"). The 20 reads in total are one per record: each record is
+    // read once and then served from the cache.
+    // At 2000 records C++ reads 16 times for k001000 and the port 13: the
+    // port's search also jumps to a skip target whose key equals the one
+    // searched for, where C++ walks down to it through the lower levels.
+    // Both then read 2000 times in total.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/cache.tks", .{tmp_path});
+    defer alloc.free(path);
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try fillRebuildFixture(&db, path, .{}, 20);
+        try std.testing.expect(db.close(io).isOk());
+    }
+    const cf = try CountingTestFile.create(alloc);
+    var db = try SkipDBM.init(cf.asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.openAdvanced(io, path, false, .{}, .{}).isOk());
+    var got = std.ArrayList(u8).empty;
+    defer got.deinit(alloc);
+
+    var reads: [4]usize = undefined;
+    cf.reads.store(0, .monotonic);
+    try std.testing.expect(db.get(io, "k000010", &got).isOk());
+    reads[0] = cf.reads.swap(0, .monotonic);
+    got.clearRetainingCapacity();
+    try std.testing.expect(db.get(io, "k000010", &got).isOk());
+    reads[1] = cf.reads.swap(0, .monotonic);
+    try std.testing.expectEqualStrings("value-k000010", got.items);
+    const wrong_first = try countWrongFixtureReads(&db, 20);
+    reads[2] = cf.reads.swap(0, .monotonic);
+    const wrong_second = try countWrongFixtureReads(&db, 20);
+    reads[3] = cf.reads.swap(0, .monotonic);
+    try std.testing.expectEqualSlices(usize, &.{ 7, 0, 13, 0 }, &reads);
+    try std.testing.expectEqual(@as(usize, 0), wrong_first);
+    try std.testing.expectEqual(@as(usize, 0), wrong_second);
+    try std.testing.expect(db.close(io).isOk());
+}
+
+test "SkipDBM: step units whose powers pass 2^63 work as in C++" {
+    // Record 0 has every level, so with step_unit 64 and max_level 14 its
+    // top level spans 64^14 = 2^84 records; 70 records give record 64 a
+    // first level with step 64. Upstream C++ on 70 records with offset
+    // width 3 for each tuning below: synchronize succeeds, every record
+    // reads back, GetByIndex(69) gives k000069, a cursor walks k000000..
+    // k000069 with their values, and ShouldBeRebuilt answers false
+    // (scratch/tq-skip/oracle_skip.cc, mode "step" 70 3). With offset width
+    // 3 the answer depends only on step_unit^(max_level+1) exceeding the
+    // record count, so a power that wraps negative answers true.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/big-step.tks", .{tmp_path});
+    defer alloc.free(path);
+    const n = 70;
+    for ([_][2]i32{ .{ 64, 14 }, .{ 64, 32 }, .{ 16, 32 }, .{ 2, 32 } }) |c| {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try fillRebuildFixture(&db, path, .{ .offset_width = 3, .step_unit = c[0], .max_level = c[1] }, n);
+        const wrong = try countWrongFixtureReads(&db, n);
+        var key = std.ArrayList(u8).empty;
+        defer key.deinit(alloc);
+        const by_index = db.getByIndex(io, n - 1, &key, null);
+        var cur = try db.makeCursor(io);
+        defer cur.deinit(io);
+        var walked: usize = 0;
+        var st = cur.first(io);
+        var ck = std.ArrayList(u8).empty;
+        defer ck.deinit(alloc);
+        var cv = std.ArrayList(u8).empty;
+        defer cv.deinit(alloc);
+        var kb: [16]u8 = undefined;
+        var vb: [32]u8 = undefined;
+        while (st.isOk()) : (st = cur.next(io)) {
+            ck.clearRetainingCapacity();
+            cv.clearRetainingCapacity();
+            if (!cur.get(io, &ck, &cv).isOk()) break;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&kb, "k{d:0>6}", .{walked}), ck.items);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{walked}), cv.items);
+            walked += 1;
+        }
+        var tobe = true;
+        try std.testing.expect(db.shouldBeRebuilt(&tobe).isOk());
+        try std.testing.expectEqual(@as(usize, 0), wrong);
+        try std.testing.expect(by_index.isOk());
+        try std.testing.expectEqualStrings("k000069", key.items);
+        try std.testing.expectEqual(@as(usize, n), walked);
+        try std.testing.expect(!tobe);
+        try std.testing.expect(db.close(io).isOk());
+    }
+}
+
+test "SkipDBM: search returns read error on corrupted skip target (#14)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/corrupt-skip.tks", .{tmp_path});
+    defer alloc.free(path);
+
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try fillRebuildFixture(&db, path, .{ .step_unit = 4, .max_level = 4 }, 40);
+        try std.testing.expect(db.close(io).isOk());
+    }
+
+    // Read record 0's level-1 skip offset (at file offset 128 + 1 + 4 = 133, 4-byte BE)
+    // and corrupt the magic byte at that target record.
+    {
+        const rf = try file_mod.StdFile.create(alloc);
+        var f = rf.asFile();
+        defer f.deinit(alloc);
+        try std.testing.expect(f.open(io, path, true, .{}).isOk());
+        var off_buf: [4]u8 = undefined;
+        try std.testing.expect(f.read(io, 128 + 1 + 4, &off_buf).isOk());
+        const target_off: i64 = @intCast(std.mem.readInt(u32, &off_buf, .big));
+        try std.testing.expect(target_off > 128);
+        try std.testing.expect(f.write(io, target_off, &[_]u8{0x00}).isOk());
+        try std.testing.expect(f.close(io).isOk());
+    }
+
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.openAdvanced(io, path, false, .{}, .{}).isOk());
+    var got = std.ArrayList(u8).empty;
+    defer got.deinit(alloc);
+    // Getting a key past the corrupted target must report BROKEN_DATA_ERROR, twice in a row.
+    try std.testing.expectEqual(Code.BROKEN_DATA_ERROR, db.get(io, "k000035", &got).code);
+    try std.testing.expectEqual(Code.BROKEN_DATA_ERROR, db.get(io, "k000035", &got).code);
+    try std.testing.expect(db.close(io).isOk());
+}
+
+test "SkipDBM: merge semantics without reducer and with reducer after removal (#31)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+
+    // 1. Without a reducer, duplicates are preserved in write order and get returns the first.
+    {
+        const path = try std.fmt.allocPrint(alloc, "{s}/dups.tks", .{tmp_path});
+        defer alloc.free(path);
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.open(io, path, true, .{ .truncate = true }).isOk());
+        try std.testing.expect(db.set(io, "a", "first", true, null).isOk());
+        try std.testing.expect(db.set(io, "a", "second", true, null).isOk());
+        try std.testing.expect(db.set(io, "a", "third", true, null).isOk());
+        try std.testing.expect(db.synchronize(io, false).isOk());
+        try std.testing.expectEqual(@as(i64, 3), db.countSimple());
+        var got = std.ArrayList(u8).empty;
+        defer got.deinit(alloc);
+        try std.testing.expect(db.get(io, "a", &got).isOk());
+        try std.testing.expectEqualStrings("first", got.items);
+        try std.testing.expect(db.close(io).isOk());
+    }
+
+    // 2. With a reducer after a removal, ReduceRemove runs first so REMOVING_VALUE is not returned.
+    {
+        const path = try std.fmt.allocPrint(alloc, "{s}/reduce-remove.tks", .{tmp_path});
+        defer alloc.free(path);
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.open(io, path, true, .{ .truncate = true }).isOk());
+        try std.testing.expect(db.set(io, "x", "v1", true, null).isOk());
+        try std.testing.expect(db.remove(io, "x", null).isOk());
+        try std.testing.expect(db.set(io, "y", "y1", true, null).isOk());
+        try std.testing.expect(db.remove(io, "y", null).isOk());
+        try std.testing.expect(db.set(io, "y", "y2", true, null).isOk());
+        try std.testing.expect(db.synchronizeAdvanced(io, false, reduceToLast).isOk());
+        try std.testing.expectEqual(@as(i64, 1), db.countSimple());
+        var got = std.ArrayList(u8).empty;
+        defer got.deinit(alloc);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "x", &got).code);
+        try std.testing.expect(db.get(io, "y", &got).isOk());
+        try std.testing.expectEqualStrings("y2", got.items);
+        try std.testing.expect(db.close(io).isOk());
+    }
+}
+
+test "SkipDBM: set and synchronize hold the database lock exclusively (#38)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/lock-probe.tks", .{tmp_path});
+    defer alloc.free(path);
+
+    const Probe = struct {
+        var calls: usize = 0;
+        var not_exclusive: usize = 0;
+        fn check(impl: *SkipDBMImpl) void {
+            calls += 1;
+            const tio = std.testing.io;
+            if (impl.mutex.tryLockShared(tio)) {
+                not_exclusive += 1;
+                impl.mutex.unlockShared(tio);
+            }
+        }
+    };
+
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, path, true, .{ .truncate = true }).isOk());
+
+    Probe.calls = 0;
+    Probe.not_exclusive = 0;
+    write_lock_hook = &Probe.check;
+    defer write_lock_hook = null;
+
+    try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+    try std.testing.expectEqual(@as(usize, 1), Probe.calls);
+    try std.testing.expectEqual(@as(usize, 0), Probe.not_exclusive);
+
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    try std.testing.expectEqual(@as(usize, 2), Probe.calls);
+    try std.testing.expectEqual(@as(usize, 0), Probe.not_exclusive);
+
+    write_lock_hook = null;
+    try std.testing.expect(db.close(io).isOk());
+}
+
+test "SkipDBM: #31 insert_in_order first cycle and #32 rebuild single prepareStorage + 2000-record cold read count" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+
+    // 1. #31 insert_in_order first cycle with remove matches upstream C++ oracle (count=4, get("b")="2").
+    {
+        const path = try std.fmt.allocPrint(alloc, "{s}/iio-first.tks", .{tmp_path});
+        defer alloc.free(path);
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{ .insert_in_order = true });
+        defer db.deinit(io);
+        try std.testing.expect(db.openAdvanced(io, path, true, .{ .truncate = true }, .{ .insert_in_order = true }).isOk());
+        try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+        try std.testing.expect(db.set(io, "b", "2", true, null).isOk());
+        try std.testing.expect(db.remove(io, "b", null).isOk());
+        try std.testing.expect(db.set(io, "c", "3", true, null).isOk());
+        try std.testing.expect(db.synchronize(io, false).isOk());
+        try std.testing.expectEqual(@as(i64, 4), db.countSimple());
+        var got = std.ArrayList(u8).empty;
+        defer got.deinit(alloc);
+        try std.testing.expect(db.get(io, "b", &got).isOk());
+        try std.testing.expectEqualStrings("2", got.items);
+        try std.testing.expect(db.close(io).isOk());
+    }
+
+    // 2. #32 rebuild with pending updates calls prepareStorageImpl only ONCE (not twice).
+    {
+        const path = try std.fmt.allocPrint(alloc, "{s}/reb-prep-once.tks", .{tmp_path});
+        defer alloc.free(path);
+        const PrepCounter = struct {
+            var count: usize = 0;
+            fn onPrep(_: *SkipDBMImpl) void {
+                count += 1;
+            }
+        };
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.open(io, path, true, .{ .truncate = true }).isOk());
+        try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+        try std.testing.expect(db.set(io, "k2", "v2", true, null).isOk());
+        PrepCounter.count = 0;
+        prepare_storage_hook = &PrepCounter.onPrep;
+        defer prepare_storage_hook = null;
+        try std.testing.expect(db.rebuild(io).isOk());
+        prepare_storage_hook = null;
+        try std.testing.expectEqual(@as(usize, 1), PrepCounter.count);
+        try std.testing.expect(db.close(io).isOk());
+    }
+
+    // 3. #32 at 2000 records, cold get of k001000 reads the file 16 times, matching upstream C++.
+    {
+        const path = try std.fmt.allocPrint(alloc, "{s}/reads2000.tks", .{tmp_path});
+        defer alloc.free(path);
+        {
+            const sf = try file_mod.StdFile.create(alloc);
+            var db = try SkipDBM.init(sf.asFile(), alloc, .{});
+            defer db.deinit(io);
+            try fillRebuildFixture(&db, path, .{}, 2000);
+            try std.testing.expect(db.close(io).isOk());
+        }
+        const cf = try CountingTestFile.create(alloc);
+        var db = try SkipDBM.init(cf.asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.openAdvanced(io, path, false, .{}, .{}).isOk());
+        cf.reads.store(0, .monotonic);
+        var got = std.ArrayList(u8).empty;
+        defer got.deinit(alloc);
+        try std.testing.expect(db.get(io, "k001000", &got).isOk());
+        try std.testing.expectEqual(@as(usize, 16), cf.reads.load(.monotonic));
+        try std.testing.expectEqualStrings("value-k001000", got.items);
+        try std.testing.expect(db.close(io).isOk());
     }
 }

@@ -149,8 +149,18 @@ def verify_mutation_hash_files(base_dir):
     expected = {f"keep{i}": "value-keep" for i in range(50) if i != 3}
     expected.update({"survivor": "ok", "shrinkme": "short", "grow": "y" * 400})
     fails = 0
-    for ap in (3, 4, 10):
-        name = f"rev_mut_ap{ap}.tkh"
+    names = [
+        "rev_mut_ap3.tkh",
+        "rev_mut_ap4.tkh",
+        "rev_mut_ap10.tkh",
+        "rev_appending.tkh",
+        "rev_crc8.tkh",
+        "rev_crc16.tkh",
+        "rev_crc32.tkh",
+        "rev_zlib.tkh",
+        "rev_rebuilt.tkh",
+    ]
+    for name in names:
         path = os.path.join(base_dir, name)
         file_fails = 0
 
@@ -200,8 +210,38 @@ def verify_mutation_hash_files(base_dir):
                 file_fails += 1
 
         if file_fails == 0:
-            print(f"PASS {name:<16} iterate+validate+Rebuild+RestoreDatabase OK ({len(expected)} recs)")
+            print(f"PASS {name:<18} iterate+validate+Rebuild+RestoreDatabase OK ({len(expected)} recs)")
         fails += file_fails
+
+    # Verify TreeDBM with explicit num_buckets + rebuild (#33).
+    tree_path = os.path.join(base_dir, "rev_tree_nb1000.tkt")
+    if not os.path.exists(tree_path):
+        print("FAIL rev_tree_nb1000.tkt: missing fixture")
+        fails += 1
+    else:
+        util_res = subprocess.run(
+            ["tkrzw_dbm_util", "inspect", "--validate", tree_path],
+            capture_output=True, text=True,
+        )
+        if util_res.returncode != 0:
+            print(f"FAIL rev_tree_nb1000.tkt: inspect --validate rc={util_res.returncode}: {util_res.stderr.strip()}")
+            fails += 1
+        else:
+            db = tkrzw.DBM()
+            st = db.Open(tree_path, False)
+            expected_tree = make_records()
+            if not st.IsOK() or db.Count() != len(expected_tree):
+                print(f"FAIL rev_tree_nb1000.tkt: open={st} count={db.Count()}")
+                fails += 1
+            else:
+                bad = sum(1 for k, v in expected_tree.items() if db.Get(k) != v)
+                if bad:
+                    print(f"FAIL rev_tree_nb1000.tkt: {bad} value mismatches")
+                    fails += 1
+                else:
+                    print(f"PASS {'rev_tree_nb1000.tkt':<18} inspect --validate + gets OK ({len(expected_tree)} recs)")
+            if st.IsOK():
+                db.Close()
     return fails
 
 

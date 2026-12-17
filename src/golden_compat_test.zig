@@ -1,230 +1,292 @@
-//! Golden-dataset compatibility tests.
+//! Golden compatibility tests: files written by upstream tkrzw.
 //!
-//! These tests read database files in `tests/golden/` that were created by
-//! the OFFICIAL tkrzw library (see tests/golden/generate_golden.py) and
-//! verify that this Zig port can open and read them. The record dataset is
-//! re-derived here deterministically; if you change it, update
-//! tests/golden/generate_golden.py and regenerate the files.
+//! tests/golden/ holds database files written by the official tkrzw library
+//! (tests/golden/generate_golden.py), each with a `.expect` file in which
+//! upstream describes what it reads back from it: the record count, every
+//! record in its iteration order (key, value size and SHA-256), what Get
+//! returns for each key, keys that must be absent, and selected Inspect
+//! values. tests/golden/INDEX lists the fixtures; a fixture for a feature
+//! the port does not read yet is marked `parked #<issue>` and not opened.
+//!
+//! Each readable fixture is opened read-only through PolyDBM, the path
+//! production uses, and must match upstream exactly, except for the known
+//! divergences listed below with their issues.
 
 const std = @import("std");
-const tkrzw = @import("root.zig");
+const tkrzw = @import("tkrzw_zig");
 const PolyDBM = tkrzw.PolyDBM;
-const dbm_poly = @import("dbm_poly.zig");
+const PolyError = tkrzw.dbm_poly.PolyError;
 
-const Record = struct {
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+const golden_dir = "tests/golden";
+
+const RecordDigest = struct {
     key: []const u8,
-    value: []const u8,
-};
+    size: usize,
+    digest: [Sha256.digest_length]u8,
 
-/// Production-like records: dotted keys with JSON values, matching the
-/// shape of the production stores this port must be able to read.
-const prod_like = [_]Record{
-    .{ .key = "queue.msg.000001", .value = "{\"room\": \"R0ABC\", \"user\": \"U1\", \"text\": \"standup notes\", \"ts\": 1764000100.0}" },
-    .{ .key = "queue.msg.000002", .value = "{\"room\": \"R0ABC\", \"user\": \"U2\", \"text\": \"deploy finished\", \"ts\": 1764000200.0}" },
-    .{ .key = "schedule.event.000001", .value = "{\"title\": \"1:1\", \"start\": 1764036000.0, \"duration\": 1800}" },
-    .{ .key = "inbox.mail.000001", .value = "{\"from\": \"a@example.com\", \"subject\": \"Re: build\", \"ts\": 1764040000.0}" },
-};
-
-/// Special edge-case records (also present in generate_golden.py).
-const special_records = [_]Record{
-    .{ .key = "", .value = "value-for-empty-key" },
-    .{ .key = "bin\x00key", .value = "bin\x00\xff\xfevalue" },
-    .{ .key = "empty-value", .value = "" },
-    .{ .key = "json-doc", .value = "{\"id\": \"sig-001\", \"ts\": 1764000000.0, \"text\": \"hello 🌍\", \"tags\": [\"queue\", \"memo\"], \"n\": 42}" },
-    .{ .key = "large", .value = &large_value },
-    .{ .key = "unicode-🔑", .value = "valeur-ça-é🔑" },
-};
-
-const large_value: [4219]u8 = blk: {
-    var buf: [4219]u8 = @splat('A');
-    @memset(buf[4096..], 'B');
-    break :blk buf;
-};
-
-const num_bulk_records = 100;
-const num_records = num_bulk_records + prod_like.len + special_records.len;
-
-/// Re-derives the deterministic dataset written by generate_golden.py.
-fn goldenRecords(alloc: std.mem.Allocator) ![]Record {
-    var records = try std.ArrayList(Record).initCapacity(alloc, num_records);
-    errdefer records.deinit(alloc);
-
-    var i: usize = 0;
-    while (i < num_bulk_records) : (i += 1) {
-        const key = try std.fmt.allocPrint(alloc, "key_{d:0>3}", .{i});
-        // Same padding rule as the generator: "x" repeated (i % 17) times.
-        var pad_buf: [16]u8 = undefined;
-        const pad_len = i % 17;
-        @memset(pad_buf[0..pad_len], 'x');
-        const value = try std.fmt.allocPrint(alloc, "val_{d:0>3}_{s}", .{ i, pad_buf[0..pad_len] });
-        records.appendAssumeCapacity(.{ .key = key, .value = value });
+    fn lessThan(_: void, a: RecordDigest, b: RecordDigest) bool {
+        return switch (std.mem.order(u8, a.key, b.key)) {
+            .lt => true,
+            .gt => false,
+            .eq => std.mem.order(u8, &a.digest, &b.digest) == .lt,
+        };
     }
-    for (prod_like) |r| records.appendAssumeCapacity(r);
-    for (special_records) |r| records.appendAssumeCapacity(r);
-    return records.toOwnedSlice(alloc);
+
+    fn eql(a: RecordDigest, b: RecordDigest) bool {
+        return std.mem.eql(u8, a.key, b.key) and a.size == b.size and
+            std.mem.eql(u8, &a.digest, &b.digest);
+    }
+};
+
+const Expectation = struct {
+    ordered: bool = false,
+    count: i64 = -1,
+    records: std.ArrayList(RecordDigest) = .empty,
+    gets: std.ArrayList(RecordDigest) = .empty,
+    absent: std.ArrayList([]const u8) = .empty,
+    inspect: std.ArrayList([2][]const u8) = .empty,
+
+    fn deinit(self: *Expectation, alloc: std.mem.Allocator) void {
+        self.records.deinit(alloc);
+        self.gets.deinit(alloc);
+        self.absent.deinit(alloc);
+        self.inspect.deinit(alloc);
+    }
+
+    fn inspectValue(self: *const Expectation, name: []const u8) ?[]const u8 {
+        for (self.inspect.items) |kv| {
+            if (std.mem.eql(u8, kv[0], name)) return kv[1];
+        }
+        return null;
+    }
+};
+
+/// Parses a .expect file. Keys are decoded into `arena`.
+fn parseExpectation(arena: std.mem.Allocator, alloc: std.mem.Allocator, text: []const u8) !Expectation {
+    var exp: Expectation = .{};
+    errdefer exp.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        var fields = std.mem.splitScalar(u8, line, ' ');
+        const tag = fields.next().?;
+        if (std.mem.eql(u8, tag, "ordered")) {
+            exp.ordered = std.mem.eql(u8, fields.next().?, "1");
+        } else if (std.mem.eql(u8, tag, "count")) {
+            exp.count = try std.fmt.parseInt(i64, fields.next().?, 10);
+        } else if (std.mem.eql(u8, tag, "record") or std.mem.eql(u8, tag, "get")) {
+            const key = try decodeHex(arena, fields.next().?);
+            const size = try std.fmt.parseInt(usize, fields.next().?, 10);
+            var digest: [Sha256.digest_length]u8 = undefined;
+            _ = try std.fmt.hexToBytes(&digest, fields.next().?);
+            const rec: RecordDigest = .{ .key = key, .size = size, .digest = digest };
+            if (tag[0] == 'r') try exp.records.append(alloc, rec) else try exp.gets.append(alloc, rec);
+        } else if (std.mem.eql(u8, tag, "absent")) {
+            try exp.absent.append(alloc, try decodeHex(arena, fields.next().?));
+        } else if (std.mem.eql(u8, tag, "inspect")) {
+            const name = fields.next().?;
+            try exp.inspect.append(alloc, .{ name, fields.rest() });
+        } else {
+            return error.UnknownExpectationLine;
+        }
+    }
+    return exp;
 }
 
-fn freeRecords(alloc: std.mem.Allocator, records: []Record) void {
-    // Only the bulk records are heap-allocated (allocPrint); the
-    // production-like and special records are static literals.
-    for (records[0..num_bulk_records]) |r| {
-        alloc.free(r.key);
-        alloc.free(r.value);
-    }
-    alloc.free(records);
+fn decodeHex(arena: std.mem.Allocator, hex: []const u8) ![]const u8 {
+    const out = try arena.alloc(u8, hex.len / 2);
+    return std.fmt.hexToBytes(out, hex);
 }
 
-fn findRecord(records: []const Record, key: []const u8) ?Record {
-    for (records) |r| {
-        if (std.mem.eql(u8, r.key, key)) return r;
-    }
-    return null;
+fn digestOf(key: []const u8, value: []const u8) RecordDigest {
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(value, &digest, .{});
+    return .{ .key = key, .size = value.len, .digest = digest };
 }
 
-const GoldenFile = struct {
-    path: []const u8,
-    ordered: bool,
-};
+/// Inspect of the backend PolyDBM opened, as name/value pairs, or null
+/// where the port cannot inspect it.
+fn inspectBackend(db: *PolyDBM, alloc: std.mem.Allocator, io: std.Io) !?std.ArrayList([2][]u8) {
+    return switch (db.backend) {
+        .hash => |*b| try b.inspect(alloc, io),
+        .tree => |*b| try b.inspect(alloc, io),
+        .skip => |*b| try b.inspect(alloc, io),
+        .tiny => |*b| try b.inspect(alloc, io),
+        .baby => |*b| try b.inspect(alloc, io),
+        .cache => |*b| try b.inspect(alloc, io),
+    };
+}
 
-const golden_files = [_]GoldenFile{
-    .{ .path = "tests/golden/golden.tkh", .ordered = false },
-    .{ .path = "tests/golden/golden.tkt", .ordered = true },
-    .{ .path = "tests/golden/golden.tks", .ordered = true },
-    .{ .path = "tests/golden/golden.tkmt", .ordered = false },
-    .{ .path = "tests/golden/golden.tkmb", .ordered = true },
-    .{ .path = "tests/golden/golden.tkmc", .ordered = false },
-};
+/// Known differences from upstream, each tracked by an open issue. A
+/// listed check is not counted as a failure for that fixture, and must
+/// still differ: once the issue is fixed the test fails until the entry is
+/// removed.
+const Known = struct { fixture: []const u8, check: []const u8, issue: []const u8 };
+const known_divergences = [_]Known{};
 
-/// The golden fixtures are generated locally with the OFFICIAL tkrzw
-/// bindings (python3 tests/golden/generate_golden.py) and are deliberately
-/// NOT committed — the generator script is the source of truth. Skip the
-/// golden tests when the fixtures are absent.
-fn goldenFixturesPresent() bool {
-    _ = std.Io.Dir.cwd().statFile(std.testing.io, "tests/golden/golden.tkh", .{}) catch
+fn isKnown(fixture: []const u8, check: []const u8) bool {
+    for (known_divergences) |k| {
+        if (std.mem.eql(u8, k.fixture, fixture) and std.mem.eql(u8, k.check, check)) return true;
+    }
+    return false;
+}
+
+/// What differs between upstream's reading of one fixture and the port's,
+/// by check: "count", "record", "get", "absent", "healthy", "inspect <name>"
+/// or "open". Empty when they agree.
+const Mismatches = struct {
+    list: std.ArrayList(Mismatch) = .empty,
+
+    const Mismatch = struct { check: []const u8, text: []const u8 };
+
+    fn add(self: *Mismatches, arena: std.mem.Allocator, check: []const u8, comptime fmt: []const u8, args: anytype) !void {
+        try self.list.append(arena, .{ .check = check, .text = try std.fmt.allocPrint(arena, fmt, args) });
+    }
+
+    fn has(self: *const Mismatches, check: []const u8) bool {
+        for (self.list.items) |m| {
+            if (std.mem.eql(u8, m.check, check)) return true;
+        }
         return false;
-    return true;
-}
+    }
+};
 
-fn skipIfNoFixtures() !void {
-    if (!goldenFixturesPresent()) {
-        std.debug.print(
-            "skipping golden tests: tests/golden/*.tk* not present. " ++
-                "Generate them with: python3 tests/golden/generate_golden.py\n",
-            .{},
-        );
-        return error.SkipZigTest;
+fn checkFixture(arena: std.mem.Allocator, alloc: std.mem.Allocator, io: std.Io, name: []const u8, mism: *Mismatches) !void {
+    const expect_path = try std.fmt.allocPrint(arena, golden_dir ++ "/{s}.expect", .{name});
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, expect_path, arena, .unlimited);
+    var exp = try parseExpectation(arena, alloc, text);
+    defer exp.deinit(alloc);
+
+    const rel = try std.fmt.allocPrint(arena, golden_dir ++ "/{s}", .{name});
+    // The file layer takes absolute paths.
+    const path = try std.Io.Dir.cwd().realPathFileAlloc(io, rel, arena);
+    var db = try PolyDBM.open(path, .{ .writable = false }, io, alloc);
+    defer db.deinit(io);
+
+    const count = db.count(io);
+    if (count != exp.count) try mism.add(arena, "count", "count {d}, upstream {d}", .{ count, exp.count });
+
+    // Every record: in upstream's order for ordered backends, as a multiset
+    // for the others.
+    var got: std.ArrayList(RecordDigest) = .empty;
+    defer got.deinit(alloc);
+    var iter = try db.iterate(alloc, io);
+    defer iter.deinit(io);
+    while (try iter.next(io)) |entry| {
+        try got.append(alloc, digestOf(try arena.dupe(u8, entry.key), entry.value));
+    }
+    if (!exp.ordered) {
+        std.mem.sort(RecordDigest, got.items, {}, RecordDigest.lessThan);
+        std.mem.sort(RecordDigest, exp.records.items, {}, RecordDigest.lessThan);
+    }
+    if (got.items.len != exp.records.items.len)
+        try mism.add(arena, "record", "iterated {d} records, upstream {d}", .{ got.items.len, exp.records.items.len });
+    const common = @min(got.items.len, exp.records.items.len);
+    for (got.items[0..common], exp.records.items[0..common], 0..) |g, e, i| {
+        if (!g.eql(e)) {
+            try mism.add(arena, "record", "record {d}: key {x} ({d} bytes), upstream key {x} ({d} bytes)", .{ i, g.key, g.size, e.key, e.size });
+        }
+    }
+
+    for (exp.gets.items) |e| {
+        const value = db.get(alloc, io, e.key) catch |err| {
+            try mism.add(arena, "get", "get {x}: {t}, upstream {d} bytes", .{ e.key, err, e.size });
+            continue;
+        };
+        defer alloc.free(value);
+        if (!digestOf(e.key, value).eql(e)) {
+            try mism.add(arena, "get", "get {x}: {d} bytes, upstream {d} bytes with another digest", .{ e.key, value.len, e.size });
+        }
+    }
+    for (exp.absent.items) |key| {
+        if (db.get(alloc, io, key)) |value| {
+            alloc.free(value);
+            try mism.add(arena, "absent", "get {x}: found, upstream absent", .{key});
+        } else |err| {
+            if (err != PolyError.NotFound) try mism.add(arena, "absent", "get {x}: {t}, upstream absent", .{ key, err });
+        }
+    }
+
+    // Structural validation on every HashDBM golden fixture (#25).
+    switch (db.backend) {
+        .hash => |*b| {
+            const vst = b.validateRecords(io, -1, -1);
+            if (!vst.isOk()) try mism.add(arena, "validate", "validateRecords(-1, -1) = {t}", .{vst.code});
+        },
+        else => {},
+    }
+
+    // Inspect values the port reports must equal upstream's.
+    if (exp.inspectValue("healthy")) |healthy| {
+        const want = std.mem.eql(u8, healthy, "true");
+        if (db.isHealthy() != want) try mism.add(arena, "healthy", "healthy {}, upstream {s}", .{ db.isHealthy(), healthy });
+    }
+    var props = (try inspectBackend(&db, alloc, io)) orelse return;
+    defer {
+        for (props.items) |kv| {
+            alloc.free(kv[0]);
+            alloc.free(kv[1]);
+        }
+        props.deinit(alloc);
+    }
+    for (props.items) |kv| {
+        if (std.mem.eql(u8, kv[0], "healthy")) continue;
+        const want = exp.inspectValue(kv[0]) orelse continue;
+        if (!std.mem.eql(u8, kv[1], want)) {
+            const check = try std.fmt.allocPrint(arena, "inspect {s}", .{kv[0]});
+            try mism.add(arena, check, "inspect {s} = {s}, upstream {s}", .{ kv[0], kv[1], want });
+        }
     }
 }
 
-test "golden files written by official tkrzw are readable" {
-    const testing = std.testing;
+test "files written by upstream tkrzw read back as upstream reads them" {
+    const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const alloc = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-    try skipIfNoFixtures();
-
-    const records = try goldenRecords(alloc);
-    defer freeRecords(alloc, records);
-    try testing.expectEqual(@as(usize, num_records), records.len);
-
-    // Sorted view of the dataset for ordered-iteration checks.
-    const sorted = try alloc.dupe(Record, records);
-    defer alloc.free(sorted);
-    std.mem.sort(Record, sorted, {}, struct {
-        fn lessThan(_: void, a: Record, b: Record) bool {
-            return std.mem.lessThan(u8, a.key, b.key);
+    const index = try std.Io.Dir.cwd().readFileAlloc(io, golden_dir ++ "/INDEX", arena, .unlimited);
+    var checked: usize = 0;
+    var parked: usize = 0;
+    var failed: usize = 0;
+    var lines = std.mem.splitScalar(u8, index, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        var fields = std.mem.splitScalar(u8, line, ' ');
+        const name = fields.next().?;
+        const status = fields.next().?;
+        if (std.mem.eql(u8, status, "parked")) {
+            // A parked fixture names the issue that tracks it.
+            const issue = fields.next() orelse "";
+            try std.testing.expect(issue.len > 1 and issue[0] == '#');
+            parked += 1;
+            continue;
         }
-    }.lessThan);
-
-    for (&golden_files) |gf| {
-        // The file layer requires absolute paths; resolve against cwd.
-        const path = try std.Io.Dir.cwd().realPathFileAlloc(io, gf.path, alloc);
-        defer alloc.free(path);
-
-        // Sanity: the golden file must exist on disk.
-        std.Io.Dir.cwd().access(io, gf.path, .{}) catch |err| {
-            std.debug.print("missing golden file {s}: {any}\n", .{ gf.path, err });
-            return err;
+        try std.testing.expectEqualStrings("read", status);
+        var mism: Mismatches = .{};
+        checkFixture(arena, alloc, io, name, &mism) catch |err| {
+            try mism.add(arena, "open", "error {t}", .{err});
         };
-
-        var db = PolyDBM.open(path, .{ .writable = false }, io, alloc) catch |err| {
-            std.debug.print("failed to open golden file {s}: {any}\n", .{ path, err });
-            return err;
-        };
-        defer db.deinit(io);
-
-        try testing.expect(db.isOpen(io));
-        try testing.expect(!db.isWritable(io));
-
-        // Record count must match the generator exactly.
-        const actual_count = db.count(io);
-        if (actual_count != num_records) {
-            std.debug.print("{s}: count {d} != expected {d}\n", .{ gf.path, actual_count, num_records });
+        var reported: usize = 0;
+        for (mism.list.items) |m| {
+            if (isKnown(name, m.check)) continue;
+            if (reported == 0) std.debug.print("{s} differs from upstream:\n", .{name});
+            if (reported < 20) std.debug.print("  {s}\n", .{m.text});
+            reported += 1;
         }
-        try testing.expectEqual(@as(i64, num_records), actual_count);
-
-        // Spot-check every record (the dataset is small enough).
-        for (records) |r| {
-            const got = db.get(alloc, io, r.key) catch |err| {
-                std.debug.print("{s}: get({s}) failed: {any}\n", .{ path, r.key, err });
-                return err;
-            };
-            defer alloc.free(got);
-            if (!std.mem.eql(u8, got, r.value)) {
-                std.debug.print("{s}: value mismatch for key {s}: got {d} bytes, want {d}\n", .{ path, r.key, got.len, r.value.len });
-                return error.TestUnexpectedResult;
-            }
+        for (known_divergences) |k| {
+            if (!std.mem.eql(u8, k.fixture, name) or mism.has(k.check)) continue;
+            std.debug.print("{s}: {s} now matches upstream; close {s} and remove it from known_divergences\n", .{ name, k.check, k.issue });
+            reported += 1;
         }
-
-        // A missing key must surface as NotFound, not garbage.
-        try testing.expectError(dbm_poly.PolyError.NotFound, db.get(alloc, io, "no-such-key"));
-
-        // Iterate the whole file. Ordered backends must return keys in
-        // sorted order; hash backends must return each key exactly once.
-        var iter = try db.iterate(alloc, io);
-        defer iter.deinit(io);
-
-        var seen = try alloc.alloc(bool, records.len);
-        defer alloc.free(seen);
-        @memset(seen, false);
-
-        var iterated: usize = 0;
-        var expected_sorted_index: usize = 0;
-        while (try iter.next(io)) |entry| {
-            const idx = blk: {
-                for (records, 0..) |r, j| {
-                    if (std.mem.eql(u8, r.key, entry.key)) break :blk j;
-                }
-                std.debug.print("{s}: iterated unknown key {any}\n", .{ path, entry.key });
-                return error.TestUnexpectedResult;
-            };
-            if (seen[idx]) {
-                std.debug.print("{s}: duplicate key {any} in iteration\n", .{ path, entry.key });
-                return error.TestUnexpectedResult;
-            }
-            seen[idx] = true;
-            try testing.expectEqualStrings(records[idx].value, entry.value);
-
-            if (gf.ordered) {
-                try testing.expectEqualStrings(sorted[expected_sorted_index].key, entry.key);
-                expected_sorted_index += 1;
-            }
-            iterated += 1;
-        }
-        try testing.expectEqual(records.len, iterated);
+        if (reported > 0) failed += 1;
+        checked += 1;
     }
-}
-
-test "golden hash file matches production store profile" {
-    // The production stores are HashDBM files created with default tuning;
-    // their on-disk size (~4.2 MB, dominated by the 1M-slot bucket table)
-    // must be recognizable by this port. This pins that the port reads the
-    // same default-tuned layout, not just tiny synthetic files.
-    const testing = std.testing;
-    const io = std.testing.io;
-
-    try skipIfNoFixtures();
-
-    const stat = try std.Io.Dir.cwd().statFile(io, "tests/golden/golden.tkh", .{});
-    try testing.expectEqual(@as(u64, 4206696), stat.size);
+    // INDEX must not silently shrink.
+    try std.testing.expectEqual(@as(usize, 24), checked);
+    try std.testing.expectEqual(@as(usize, 0), parked);
+    try std.testing.expectEqual(@as(usize, 0), failed);
 }

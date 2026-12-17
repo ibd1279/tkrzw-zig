@@ -129,19 +129,22 @@ pub const MemIndex = struct {
         try iter.jump(io, key, "");
 
         // Iterate forward, collecting values while the key matches.
-        var record_buf: std.ArrayList(u8) = .empty;
-        defer record_buf.deinit(self.allocator);
+        var key_buf: std.ArrayList(u8) = .empty;
+        defer key_buf.deinit(self.allocator);
+        var val_buf: std.ArrayList(u8) = .empty;
+        defer val_buf.deinit(self.allocator);
 
         while (true) {
             if (max > 0 and values.items.len >= max) break;
 
-            record_buf.clearRetainingCapacity();
-            if (!(try iter.get(io, &record_buf, null))) break;
+            key_buf.clearRetainingCapacity();
+            val_buf.clearRetainingCapacity();
+            if (!(try iter.get(io, &key_buf, &val_buf))) break;
 
-            const pair = str_util.deserializeStrPair(record_buf.items);
-            if (!std.mem.eql(u8, pair.first, key)) break;
+            if (!std.mem.eql(u8, key_buf.items, key)) break;
 
-            const value_copy = try self.allocator.dupe(u8, pair.second);
+            const value_copy = try self.allocator.dupe(u8, val_buf.items);
+            errdefer self.allocator.free(value_copy);
             try values.append(self.allocator, value_copy);
 
             iter.next(io);
@@ -196,13 +199,6 @@ pub const MemIndex = struct {
 // Tests
 // ---------------------------------------------------------------------------
 
-test "MemIndex init and deinit" {
-    const allocator = std.testing.allocator;
-    var index = try MemIndex.init(pairLexicalKeyComparator, allocator);
-    defer index.deinit(std.testing.io);
-    try std.testing.expectEqual(@as(usize, 0), index.count());
-}
-
 test "MemIndex add and check" {
     const allocator = std.testing.allocator;
     var index = try MemIndex.init(pairLexicalKeyComparator, allocator);
@@ -253,31 +249,106 @@ test "MemIndex clear" {
     try std.testing.expectEqual(@as(usize, 0), index.count());
 }
 
+/// Reads the cursor's records into "key=value" strings, stepping with
+/// `forward` true (next) or false (previous), until get reports the end.
+fn collectRecords(
+    allocator: std.mem.Allocator,
+    iter: *MemIndex.Cursor,
+    forward: bool,
+) !std.ArrayList([]u8) {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |s| allocator.free(s);
+        out.deinit(allocator);
+    }
+    var key_buf: std.ArrayList(u8) = .empty;
+    defer key_buf.deinit(allocator);
+    var value_buf: std.ArrayList(u8) = .empty;
+    defer value_buf.deinit(allocator);
+    while (try iter.get(std.testing.io, &key_buf, &value_buf)) {
+        try out.append(allocator, try std.fmt.allocPrint(allocator, "{s}={s}", .{ key_buf.items, value_buf.items }));
+        key_buf.clearRetainingCapacity();
+        value_buf.clearRetainingCapacity();
+        if (forward) iter.next(std.testing.io) else iter.previous(std.testing.io);
+    }
+    return out;
+}
+
+fn expectRecords(allocator: std.mem.Allocator, want: []const []const u8, got: *std.ArrayList([]u8)) !void {
+    defer {
+        for (got.items) |s| allocator.free(s);
+        got.deinit(allocator);
+    }
+    try std.testing.expectEqual(want.len, got.items.len);
+    for (want, got.items) |w, g| try std.testing.expectEqualStrings(w, g);
+}
+
 test "MemIndex iterator" {
     const allocator = std.testing.allocator;
     var index = try MemIndex.init(pairLexicalKeyComparator, allocator);
     defer index.deinit(std.testing.io);
 
-    try index.add(std.testing.io, "key1", "value1");
-    try index.add(std.testing.io, "key1", "value2");
+    // Added out of order. "ab" < "b" by key, but the serialized pairs
+    // ("\x02ab..." vs "\x01b...") sort the other way, so the order below
+    // also shows the pair comparator is the one in use.
     try index.add(std.testing.io, "key2", "value3");
+    try index.add(std.testing.io, "b", "a");
+    try index.add(std.testing.io, "key1", "value2");
+    try index.add(std.testing.io, "ab", "c");
+    try index.add(std.testing.io, "key1", "value1");
 
     var iter = try index.makeCursor(std.testing.io);
     defer iter.deinit(std.testing.io);
 
+    // Upstream MemIndex gives these sequences
+    // (/var/db/hermes/cache/scratch/tq-small/memindex.cc).
     iter.first(std.testing.io);
-    var key_buf: std.ArrayList(u8) = .empty;
-    defer key_buf.deinit(allocator);
-    var value_buf: std.ArrayList(u8) = .empty;
-    defer value_buf.deinit(allocator);
+    var fwd = try collectRecords(allocator, &iter, true);
+    try expectRecords(allocator, &.{ "ab=c", "b=a", "key1=value1", "key1=value2", "key2=value3" }, &fwd);
 
-    var count: usize = 0;
-    while (try iter.get(std.testing.io, &key_buf, &value_buf)) {
-        count += 1;
-        key_buf.clearRetainingCapacity();
-        value_buf.clearRetainingCapacity();
-        iter.next(std.testing.io);
+    iter.last(std.testing.io);
+    var bwd = try collectRecords(allocator, &iter, false);
+    try expectRecords(allocator, &.{ "key2=value3", "key1=value2", "key1=value1", "b=a", "ab=c" }, &bwd);
+
+    try iter.jump(std.testing.io, "key1", "value15");
+    var jumped = try collectRecords(allocator, &iter, true);
+    try expectRecords(allocator, &.{ "key1=value2", "key2=value3" }, &jumped);
+}
+
+test "MemIndex.getValues returns sorted values with optional max cap (#38)" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var index = try MemIndex.init(pairLexicalKeyComparator, allocator);
+    defer index.deinit(io);
+
+    try index.add(io, "k1", "v3");
+    try index.add(io, "k1", "v1");
+    try index.add(io, "k1", "v2");
+    try index.add(io, "k2", "other");
+
+    // Unlimited (max = 0) returns all 3 sorted values for k1.
+    var all = try index.getValues(io, "k1", 0);
+    defer {
+        for (all.items) |v| allocator.free(v);
+        all.deinit(allocator);
     }
+    try std.testing.expectEqual(@as(usize, 3), all.items.len);
+    try std.testing.expectEqualStrings("v1", all.items[0]);
+    try std.testing.expectEqualStrings("v2", all.items[1]);
+    try std.testing.expectEqualStrings("v3", all.items[2]);
 
-    try std.testing.expectEqual(@as(usize, 3), count);
+    // Capped (max = 2) returns only the first 2 values.
+    var capped = try index.getValues(io, "k1", 2);
+    defer {
+        for (capped.items) |v| allocator.free(v);
+        capped.deinit(allocator);
+    }
+    try std.testing.expectEqual(@as(usize, 2), capped.items.len);
+    try std.testing.expectEqualStrings("v1", capped.items[0]);
+    try std.testing.expectEqualStrings("v2", capped.items[1]);
+
+    // Missing key returns empty list.
+    var missing = try index.getValues(io, "absent", 0);
+    defer missing.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), missing.items.len);
 }

@@ -76,6 +76,7 @@ pub fn main(init: std.process.Init) !void {
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ abs_dir, name });
 
+        _ = tkrzw.file.removeFile(path);
         var db = try PolyDBM.open(path, .{ .writable = true, .num_buckets = 256 }, io, alloc);
         defer db.deinit(io);
 
@@ -132,6 +133,80 @@ pub fn main(init: std.process.Init) !void {
         if (!db.remove(io, "k00c").isOk()) std.process.exit(1);
         if (!db.remove(io, "keep3").isOk()) std.process.exit(1);
         if (!db.synchronize(io, false).isOk()) std.process.exit(1);
+        if (!db.close(io).isOk()) std.process.exit(1);
+        std.debug.print("wrote {s}\n", .{path});
+    }
+
+    // Appending-mode, CRC-8/16/32, Zlib, and bucket-resized rebuild HashDBM files
+    // verified by official tkrzw + tkrzw_dbm_util inspect --validate.
+    const Variant = struct {
+        name: []const u8,
+        params: tkrzw.HashDBM.TuningParameters,
+        rebuild_to: ?i64 = null,
+    };
+    const variants = [_]Variant{
+        .{ .name = "rev_appending.tkh", .params = .{ .num_buckets = 7, .update_mode = .appending } },
+        .{ .name = "rev_crc8.tkh", .params = .{ .num_buckets = 101, .record_crc_mode = .crc_8 } },
+        .{ .name = "rev_crc16.tkh", .params = .{ .num_buckets = 101, .record_crc_mode = .crc_16 } },
+        .{ .name = "rev_crc32.tkh", .params = .{ .num_buckets = 101, .record_crc_mode = .crc_32 } },
+        .{ .name = "rev_zlib.tkh", .params = .{ .num_buckets = 101, .record_comp_mode = .zlib } },
+        .{ .name = "rev_rebuilt.tkh", .params = .{ .num_buckets = 16 }, .rebuild_to = 4096 },
+    };
+    for (variants) |v| {
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ abs_dir, v.name });
+        const std_file = try tkrzw.file.StdFile.create(alloc);
+        var db = try tkrzw.HashDBM.init(std_file.asFile(), 16, alloc);
+        defer db.deinit(io);
+        if (!db.openAdvanced(io, path, true, .{ .truncate = true }, v.params).isOk()) {
+            std.debug.print("FAIL open {s}\n", .{path});
+            std.process.exit(1);
+        }
+        var i: usize = 0;
+        while (i < 50) : (i += 1) {
+            var kb: [16]u8 = undefined;
+            const kk = try std.fmt.bufPrint(&kb, "keep{d}", .{i});
+            if (!db.set(io, kk, "value-keep", true, null).isOk()) std.process.exit(1);
+        }
+        if (!db.set(io, "k00c", "val", true, null).isOk()) std.process.exit(1);
+        if (!db.set(io, "survivor", "ok", true, null).isOk()) std.process.exit(1);
+        if (!db.set(io, "shrinkme", &long_v, true, null).isOk()) std.process.exit(1);
+        if (!db.set(io, "shrinkme", "short", true, null).isOk()) std.process.exit(1);
+        if (!db.set(io, "grow", "x", true, null).isOk()) std.process.exit(1);
+        if (!db.set(io, "grow", &grow_v, true, null).isOk()) std.process.exit(1);
+        if (!db.remove(io, "k00c").isOk()) std.process.exit(1);
+        if (!db.remove(io, "keep3").isOk()) std.process.exit(1);
+        if (v.rebuild_to) |nb| {
+            if (!db.rebuildAdvanced(io, .{ .num_buckets = nb }, false, false).isOk()) {
+                std.debug.print("FAIL rebuild {s}\n", .{path});
+                std.process.exit(1);
+            }
+        }
+        if (!db.synchronize(io, false).isOk()) std.process.exit(1);
+        if (!db.close(io).isOk()) std.process.exit(1);
+        std.debug.print("wrote {s}\n", .{path});
+    }
+
+    // TreeDBM with explicit num_buckets + synchronize + rebuild (#33).
+    {
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/rev_tree_nb1000.tkt", .{abs_dir});
+        const std_file = try tkrzw.file.StdFile.create(alloc);
+        var db = try tkrzw.TreeDBM.init(std_file.asFile(), alloc);
+        defer db.deinit(io);
+        if (!db.openAdvanced(io, path, true, .{ .truncate = true }, .{
+            .num_buckets = 1000,
+            .max_page_size = 512,
+            .max_branches = 8,
+        }).isOk()) {
+            std.debug.print("FAIL open {s}\n", .{path});
+            std.process.exit(1);
+        }
+        for (records) |r| {
+            if (!db.set(io, r.key, r.value, true, null).isOk()) std.process.exit(1);
+        }
+        if (!db.synchronize(io, false).isOk()) std.process.exit(1);
+        if (!db.rebuild(io).isOk()) std.process.exit(1);
         if (!db.close(io).isOk()) std.process.exit(1);
         std.debug.print("wrote {s}\n", .{path});
     }

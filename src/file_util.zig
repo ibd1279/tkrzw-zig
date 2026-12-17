@@ -467,7 +467,7 @@ test "FlatRecordReader returns NOT_FOUND_ERROR at EOF" {
     _ = f.close(std.testing.io);
 }
 
-test "FlatRecord.read uses body_buf for records larger than READ_BUFFER_SIZE" {
+test "FlatRecord.read returns a record larger than READ_BUFFER_SIZE whole" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -510,8 +510,74 @@ test "FlatRecord.read uses body_buf for records larger than READ_BUFFER_SIZE" {
     st = rd.read(std.testing.io, 0);
     try std.testing.expect(st.isOk());
     try std.testing.expectEqualStrings(large_payload, rd.getData());
-    // body_buf must be non-null since the payload did not fit in the stack buf.
-    try std.testing.expect(rd.body_buf != null);
+    // Magic byte + 2-byte size varint (81 00) + 128 bytes.
+    try std.testing.expectEqual(@as(usize, 131), rd.getWholeSize());
 
     _ = f.close(std.testing.io);
+}
+
+test "FlatRecord writes upstream's bytes; FlatRecordReader refills and grows its buffer" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(tmp_path);
+    const file_name = try std.fmt.allocPrint(std.testing.allocator, "{s}/flat_upstream.bin", .{tmp_path});
+    defer std.testing.allocator.free(file_name);
+
+    const sf = try file_mod.StdFile.create(std.testing.allocator);
+    var f = sf.asFile();
+    defer f.deinit(std.testing.allocator);
+
+    const big: [200]u8 = @splat('Z');
+    {
+        try std.testing.expect(f.open(std.testing.io, file_name, true, .{}).isOk());
+        defer _ = f.close(std.testing.io);
+        var wr = FlatRecord{ .file = f, .allocator = std.testing.allocator };
+        defer wr.deinit();
+        try std.testing.expect(wr.write(std.testing.io, "meta_payload", .metadata).isOk());
+        try std.testing.expect(wr.write(std.testing.io, "hello flat record", .normal).isOk());
+        try std.testing.expect(wr.write(std.testing.io, &big, .normal).isOk());
+        try std.testing.expect(wr.write(std.testing.io, "", .normal).isOk());
+    }
+
+    try std.testing.expect(f.open(std.testing.io, file_name, false, .{}).isOk());
+    defer _ = f.close(std.testing.io);
+
+    // Upstream FlatRecord::Write produces exactly these 238 bytes for the same
+    // four records: magic FE/FF, then the size as a varint (81 48 for 200)
+    // (tq-hash/oracle_hash.cc, Flat).
+    const expected = comptime blk: {
+        const head = "\xfe\x0cmeta_payload\xff\x11hello flat record\xff\x81\x48";
+        var b: [head.len + 200 + 2]u8 = undefined;
+        @memcpy(b[0..head.len], head);
+        @memset(b[head.len .. head.len + 200], 'Z');
+        b[head.len + 200] = 0xFF;
+        b[head.len + 201] = 0x00;
+        break :blk b;
+    };
+    try std.testing.expectEqual(@as(i64, expected.len), f.getSizeSimple());
+    var got: [expected.len]u8 = undefined;
+    try std.testing.expect(f.read(std.testing.io, 0, &got).isOk());
+    try std.testing.expectEqualSlices(u8, &expected, &got);
+
+    // With a 16-byte buffer the reader refills for the second record and
+    // grows for the third. Upstream FlatRecordReader with the same buffer
+    // returns the first three records, then NOT_FOUND_ERROR: the empty record
+    // in the last two bytes of the file is never returned (oracle_hash.cc).
+    var reader = try FlatRecordReader.init(f, std.testing.allocator, 16);
+    defer reader.deinit();
+    const want = [_]struct { RecordType, []const u8 }{
+        .{ .metadata, "meta_payload" },
+        .{ .normal, "hello flat record" },
+        .{ .normal, &big },
+    };
+    for (want) |w| {
+        var str: []const u8 = undefined;
+        var rt: RecordType = undefined;
+        try std.testing.expect(reader.read(std.testing.io, &str, &rt).isOk());
+        try std.testing.expectEqual(w[0], rt);
+        try std.testing.expectEqualStrings(w[1], str);
+    }
+    var str: []const u8 = undefined;
+    try std.testing.expectEqual(lib_common.Code.NOT_FOUND_ERROR, reader.read(std.testing.io, &str, null).code);
 }

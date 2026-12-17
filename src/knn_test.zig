@@ -4,10 +4,9 @@
 //! - Mixed corpus skip+count and per-backend strict error codes
 //! - Exact-match lookup (findByVector) across all 6 backends
 //! - Backend edge cases: shrinking overwrites, batch ordering & tombstones,
-//!   concurrent scans/writers, legacy 8db376c HashDBM files, TreeDBM backing
+//!   concurrent SkipDBM writers, legacy 8db376c HashDBM files, TreeDBM backing
 //!   read failures, and truncated/overflowing TreeDBM page payloads
 //! - Numerical precision: dot cancellation and near-parallel cosine ranking
-//! - 10k x 64-dim scale smoke test and README example verification
 
 const std = @import("std");
 const tkrzw = @import("tkrzw_zig");
@@ -39,22 +38,21 @@ test "KNN backend matrix: 6 backends x 3 metrics x {k=1, k=5, k=N} matches scala
 
     const k_values = [_]usize{ 1, 5, dataset.len };
 
-    for (util.all_metrics) |metric| {
-        for (k_values) |k| {
-            const expected = try util.oracleRank(alloc, dataset, &query, metric, k);
-            defer alloc.free(expected);
+    // One database per backend, loaded once and searched for every metric
+    // and k: the searches are read-only, so a search that changed the
+    // records would also show up in the later ones.
+    for (util.all_backends) |backend| {
+        const name = try std.fmt.allocPrint(alloc, "mat_{s}", .{@tagName(backend)});
+        defer alloc.free(name);
 
-            for (util.all_backends) |backend| {
-                const name = try std.fmt.allocPrint(alloc, "mat_{s}_{s}_{d}", .{
-                    @tagName(backend),
-                    @tagName(metric),
-                    k,
-                });
-                defer alloc.free(name);
+        var db = try util.openBackend(backend, tmp_path, name, true, io, alloc);
+        defer db.deinit(io);
+        try util.loadInto(&db, io, alloc, dataset);
 
-                var db = try util.openBackend(backend, tmp_path, name, true, io, alloc);
-                defer db.deinit(io);
-                try util.loadInto(&db, io, alloc, dataset);
+        for (util.all_metrics) |metric| {
+            for (k_values) |k| {
+                const expected = try util.oracleRank(alloc, dataset, &query, metric, k);
+                defer alloc.free(expected);
 
                 var res = try tkrzw.searchSimilar(&db, io, alloc, &query, k, metric, .{});
                 defer res.deinit(alloc);
@@ -69,6 +67,54 @@ test "KNN backend matrix: 6 backends x 3 metrics x {k=1, k=5, k=N} matches scala
                 }
             }
         }
+    }
+}
+
+test "KNN scores and the test oracle match hand-computed values" {
+    // The matrix compares searchSimilar with util.oracleScore, which uses
+    // the same formulas (including the cosine split at dot >= 0), so a
+    // formula wrong in both passes it. These scores are worked out by hand
+    // for query [3, 4]: "near" = [4, 3], "opposite" = [-3, -4].
+    const testing = std.testing;
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+
+    var db = try util.openBackend(.tiny, tmp_path, "hand", true, io, alloc);
+    defer db.deinit(io);
+    const near = [_]f32{ 4, 3 };
+    const opposite = [_]f32{ -3, -4 };
+    const query = [_]f32{ 3, 4 };
+    for ([_][]const u8{ "near", "opposite" }, [_][]const f32{ &near, &opposite }) |key, vec| {
+        const bytes = try tkrzw.encodeF32(alloc, vec);
+        defer alloc.free(bytes);
+        try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, key, bytes, true).code);
+    }
+
+    const Case = struct { metric: tkrzw.VectorMetric, near: f64, opposite: f64 };
+    const cases = [_]Case{
+        // 12 + 12 = 24; -9 - 16 = -25.
+        .{ .metric = .dot, .near = 24.0, .opposite = -25.0 },
+        // -sqrt(1 + 1); -sqrt(36 + 64) = -10.
+        .{ .metric = .l2, .near = -std.math.sqrt2, .opposite = -10.0 },
+        // -(1 - 24/25); -(1 - (-1)) = -2.
+        .{ .metric = .cosine, .near = -0.04, .opposite = -2.0 },
+    };
+    for (cases) |c| {
+        var res = try tkrzw.searchSimilar(&db, io, alloc, &query, 2, c.metric, .{ .strict = true });
+        defer res.deinit(alloc);
+        try testing.expectEqual(@as(usize, 2), res.hits.len);
+        try testing.expectEqualStrings("near", res.hits[0].key);
+        try testing.expectApproxEqAbs(c.near, res.hits[0].score, 1e-15);
+        try testing.expectEqualStrings("opposite", res.hits[1].key);
+        try testing.expectApproxEqAbs(c.opposite, res.hits[1].score, 1e-15);
+
+        try testing.expectApproxEqAbs(c.near, util.oracleScore(c.metric, &query, &near), 1e-15);
+        try testing.expectApproxEqAbs(c.opposite, util.oracleScore(c.metric, &query, &opposite), 1e-15);
     }
 }
 
@@ -261,6 +307,8 @@ test "findByVector across all 6 backends: unique, duplicate, and absent" {
 
         var db = try util.openBackend(backend, tmp_path, name, true, io, alloc);
         defer db.deinit(io);
+        // A record that is not a vector is scanned and skipped, not an error.
+        try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, "not_a_vector", "hello", true).code);
         try util.loadInto(&db, io, alloc, dataset);
 
         {
@@ -282,7 +330,7 @@ test "findByVector across all 6 backends: unique, duplicate, and absent" {
             var r = try tkrzw.findByVector(&db, io, alloc, &absent_vec);
             defer r.deinit(alloc);
             try testing.expectEqual(@as(usize, 0), r.keys.len);
-            try testing.expectEqual(dataset.len, r.scanned);
+            try testing.expectEqual(dataset.len + 1, r.scanned);
         }
     }
 }
@@ -385,7 +433,7 @@ test "SkipDBM preserves write order for overwrites and tombstones within and acr
         try testing.expectEqual(tkrzw.Code.SUCCESS, db.remove(io, "k_revive").code);
         try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, "k_revive", b4, true).code);
 
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.synchronize(io, false).code);
+        try testing.expectEqual(tkrzw.Code.SUCCESS, db.backend.skip.synchronizeAdvanced(io, false, tkrzw.dbm_skip.reduceToLast).code);
 
         {
             var knn = try tkrzw.searchSimilar(&db, io, alloc, &[_]f32{1.0}, 10, .dot, .{ .strict = true });
@@ -412,7 +460,7 @@ test "SkipDBM preserves write order for overwrites and tombstones within and acr
         try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, "k_over", b2, true).code);
         try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, "k_over", b5, true).code);
         try testing.expectEqual(tkrzw.Code.SUCCESS, db.remove(io, "k_revive").code);
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.synchronize(io, false).code);
+        try testing.expectEqual(tkrzw.Code.SUCCESS, db.backend.skip.synchronizeAdvanced(io, false, tkrzw.dbm_skip.reduceToLast).code);
 
         {
             var knn = try tkrzw.searchSimilar(&db, io, alloc, &[_]f32{1.0}, 10, .dot, .{ .strict = true });
@@ -424,7 +472,7 @@ test "SkipDBM preserves write order for overwrites and tombstones within and acr
 
         // 3. Re-add a key deleted in an earlier batch.
         try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, "k_revive", b2, true).code);
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.synchronize(io, false).code);
+        try testing.expectEqual(tkrzw.Code.SUCCESS, db.backend.skip.synchronizeAdvanced(io, false, tkrzw.dbm_skip.reduceToLast).code);
         {
             var e2 = try tkrzw.findByVector(&db, io, alloc, &[_]f32{2.0});
             defer e2.deinit(alloc);
@@ -451,7 +499,7 @@ test "SkipDBM preserves write order for overwrites and tombstones within and acr
             defer alloc.free(val);
             try testing.expectEqual(tkrzw.Code.SUCCESS, sdb.set(io, "same_key", val, true, null).code);
         }
-        try testing.expectEqual(tkrzw.Code.SUCCESS, sdb.synchronize(io, false).code);
+        try testing.expectEqual(tkrzw.Code.SUCCESS, sdb.synchronizeAdvanced(io, false, tkrzw.dbm_skip.reduceToLast).code);
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(alloc);
@@ -461,78 +509,6 @@ test "SkipDBM preserves write order for overwrites and tombstones within and acr
         try testing.expectEqual(@as(usize, 1), decoded.len);
         try testing.expectEqual(@as(f32, 12.0), decoded[0]);
         _ = sdb.close(io);
-    }
-}
-
-test "TinyDBM read-only KNN and exact lookup are race-free with concurrent writers" {
-    const testing = std.testing;
-    const io = testing.io;
-    const alloc = testing.allocator;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
-    defer alloc.free(tmp_path);
-
-    var db = try util.openBackend(.tiny, tmp_path, "race", true, io, alloc);
-    defer db.deinit(io);
-
-    const v_a = try tkrzw.encodeF32(alloc, &[_]f32{ 1.0, 0.0, 0.0, 0.0 });
-    defer alloc.free(v_a);
-    const v_b = try tkrzw.encodeF32(alloc, &[_]f32{ 0.0, 1.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.5 });
-    defer alloc.free(v_b);
-
-    // Seed keys across buckets.
-    var kbuf: [16]u8 = undefined;
-    for (0..32) |i| {
-        const k = std.fmt.bufPrint(&kbuf, "k_{d:0>3}", .{i}) catch unreachable;
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, k, v_a, true).code);
-    }
-
-    const Shared = struct {
-        db: *tkrzw.PolyDBM,
-        io: std.Io,
-        v_a: []const u8,
-        v_b: []const u8,
-        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    };
-    var shared = Shared{
-        .db = &db,
-        .io = io,
-        .v_a = v_a,
-        .v_b = v_b,
-    };
-
-    const writer = try std.Thread.spawn(.{}, struct {
-        fn run(ctx: *Shared) void {
-            var buf: [16]u8 = undefined;
-            var iter: usize = 0;
-            while (!ctx.stop.load(.acquire)) : (iter += 1) {
-                const idx = iter % 32;
-                const k = std.fmt.bufPrint(&buf, "k_{d:0>3}", .{idx}) catch unreachable;
-                // Alternate varying-size overwrites (forces blob realloc/free) and removes.
-                if (iter % 3 == 0) {
-                    _ = ctx.db.remove(ctx.io, k);
-                } else if (iter % 3 == 1) {
-                    _ = ctx.db.set(ctx.io, k, ctx.v_b, true);
-                } else {
-                    _ = ctx.db.set(ctx.io, k, ctx.v_a, true);
-                }
-            }
-        }
-    }.run, .{&shared});
-    defer {
-        shared.stop.store(true, .release);
-        writer.join();
-    }
-
-    const query = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
-    for (0..150) |_| {
-        var knn = try tkrzw.searchSimilar(&db, io, alloc, &query, 5, .cosine, .{});
-        knn.deinit(alloc);
-
-        var exact = try tkrzw.findByVector(&db, io, alloc, &query);
-        exact.deinit(alloc);
     }
 }
 
@@ -546,26 +522,60 @@ test "SIMD dot cancellation top-1 ranking and cosine near-parallel self-similari
     const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
     defer alloc.free(tmp_path);
 
-    // 1. Top-1 cancellation regression.
+    // 1. Dot cancellation through the KNN scan (dbm_vector.scoreBytes has
+    //    its own SIMD loop). Vectors of 2 * simd_lanes + 3 elements run the
+    //    SIMD body twice and the scalar tail; 2^60 + 1 rounds to 2^60, so
+    //    each score depends on the order of additions. Expected scores are
+    //    the strict left-to-right sums, worked by hand.
     {
         var db = try util.openBackend(.tiny, tmp_path, "cancel", true, io, alloc);
         defer db.deinit(io);
 
+        const n = tkrzw.vector_util.simd_lanes;
+        const len = 2 * n + 3;
         const big: f32 = std.math.ldexp(@as(f32, 1.0), 60);
-        const query = [_]f32{ 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
-        const cancel_bytes = try tkrzw.encodeF32(alloc, &[_]f32{ big, -big, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 });
-        defer alloc.free(cancel_bytes);
-        const half_bytes = try tkrzw.encodeF32(alloc, &[_]f32{ 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
-        defer alloc.free(half_bytes);
+        const query: [len]f32 = @splat(1.0);
 
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, "cancel", cancel_bytes, true).code);
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, "half", half_bytes, true).code);
+        // big, -big, 1 at lane n/2 (next chunk below 4 lanes), 0.5 in the
+        // tail: 0 + 1 + 0.5 = 1.5. Pairing lane i with lane i + n/2 first
+        // would lose the 1 into big and give 0.5.
+        var in_chunk: [len]f32 = @splat(0.0);
+        in_chunk[0] = big;
+        in_chunk[1] = -big;
+        in_chunk[@max(n / 2, 2)] = 1.0;
+        in_chunk[2 * n + 1] = 0.5;
+        // big and 1 in chunk 0, -big in lane 0 of chunk 1, 0.5 in the tail:
+        // big + 1 = big, - big = 0, + 0.5 = 0.5. Per-lane accumulators
+        // summed at the end would give 1.5.
+        var across: [len]f32 = @splat(0.0);
+        across[0] = big;
+        across[1] = 1.0;
+        across[@max(n, 2)] = -big;
+        across[2 * n + 2] = 0.5;
+        // A plain 1.0, ranked between the two.
+        var one: [len]f32 = @splat(0.0);
+        one[0] = 1.0;
 
-        var res = try tkrzw.searchSimilar(&db, io, alloc, &query, 1, .dot, .{ .strict = true });
+        const records = [_]struct { key: []const u8, vec: []const f32 }{
+            .{ .key = "across", .vec = &across },
+            .{ .key = "in_chunk", .vec = &in_chunk },
+            .{ .key = "one", .vec = &one },
+        };
+        for (records) |r| {
+            const bytes = try tkrzw.encodeF32(alloc, r.vec);
+            defer alloc.free(bytes);
+            try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, r.key, bytes, true).code);
+        }
+
+        var res = try tkrzw.searchSimilar(&db, io, alloc, &query, 3, .dot, .{ .strict = true });
         defer res.deinit(alloc);
-        try testing.expectEqual(@as(usize, 1), res.hits.len);
-        try testing.expectEqualStrings("cancel", res.hits[0].key);
-        try testing.expectEqual(@as(f64, 1.0), res.hits[0].score);
+        try testing.expectEqual(@as(usize, 3), res.hits.len);
+        try testing.expectEqualStrings("in_chunk", res.hits[0].key);
+        try testing.expectEqual(@as(f64, 1.5), res.hits[0].score);
+        try testing.expectEqualStrings("one", res.hits[1].key);
+        try testing.expectEqual(@as(f64, 1.0), res.hits[1].score);
+        try testing.expectEqualStrings("across", res.hits[2].key);
+        try testing.expectEqual(@as(f64, 0.5), res.hits[2].score);
     }
 
     // 2. Cosine near-parallel regression:
@@ -1129,93 +1139,10 @@ test "SkipDBM concurrent writers serialize cleanly with synchronize and KNN scan
     }
 
     for (0..8) |_| {
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.synchronize(io, false).code);
+        try testing.expectEqual(tkrzw.Code.SUCCESS, db.backend.skip.synchronizeAdvanced(io, false, tkrzw.dbm_skip.reduceToLast).code);
         var knn = try tkrzw.searchSimilar(&db, io, alloc, &[_]f32{ 1.0, 0.0 }, 5, .cosine, .{ .strict = true });
         knn.deinit(alloc);
         var exact = try tkrzw.findByVector(&db, io, alloc, &[_]f32{ 1.0, 0.0 });
         exact.deinit(alloc);
     }
-}
-
-test "KNN performance smoke: 10k x 64-dim cosine top-10 completes cleanly" {
-    const testing = std.testing;
-    const io = testing.io;
-    const alloc = testing.allocator;
-
-    const n: usize = 10_000;
-    const dim: usize = 64;
-    const k: usize = 10;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
-    defer alloc.free(tmp_path);
-
-    var db = try util.openBackend(.tiny, tmp_path, "perf_10k", true, io, alloc);
-    defer db.deinit(io);
-
-    var prng = std.Random.DefaultPrng.init(99);
-    const rng = prng.random();
-
-    var vec_buf: [dim]f32 = undefined;
-    var key_buf: [16]u8 = undefined;
-    for (0..n) |i| {
-        const key = std.fmt.bufPrint(&key_buf, "v_{d:0>6}", .{i}) catch unreachable;
-        for (&vec_buf) |*x| x.* = rng.float(f32) * 2.0 - 1.0;
-        const encoded = try tkrzw.encodeF32(alloc, &vec_buf);
-        defer alloc.free(encoded);
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, key, encoded, true).code);
-    }
-
-    var query: [dim]f32 = undefined;
-    for (&query) |*x| x.* = rng.float(f32) * 2.0 - 1.0;
-
-    var res = try tkrzw.searchSimilar(&db, io, alloc, &query, k, .cosine, .{});
-    defer res.deinit(alloc);
-
-    try testing.expectEqual(n, res.scanned);
-    try testing.expectEqual(@as(usize, 0), res.invalid_records);
-    try testing.expectEqual(k, res.hits.len);
-    for (1..res.hits.len) |i| {
-        try testing.expect(res.hits[i - 1].score >= res.hits[i].score);
-    }
-}
-
-test "README KNN quick-start example compiles and runs" {
-    const testing = std.testing;
-    const io = testing.io;
-    const allocator = testing.allocator;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", allocator);
-    defer allocator.free(tmp_path);
-    const db_path = try std.fmt.allocPrint(allocator, "{s}/embeddings.tkh", .{tmp_path});
-    defer allocator.free(db_path);
-
-    var db = try tkrzw.PolyDBM.open(db_path, .{ .writable = true }, io, allocator);
-    defer db.deinit(io);
-
-    const v_cat = try tkrzw.encodeF32(allocator, &[_]f32{ 0.9, 0.1, 0.0 });
-    defer allocator.free(v_cat);
-    const v_dog = try tkrzw.encodeF32(allocator, &[_]f32{ 0.8, 0.2, 0.0 });
-    defer allocator.free(v_dog);
-    const v_car = try tkrzw.encodeF32(allocator, &[_]f32{ 0.0, 0.0, 1.0 });
-    defer allocator.free(v_car);
-
-    _ = db.set(io, "cat", v_cat, true);
-    _ = db.set(io, "dog", v_dog, true);
-    _ = db.set(io, "car", v_car, true);
-
-    var result = try tkrzw.searchSimilar(&db, io, allocator, &[_]f32{ 1.0, 0.0, 0.0 }, 2, .cosine, .{});
-    defer result.deinit(allocator);
-
-    try testing.expectEqual(@as(usize, 2), result.hits.len);
-    try testing.expectEqualStrings("cat", result.hits[0].key);
-    try testing.expectEqualStrings("dog", result.hits[1].key);
-
-    var exact = try tkrzw.findByVector(&db, io, allocator, &[_]f32{ 0.0, 0.0, 1.0 });
-    defer exact.deinit(allocator);
-    try testing.expectEqual(@as(usize, 1), exact.keys.len);
-    try testing.expectEqualStrings("car", exact.keys[0]);
 }

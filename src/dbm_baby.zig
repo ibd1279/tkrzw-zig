@@ -92,6 +92,42 @@ const ReorgEntry = struct {
     key: []u8, // owned copy
 };
 
+/// Leaves waiting to be divided or merged. Guarded by its own spin lock: a
+/// writer appends under the shared database lock, so several threads can
+/// append at once, and processImpl reads the count before taking any lock.
+const ReorgQueue = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    nodes: std.ArrayListUnmanaged(ReorgEntry) = .empty,
+
+    fn lock(self: *ReorgQueue) void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+    fn unlock(self: *ReorgQueue) void {
+        self.mutex.unlock();
+    }
+    fn append(self: *ReorgQueue, allocator: std.mem.Allocator, entry: ReorgEntry) !void {
+        self.lock();
+        defer self.unlock();
+        try self.nodes.append(allocator, entry);
+    }
+    fn count(self: *ReorgQueue) usize {
+        self.lock();
+        defer self.unlock();
+        return self.nodes.items.len;
+    }
+    /// Removes and returns the oldest entry. The caller owns entry.key.
+    fn removeFirst(self: *ReorgQueue) ?ReorgEntry {
+        self.lock();
+        defer self.unlock();
+        if (self.nodes.items.len == 0) return null;
+        return self.nodes.orderedRemove(0);
+    }
+    fn deinit(self: *ReorgQueue, allocator: std.mem.Allocator) void {
+        for (self.nodes.items) |entry| allocator.free(entry.key);
+        self.nodes.deinit(allocator);
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Leaf status returned by processImplOnLeaf
 // ---------------------------------------------------------------------------
@@ -245,6 +281,8 @@ pub const ProcessorIncrement = struct {
     current_out: ?*i64,
     initial: i64,
     allocator: std.mem.Allocator,
+    result_buf: [8]u8 = @splat(0),
+    result_slice: []const u8 = &[_]u8{},
 
     pub fn processFull(self: *ProcessorIncrement, key: []const u8, value: []const u8) RecordAction {
         _ = key;
@@ -254,10 +292,12 @@ pub const ProcessorIncrement = struct {
             return .noop;
         }
         const new_val = current +% self.delta;
-        var buf: [8]u8 = undefined;
-        const enc_key = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &buf);
+        // The encoded value is returned as a slice, so it must outlive this
+        // call: the buffer lives in the processor, as in HashDBM.
+        const enc = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &self.result_buf);
+        self.result_slice = enc;
         if (self.current_out) |c| c.* = new_val;
-        return RecordAction{ .set = enc_key };
+        return RecordAction{ .set = self.result_slice };
     }
 
     pub fn processEmpty(self: *ProcessorIncrement, key: []const u8) RecordAction {
@@ -267,10 +307,12 @@ pub const ProcessorIncrement = struct {
             return .noop;
         }
         const new_val = self.initial +% self.delta;
-        var buf: [8]u8 = undefined;
-        const enc_key = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &buf);
+        // The encoded value is returned as a slice, so it must outlive this
+        // call: the buffer lives in the processor, as in HashDBM.
+        const enc = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &self.result_buf);
+        self.result_slice = enc;
         if (self.current_out) |c| c.* = new_val;
-        return RecordAction{ .set = enc_key };
+        return RecordAction{ .set = self.result_slice };
     }
 };
 
@@ -364,7 +406,7 @@ const BabyDBMImpl = struct {
     root: NodePtr,
     first_node: *BabyLeafNode,
     last_node: *BabyLeafNode,
-    reorg_nodes: std.ArrayListUnmanaged(ReorgEntry),
+    reorg_nodes: ReorgQueue,
     iterators: std.ArrayListUnmanaged(*BabyDBMIteratorImpl),
     mutex: std.Io.RwLock = .init,
     key_comparator: KeyComparator,
@@ -401,7 +443,7 @@ const BabyDBMImpl = struct {
             .root = .{ .leaf = root_leaf },
             .first_node = root_leaf,
             .last_node = root_leaf,
-            .reorg_nodes = .empty,
+            .reorg_nodes = .{},
             .iterators = .empty,
             .mutex = .init,
             .key_comparator = key_comparator,
@@ -475,9 +517,6 @@ const BabyDBMImpl = struct {
         self.releaseAllNodes();
 
         // Free reorg queue entries.
-        for (self.reorg_nodes.items) |entry| {
-            self.allocator.free(entry.key);
-        }
         self.reorg_nodes.deinit(self.allocator);
 
         // Free file path.
@@ -1006,6 +1045,8 @@ const BabyDBMImpl = struct {
                     // Promote heir as new root.
                     self.root = inner_node.heir;
                     self.tree_level -= 1;
+                    // The empty list still owns its buffer.
+                    inner_node.links.deinit(self.allocator);
                     self.allocator.destroy(inner_node);
                 }
                 break;
@@ -1120,8 +1161,7 @@ const BabyDBMImpl = struct {
         var done_nodes: std.ArrayListUnmanaged(*BabyLeafNode) = .empty;
         defer done_nodes.deinit(self.allocator);
 
-        while (self.reorg_nodes.items.len > 0) {
-            const entry = self.reorg_nodes.orderedRemove(0);
+        while (self.reorg_nodes.removeFirst()) |entry| {
             defer self.allocator.free(entry.key);
 
             // Skip if we've already processed this leaf.
@@ -1163,7 +1203,7 @@ const BabyDBMImpl = struct {
         // If writable and reorg queue not empty, reorganize under exclusive global lock first.
         // The exclusive lock prevents concurrent readers from observing torn tree structure
         // while reorganizeTree mutates root/first_node/last_node/leaf chain pointers.
-        if (writable and self.reorg_nodes.items.len > 0) {
+        if (writable and self.reorg_nodes.count() > 0) {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
             try self.reorganizeTree();
@@ -1249,7 +1289,7 @@ const BabyDBMImpl = struct {
     pub fn append(self: *BabyDBMImpl, io: std.Io, key: []const u8, value: []const u8, delim: []const u8) Status {
 
         // Drain reorg queue under exclusive global lock before taking the shared lock.
-        if (self.reorg_nodes.items.len > 0) {
+        if (self.reorg_nodes.count() > 0) {
             self.mutex.lockUncancelable(io);
             {
                 defer self.mutex.unlock(io);
@@ -1399,7 +1439,7 @@ const BabyDBMImpl = struct {
         }
 
         // Drain reorg queue under exclusive global lock before taking the shared lock (R-20).
-        if (self.reorg_nodes.items.len > 0) {
+        if (self.reorg_nodes.count() > 0) {
             self.mutex.lockUncancelable(io);
             {
                 defer self.mutex.unlock(io);
@@ -1921,7 +1961,7 @@ const BabyDBMImpl = struct {
         }
 
         // Process any reorg entries from import.
-        if (self.reorg_nodes.items.len > 0) {
+        if (self.reorg_nodes.count() > 0) {
             try self.reorganizeTree();
         }
 
@@ -2046,6 +2086,26 @@ const BabyDBMIteratorImpl = struct {
 // ---------------------------------------------------------------------------
 
 /// Initialize a new iterator for the given DBM.
+/// Test hooks, null outside tests. Iterator moves call leaf_read_hook with
+/// each leaf right before they read its records; iterGet calls
+/// get_locked_hook once it holds the database lock, before it reads the
+/// iterator's position. Tests use them to check which locks are held there
+/// and to change the tree at that point.
+var leaf_read_hook: ?*const fn (dbm: *BabyDBMImpl, leaf: *BabyLeafNode) void = null;
+var get_locked_hook: ?*const fn (it: *BabyDBMIteratorImpl) void = null;
+
+fn beforeLeafRead(dbm: *BabyDBMImpl, leaf: *BabyLeafNode) void {
+    if (@import("builtin").is_test) {
+        if (leaf_read_hook) |hook| hook(dbm, leaf);
+    }
+}
+
+fn afterGetLocked(it: *BabyDBMIteratorImpl) void {
+    if (@import("builtin").is_test) {
+        if (get_locked_hook) |hook| hook(it);
+    }
+}
+
 fn iterInit(dbm: *BabyDBMImpl, io: std.Io, allocator: std.mem.Allocator) !*BabyDBMIteratorImpl {
     const self = try allocator.create(BabyDBMIteratorImpl);
     errdefer allocator.destroy(self);
@@ -2061,9 +2121,10 @@ fn iterInit(dbm: *BabyDBMImpl, io: std.Io, allocator: std.mem.Allocator) !*BabyD
 
     // Register this iterator with the DBM.
     // Pre-open (in-memory): single-threaded, no lock needed.
-    const locked = dbm.open;
-    if (locked) dbm.mutex.lockUncancelable(io);
-    defer if (locked) dbm.mutex.unlock(io);
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
+    dbm.mutex.lockUncancelable(io);
+    defer dbm.mutex.unlock(io);
     try dbm.iterators.append(allocator, self);
 
     return self;
@@ -2072,9 +2133,10 @@ fn iterInit(dbm: *BabyDBMImpl, io: std.Io, allocator: std.mem.Allocator) !*BabyD
 /// Deinitialize an iterator, removing it from the DBM's iterator list.
 fn iterDeinit(self: *BabyDBMIteratorImpl, io: std.Io) void {
     if (self.dbm) |dbm| {
-        const locked = dbm.open;
-        if (locked) dbm.mutex.lockUncancelable(io);
-        defer if (locked) dbm.mutex.unlock(io);
+        // Locks are taken whether or not the database is opened: an unopened
+        // BabyDBM can be shared by threads too, and processImpl always locks.
+        dbm.mutex.lockUncancelable(io);
+        defer dbm.mutex.unlock(io);
 
         // Find and remove this iterator from the list.
         for (dbm.iterators.items, 0..) |iter, idx| {
@@ -2136,16 +2198,18 @@ fn iterFirst(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     if (self.dbm == null) return Status.init(.NOT_FOUND_ERROR);
 
     const dbm = self.dbm.?;
-    const locked = dbm.open;
-    if (locked) dbm.mutex.lockSharedUncancelable(io);
-    defer if (locked) dbm.mutex.unlockShared(io);
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
+    dbm.mutex.lockSharedUncancelable(io);
+    defer dbm.mutex.unlockShared(io);
 
     clearPosition(self);
 
     var leaf: ?*BabyLeafNode = dbm.first_node;
     while (leaf != null) {
-        if (locked) leaf.?.mutex.lockSharedUncancelable(io);
-        defer if (locked) leaf.?.mutex.unlockShared(io);
+        leaf.?.mutex.lockSharedUncancelable(io);
+        defer leaf.?.mutex.unlockShared(io);
+        beforeLeafRead(dbm, leaf.?);
 
         if (leaf.?.records.items.len > 0) {
             setPositionWithKey(self, leaf.?, leaf.?.records.items[0].key) catch {
@@ -2165,16 +2229,18 @@ fn iterLast(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     if (self.dbm == null) return Status.init(.NOT_FOUND_ERROR);
 
     const dbm = self.dbm.?;
-    const locked = dbm.open;
-    if (locked) dbm.mutex.lockSharedUncancelable(io);
-    defer if (locked) dbm.mutex.unlockShared(io);
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
+    dbm.mutex.lockSharedUncancelable(io);
+    defer dbm.mutex.unlockShared(io);
 
     clearPosition(self);
 
     var leaf: ?*BabyLeafNode = dbm.last_node;
     while (leaf != null) {
-        if (locked) leaf.?.mutex.lockSharedUncancelable(io);
-        defer if (locked) leaf.?.mutex.unlockShared(io);
+        leaf.?.mutex.lockSharedUncancelable(io);
+        defer leaf.?.mutex.unlockShared(io);
+        beforeLeafRead(dbm, leaf.?);
 
         if (leaf.?.records.items.len > 0) {
             setPositionWithKey(self, leaf.?, leaf.?.records.items[leaf.?.records.items.len - 1].key) catch {
@@ -2194,16 +2260,18 @@ fn iterJump(self: *BabyDBMIteratorImpl, io: std.Io, key: []const u8) Status {
     if (self.dbm == null) return Status.init(.NOT_FOUND_ERROR);
 
     const dbm = self.dbm.?;
-    const locked = dbm.open;
-    if (locked) dbm.mutex.lockSharedUncancelable(io);
-    defer if (locked) dbm.mutex.unlockShared(io);
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
+    dbm.mutex.lockSharedUncancelable(io);
+    defer dbm.mutex.unlockShared(io);
 
     clearPosition(self);
 
     // Search tree to find the leaf that would contain the key.
     const leaf = dbm.searchTree(key);
-    if (locked) leaf.mutex.lockSharedUncancelable(io);
-    defer if (locked) leaf.mutex.unlockShared(io);
+    leaf.mutex.lockSharedUncancelable(io);
+    defer leaf.mutex.unlockShared(io);
+    beforeLeafRead(dbm, leaf);
 
     // Binary search for the key in the leaf.
     const idx = dbm.lowerBoundInLeaf(leaf.records.items, key);
@@ -2229,8 +2297,9 @@ fn iterJump(self: *BabyDBMIteratorImpl, io: std.Io, key: []const u8) Status {
     // Try to move to next leaf and find the first record there.
     var next_leaf = leaf.next;
     while (next_leaf != null) {
-        if (locked) next_leaf.?.mutex.lockSharedUncancelable(io);
-        defer if (locked) next_leaf.?.mutex.unlockShared(io);
+        next_leaf.?.mutex.lockSharedUncancelable(io);
+        defer next_leaf.?.mutex.unlockShared(io);
+        beforeLeafRead(dbm, next_leaf.?);
 
         if (next_leaf.?.records.items.len > 0) {
             setPositionWithKey(self, next_leaf.?, next_leaf.?.records.items[0].key) catch {
@@ -2242,7 +2311,8 @@ fn iterJump(self: *BabyDBMIteratorImpl, io: std.Io, key: []const u8) Status {
         next_leaf = next_leaf.?.next;
     }
 
-    return Status.init(.NOT_FOUND_ERROR);
+    // Past the last record: clear position and return SUCCESS, matching upstream C++ (#20).
+    return Status.init(.SUCCESS);
 }
 
 /// Position iterator at the largest key < key (or <= key if inclusive).
@@ -2252,7 +2322,7 @@ fn iterJumpLower(self: *BabyDBMIteratorImpl, io: std.Io, key: []const u8, inclus
     var status = iterJump(self, io, key);
 
     // If jump found nothing (empty DB or all keys < search key), try positioning at last.
-    if (status.code == .NOT_FOUND_ERROR) {
+    if (status.code == .NOT_FOUND_ERROR or (status.isOk() and self.leaf_node == null)) {
         // iterLast returns NOT_FOUND_ERROR only when DB is empty.
         // Either way, return SUCCESS (R-17, C++ cc:1183-1186).
         _ = iterLast(self, io);
@@ -2326,10 +2396,11 @@ fn iterNext(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     }
 
     const dbm = self.dbm.?;
-    const locked = dbm.open;
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
     const current_key = getCurrentKey(self).?;
-    if (locked) dbm.mutex.lockSharedUncancelable(io);
-    defer if (locked) dbm.mutex.unlockShared(io);
+    dbm.mutex.lockSharedUncancelable(io);
+    defer dbm.mutex.unlockShared(io);
 
     // If leaf_node is null, search for it using the current key.
     if (self.leaf_node == null) {
@@ -2342,8 +2413,9 @@ fn iterNext(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     // lowerBoundInLeaf returns the first idx where records[idx].key >= current_key.
     // If records[idx].key == current_key (exact match), advance idx by 1 to get upper_bound.
     {
-        if (locked) leaf.mutex.lockSharedUncancelable(io);
-        defer if (locked) leaf.mutex.unlockShared(io);
+        leaf.mutex.lockSharedUncancelable(io);
+        defer leaf.mutex.unlockShared(io);
+        beforeLeafRead(dbm, leaf);
 
         var idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
         // Advance past exact match (implements upper_bound).
@@ -2365,8 +2437,9 @@ fn iterNext(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     var next_leaf = leaf.next;
     while (next_leaf != null) {
         var current_next = next_leaf.?;
-        if (locked) current_next.mutex.lockSharedUncancelable(io);
-        defer if (locked) current_next.mutex.unlockShared(io);
+        current_next.mutex.lockSharedUncancelable(io);
+        defer current_next.mutex.unlockShared(io);
+        beforeLeafRead(dbm, current_next);
 
         if (current_next.records.items.len > 0) {
             setPositionWithKey(self, current_next, current_next.records.items[0].key) catch {
@@ -2394,10 +2467,11 @@ fn iterPrevious(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     }
 
     const dbm = self.dbm.?;
-    const locked = dbm.open;
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
     const current_key = getCurrentKey(self).?;
-    if (locked) dbm.mutex.lockSharedUncancelable(io);
-    defer if (locked) dbm.mutex.unlockShared(io);
+    dbm.mutex.lockSharedUncancelable(io);
+    defer dbm.mutex.unlockShared(io);
 
     // If leaf_node is null, search for it using the current key.
     if (self.leaf_node == null) {
@@ -2409,8 +2483,9 @@ fn iterPrevious(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     // lower_bound: first idx where records[idx].key >= current_key.
     // records[idx-1] is the predecessor whether or not current_key exists.
     {
-        if (locked) leaf.mutex.lockSharedUncancelable(io);
-        defer if (locked) leaf.mutex.unlockShared(io);
+        leaf.mutex.lockSharedUncancelable(io);
+        defer leaf.mutex.unlockShared(io);
+        beforeLeafRead(dbm, leaf);
 
         const idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
 
@@ -2426,8 +2501,9 @@ fn iterPrevious(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     var prev_leaf = leaf.prev;
     while (prev_leaf != null) {
         var current_prev = prev_leaf.?;
-        if (locked) current_prev.mutex.lockSharedUncancelable(io);
-        defer if (locked) current_prev.mutex.unlockShared(io);
+        current_prev.mutex.lockSharedUncancelable(io);
+        defer current_prev.mutex.unlockShared(io);
+        beforeLeafRead(dbm, current_prev);
 
         if (current_prev.records.items.len > 0) {
             setPositionWithKey(self, current_prev, current_prev.records.items[current_prev.records.items.len - 1].key) catch {
@@ -2452,43 +2528,66 @@ fn iterGet(
     key_out: ?*std.ArrayList(u8),
     value_out: ?*std.ArrayList(u8),
 ) Status {
+    const dbm = self.dbm orelse return Status.init(.NOT_FOUND_ERROR);
+    // Locks are taken whether or not the database is opened: an unopened
+    // BabyDBM can be shared by threads too, and processImpl always locks.
+    // The database lock comes first: a reorganisation moves the iterator to
+    // another leaf under it, so leaf_node is only read once it is held.
+    dbm.mutex.lockSharedUncancelable(io);
+    defer dbm.mutex.unlockShared(io);
+    afterGetLocked(self);
     if (self.leaf_node == null or !self.positioned) {
         return Status.init(.NOT_FOUND_ERROR);
     }
-
-    const dbm = self.dbm.?;
-    const locked = dbm.open;
     const current_key = getCurrentKey(self).?;
-    var leaf = self.leaf_node.?;
+    const leaf = self.leaf_node.?;
+    var next_leaf: @TypeOf(leaf.next) = null;
+    {
+        leaf.mutex.lockSharedUncancelable(io);
+        defer leaf.mutex.unlockShared(io);
 
-    if (locked) leaf.mutex.lockSharedUncancelable(io);
-    defer if (locked) leaf.mutex.unlockShared(io);
-
-    // Binary search for the current key in the leaf.
-    const idx = self.dbm.?.lowerBoundInLeaf(leaf.records.items, current_key);
-
-    // Verify we found the exact key.
-    if (idx >= leaf.records.items.len or !std.mem.eql(u8, leaf.records.items[idx].key, current_key)) {
-        return Status.init(.NOT_FOUND_ERROR);
+        // Binary search for the lower bound of current_key in the leaf (matching upstream
+        // SyncPosition: if the key at the cursor was removed, Get returns the next key >= it).
+        const found_idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
+        if (found_idx < leaf.records.items.len) {
+            const rec = leaf.records.items[found_idx];
+            if (!std.mem.eql(u8, rec.key, current_key)) {
+                setPositionWithKey(self, leaf, rec.key) catch return Status.init(.SYSTEM_ERROR);
+            }
+            if (key_out) |ko| {
+                ko.clearRetainingCapacity();
+                ko.appendSlice(allocator, rec.key) catch return Status.init(.SYSTEM_ERROR);
+            }
+            if (value_out) |vo| {
+                vo.clearRetainingCapacity();
+                vo.appendSlice(allocator, rec.value) catch return Status.init(.SYSTEM_ERROR);
+            }
+            return Status.init(.SUCCESS);
+        }
+        next_leaf = leaf.next;
     }
-
-    // Copy key if requested.
-    if (key_out) |ko| {
-        ko.clearRetainingCapacity();
-        ko.appendSlice(allocator, current_key) catch {
-            return Status.init(.SYSTEM_ERROR);
-        };
+    // Current key was removed and nothing >= it remains in this leaf; advance to next non-empty leaf
+    // AFTER releasing leaf.mutex so we never hold two leaf locks at once (no AB-BA deadlock vs processMulti).
+    while (next_leaf) |nl| {
+        nl.mutex.lockSharedUncancelable(io);
+        defer nl.mutex.unlockShared(io);
+        if (nl.records.items.len > 0) {
+            const rec = nl.records.items[0];
+            setPositionWithKey(self, nl, rec.key) catch return Status.init(.SYSTEM_ERROR);
+            if (key_out) |ko| {
+                ko.clearRetainingCapacity();
+                ko.appendSlice(allocator, rec.key) catch return Status.init(.SYSTEM_ERROR);
+            }
+            if (value_out) |vo| {
+                vo.clearRetainingCapacity();
+                vo.appendSlice(allocator, rec.value) catch return Status.init(.SYSTEM_ERROR);
+            }
+            return Status.init(.SUCCESS);
+        }
+        next_leaf = nl.next;
     }
-
-    // Copy value if requested.
-    if (value_out) |vo| {
-        vo.clearRetainingCapacity();
-        vo.appendSlice(allocator, leaf.records.items[idx].value) catch {
-            return Status.init(.SYSTEM_ERROR);
-        };
-    }
-
-    return Status.init(.SUCCESS);
+    clearPosition(self);
+    return Status.init(.NOT_FOUND_ERROR);
 }
 
 /// Process the current record with a generic processor.
@@ -2499,108 +2598,93 @@ fn iterProcess(
     proc: *P,
     writable: bool,
 ) Status {
-    if (self.leaf_node == null or !self.positioned) {
-        return Status.init(.NOT_FOUND_ERROR);
-    }
-
-    const dbm = self.dbm.?;
-    const locked = dbm.open;
-    const current_key = getCurrentKey(self).?;
+    const dbm = self.dbm orelse return Status.init(.NOT_FOUND_ERROR);
 
     // If writable and reorg queue is not empty, drain it first.
     if (writable) {
-        if (locked) dbm.mutex.lockUncancelable(io);
-        defer if (locked) dbm.mutex.unlock(io);
+        dbm.mutex.lockUncancelable(io);
+        defer dbm.mutex.unlock(io);
 
-        if (dbm.reorg_nodes.items.len > 0) {
+        if (dbm.reorg_nodes.count() > 0) {
             // Drain the reorg queue under exclusive lock.
             _ = dbm.reorganizeTree() catch {};
         }
     }
 
-    // Now acquire shared lock for the actual process.
-    if (locked) dbm.mutex.lockSharedUncancelable(io);
-    defer if (locked) dbm.mutex.unlockShared(io);
+    // Acquire shared database lock before reading leaf_node or key (clear/reorg mutate under exclusive lock).
+    dbm.mutex.lockSharedUncancelable(io);
+    defer dbm.mutex.unlockShared(io);
 
+    if (self.leaf_node == null or !self.positioned) {
+        return Status.init(.NOT_FOUND_ERROR);
+    }
+    const current_key = getCurrentKey(self) orelse return Status.init(.NOT_FOUND_ERROR);
     var leaf = self.leaf_node.?;
 
+    // Resolve lower_bound of current_key in leaf (or next non-empty leaf if current_key was removed),
+    // matching upstream BabyDBMIteratorImpl::SyncPosition (#20).
     if (writable) {
-        if (locked) leaf.mutex.lockUncancelable(io);
-        defer if (locked) leaf.mutex.unlock(io);
-
-        // Search for the current key.
-        const idx = self.dbm.?.lowerBoundInLeaf(leaf.records.items, current_key);
-        if (idx >= leaf.records.items.len or !std.mem.eql(u8, leaf.records.items[idx].key, current_key)) {
-            return Status.init(.NOT_FOUND_ERROR);
+        while (true) {
+            leaf.mutex.lockUncancelable(io);
+            const idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
+            if (idx < leaf.records.items.len) {
+                const target_key = leaf.records.items[idx].key;
+                if (leaf != self.leaf_node.? or !std.mem.eql(u8, target_key, current_key)) {
+                    setPositionWithKey(self, leaf, target_key) catch {
+                        leaf.mutex.unlock(io);
+                        return Status.init(.SYSTEM_ERROR);
+                    };
+                }
+                const key_copy = dbm.allocator.dupe(u8, target_key) catch {
+                    leaf.mutex.unlock(io);
+                    return Status.init(.SYSTEM_ERROR);
+                };
+                defer dbm.allocator.free(key_copy);
+                const res = dbm.processImplOnLeaf(P, proc, leaf, key_copy, true);
+                leaf.mutex.unlock(io);
+                _ = res catch return Status.init(.SYSTEM_ERROR);
+                return Status.init(.SUCCESS);
+            }
+            const next_leaf = leaf.next;
+            leaf.mutex.unlock(io);
+            if (next_leaf) |nl| {
+                leaf = nl;
+            } else {
+                clearPosition(self);
+                return Status.init(.NOT_FOUND_ERROR);
+            }
         }
-
-        // Call the dbm's processImpl to handle the modification.
-        _ = self.dbm.?.processImplOnLeaf(P, proc, leaf, current_key, true) catch {
-            return Status.init(.SYSTEM_ERROR);
-        };
-
-        return Status.init(.SUCCESS);
     } else {
-        if (locked) leaf.mutex.lockSharedUncancelable(io);
-        defer if (locked) leaf.mutex.unlockShared(io);
-
-        // Search for the current key.
-        const idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
-        if (idx >= leaf.records.items.len or !std.mem.eql(u8, leaf.records.items[idx].key, current_key)) {
-            return Status.init(.NOT_FOUND_ERROR);
+        while (true) {
+            leaf.mutex.lockSharedUncancelable(io);
+            const idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
+            if (idx < leaf.records.items.len) {
+                const rec = leaf.records.items[idx];
+                if (leaf != self.leaf_node.? or !std.mem.eql(u8, rec.key, current_key)) {
+                    setPositionWithKey(self, leaf, rec.key) catch {
+                        leaf.mutex.unlockShared(io);
+                        return Status.init(.SYSTEM_ERROR);
+                    };
+                }
+                _ = proc.processFull(rec.key, rec.value);
+                leaf.mutex.unlockShared(io);
+                return Status.init(.SUCCESS);
+            }
+            const next_leaf = leaf.next;
+            leaf.mutex.unlockShared(io);
+            if (next_leaf) |nl| {
+                leaf = nl;
+            } else {
+                clearPosition(self);
+                return Status.init(.NOT_FOUND_ERROR);
+            }
         }
-
-        // Call processFull directly on the found record.
-        _ = proc.processFull(current_key, leaf.records.items[idx].value);
-
-        return Status.init(.SUCCESS);
     }
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-test "BabyRecord alloc and free" {
-    const alloc = std.testing.allocator;
-    const rec = try createBabyRecord(alloc, "testkey", "testvalue");
-    defer freeBabyRecord(alloc, rec);
-
-    try std.testing.expectEqualStrings("testkey", rec.key);
-    try std.testing.expectEqualStrings("testvalue", rec.value);
-}
-
-test "BabyLink alloc and free" {
-    const alloc = std.testing.allocator;
-    const dummy_leaf = try alloc.create(BabyLeafNode);
-    defer alloc.destroy(dummy_leaf);
-    dummy_leaf.* = .{ .prev = null, .next = null };
-
-    const link = try createBabyLink(alloc, "separator", .{ .leaf = dummy_leaf });
-    defer freeBabyLink(alloc, link);
-
-    try std.testing.expectEqualStrings("separator", link.key);
-    try std.testing.expect(link.child == .leaf);
-}
-
-test "BabyDBMImpl init and deinit" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    // Verify initial state.
-    try std.testing.expectEqual(@as(i32, 1), impl.tree_level);
-    try std.testing.expectEqual(@as(i64, 0), impl.num_records.load(.monotonic));
-    try std.testing.expect(impl.root == .leaf);
-    try std.testing.expect(impl.first_node == impl.last_node);
-}
-
-test "KeyComparator lexicographic ordering" {
-    try std.testing.expect(lexicalKeyComparator("a", "b") == .lt);
-    try std.testing.expect(lexicalKeyComparator("b", "a") == .gt);
-    try std.testing.expect(lexicalKeyComparator("x", "x") == .eq);
-}
 
 test "lowerBoundInLeaf: simple binary search in leaf" {
     const alloc = std.testing.allocator;
@@ -2629,40 +2713,7 @@ test "lowerBoundInLeaf: simple binary search in leaf" {
     try std.testing.expectEqual(@as(usize, 3), impl.lowerBoundInLeaf(records.items, "zebra"));
 }
 
-test "searchTree: single leaf returns root" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    // Root is a leaf; searchTree should return it.
-    const found_leaf = impl.searchTree("anything");
-    try std.testing.expect(found_leaf == impl.root.leaf);
-}
-
-test "processImplOnLeaf: set and get single record" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    const key = "testkey";
-    const value = "testvalue";
-
-    // Set the key.
-    const set_status = impl.set(alloc, std.testing.io, key, value, true, null);
-    try std.testing.expectEqual(Code.SUCCESS, set_status.code);
-    try std.testing.expectEqual(@as(i64, 1), impl.num_records.load(.monotonic));
-
-    // Get the key.
-    var retrieved: std.ArrayList(u8) = .empty;
-    defer retrieved.deinit(alloc);
-    const get_status = impl.get(alloc, std.testing.io, key, &retrieved);
-    try std.testing.expectEqual(Code.SUCCESS, get_status.code);
-    try std.testing.expectEqualStrings(value, retrieved.items);
-}
-
-test "processImplOnLeaf: get non-existent key returns NOT_FOUND_ERROR" {
+test "BabyDBMImpl: get of a missing key returns NOT_FOUND_ERROR" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
     const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
@@ -2674,7 +2725,7 @@ test "processImplOnLeaf: get non-existent key returns NOT_FOUND_ERROR" {
     try std.testing.expectEqual(Code.NOT_FOUND_ERROR, status.code);
 }
 
-test "processImplOnLeaf: set with overwrite=false on existing key returns DUPLICATION_ERROR" {
+test "BabyDBMImpl: set with overwrite=false on an existing key returns DUPLICATION_ERROR" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
     const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
@@ -2700,7 +2751,7 @@ test "processImplOnLeaf: set with overwrite=false on existing key returns DUPLIC
     try std.testing.expectEqualStrings(value1, retrieved.items);
 }
 
-test "processImplOnLeaf: remove key" {
+test "BabyDBMImpl: remove deletes the record" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
     const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
@@ -2726,7 +2777,7 @@ test "processImplOnLeaf: remove key" {
     try std.testing.expectEqual(Code.NOT_FOUND_ERROR, get_status.code);
 }
 
-test "processImplOnLeaf: remove on non-existent key returns NOT_FOUND_ERROR" {
+test "BabyDBMImpl: remove of a missing key returns NOT_FOUND_ERROR" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
     const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
@@ -2736,7 +2787,7 @@ test "processImplOnLeaf: remove on non-existent key returns NOT_FOUND_ERROR" {
     try std.testing.expectEqual(Code.NOT_FOUND_ERROR, status.code);
 }
 
-test "processImplOnLeaf: set/get round-trip with 10 records" {
+test "BabyDBMImpl: set/get round-trip with 10 records" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
     const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
@@ -2765,371 +2816,123 @@ test "processImplOnLeaf: set/get round-trip with 10 records" {
     }
 }
 
-// Iterator tests
-test "iterFirst: position at first key" {
+test "BabyDBMImpl: next moves past the iterator's record after it is removed" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
     const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
     defer impl.deinit(std.testing.io);
 
-    // Insert keys: key1, key2, key3
-    const status1 = impl.set(alloc, std.testing.io, "key1", "value1", true, null);
-    try std.testing.expectEqual(Code.SUCCESS, status1.code);
-    const status2 = impl.set(alloc, std.testing.io, "key2", "value2", true, null);
-    try std.testing.expectEqual(Code.SUCCESS, status2.code);
-    const status3 = impl.set(alloc, std.testing.io, "key3", "value3", true, null);
-    try std.testing.expectEqual(Code.SUCCESS, status3.code);
-
-    // Create and position iterator at first.
-    const iter = try iterInit(impl, std.testing.io, alloc);
-    defer iterDeinit(iter, std.testing.io);
-
-    const iter_status = iterFirst(iter, std.testing.io);
-    try std.testing.expectEqual(Code.SUCCESS, iter_status.code);
-    try std.testing.expect(iter.leaf_node != null);
-    try std.testing.expectEqual(@as(usize, 4), iter.key_size); // "key1" has 4 chars
-    try std.testing.expectEqualStrings("key1", getCurrentKey(iter).?);
-}
-
-test "iterLast: position at last key" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    // Insert keys: key1, key2, key3
-    _ = impl.set(alloc, std.testing.io, "key1", "value1", true, null);
-    _ = impl.set(alloc, std.testing.io, "key2", "value2", true, null);
-    _ = impl.set(alloc, std.testing.io, "key3", "value3", true, null);
-
-    // Create and position iterator at last.
-    const iter = try iterInit(impl, std.testing.io, alloc);
-    defer iterDeinit(iter, std.testing.io);
-
-    const status = iterLast(iter, std.testing.io);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-    try std.testing.expect(iter.leaf_node != null);
-    try std.testing.expectEqualStrings("key3", getCurrentKey(iter).?);
-}
-
-test "iterNext: forward iteration collects keys in order" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    // Insert keys in arbitrary order: key3, key1, key2
-    _ = impl.set(alloc, std.testing.io, "key3", "value3", true, null);
     _ = impl.set(alloc, std.testing.io, "key1", "value1", true, null);
     _ = impl.set(alloc, std.testing.io, "key2", "value2", true, null);
 
-    // Create iterator and collect keys via forward iteration.
     const iter = try iterInit(impl, std.testing.io, alloc);
     defer iterDeinit(iter, std.testing.io);
-
-    var keys: std.ArrayList([]u8) = .empty;
-    defer {
-        for (keys.items) |k| alloc.free(k);
-        keys.deinit(alloc);
-    }
-
-    var status = iterFirst(iter, std.testing.io);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-
-    while (getCurrentKey(iter) != null) {
-        const current_key = getCurrentKey(iter).?;
-        const key_copy = try alloc.dupe(u8, current_key);
-        try keys.append(alloc, key_copy);
-
-        status = iterNext(iter, std.testing.io);
-        if (status.code == .NOT_FOUND_ERROR) break;
-        try std.testing.expectEqual(Code.SUCCESS, status.code);
-    }
-
-    // Verify keys are in order.
-    try std.testing.expectEqual(@as(usize, 3), keys.items.len);
-    try std.testing.expectEqualStrings("key1", keys.items[0]);
-    try std.testing.expectEqualStrings("key2", keys.items[1]);
-    try std.testing.expectEqualStrings("key3", keys.items[2]);
-}
-
-test "iterPrevious: backward iteration from last" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    // Insert keys.
-    _ = impl.set(alloc, std.testing.io, "key1", "value1", true, null);
-    _ = impl.set(alloc, std.testing.io, "key2", "value2", true, null);
-    _ = impl.set(alloc, std.testing.io, "key3", "value3", true, null);
-
-    const iter = try iterInit(impl, std.testing.io, alloc);
-    defer iterDeinit(iter, std.testing.io);
-
-    var keys: std.ArrayList([]u8) = .empty;
-    defer {
-        for (keys.items) |k| alloc.free(k);
-        keys.deinit(alloc);
-    }
-
-    var status = iterLast(iter, std.testing.io);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-
-    while (getCurrentKey(iter) != null) {
-        const current_key = getCurrentKey(iter).?;
-        const key_copy = try alloc.dupe(u8, current_key);
-        try keys.append(alloc, key_copy);
-
-        status = iterPrevious(iter, std.testing.io);
-        if (status.code == .NOT_FOUND_ERROR) break;
-        try std.testing.expectEqual(Code.SUCCESS, status.code);
-    }
-
-    // Verify keys are in reverse order.
-    try std.testing.expectEqual(@as(usize, 3), keys.items.len);
-    try std.testing.expectEqualStrings("key3", keys.items[0]);
-    try std.testing.expectEqualStrings("key2", keys.items[1]);
-    try std.testing.expectEqualStrings("key1", keys.items[2]);
-}
-
-test "iterJump: position at key" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    // Insert keys.
-    _ = impl.set(alloc, std.testing.io, "apple", "a", true, null);
-    _ = impl.set(alloc, std.testing.io, "cherry", "c", true, null);
-    _ = impl.set(alloc, std.testing.io, "orange", "o", true, null);
-
-    const iter = try iterInit(impl, std.testing.io, alloc);
-    defer iterDeinit(iter, std.testing.io);
-
-    // Jump to "cherry".
-    var status = iterJump(iter, std.testing.io, "cherry");
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-    try std.testing.expectEqualStrings("cherry", getCurrentKey(iter).?);
-
-    // Jump to non-existent key "banana" -> should position at "cherry".
-    status = iterJump(iter, std.testing.io, "banana");
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-    try std.testing.expectEqualStrings("cherry", getCurrentKey(iter).?);
-}
-
-test "iterJumpLower: position at largest key < target" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    // Insert keys.
-    _ = impl.set(alloc, std.testing.io, "apple", "a", true, null);
-    _ = impl.set(alloc, std.testing.io, "cherry", "c", true, null);
-    _ = impl.set(alloc, std.testing.io, "orange", "o", true, null);
-
-    const iter = try iterInit(impl, std.testing.io, alloc);
-    defer iterDeinit(iter, std.testing.io);
-
-    // JumpLower to "date" (non-existent) should position at "cherry".
-    var status = iterJumpLower(iter, std.testing.io, "date", false);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-    try std.testing.expectEqualStrings("cherry", getCurrentKey(iter).?);
-
-    // JumpLower to "cherry" (inclusive=false) should position at "apple".
-    status = iterJumpLower(iter, std.testing.io, "cherry", false);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-    try std.testing.expectEqualStrings("apple", getCurrentKey(iter).?);
-
-    // JumpLower to "cherry" (inclusive=true) should position at "cherry".
-    status = iterJumpLower(iter, std.testing.io, "cherry", true);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-    try std.testing.expectEqualStrings("cherry", getCurrentKey(iter).?);
-}
-
-test "iterJumpUpper: position at smallest key > target" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    // Insert keys.
-    _ = impl.set(alloc, std.testing.io, "apple", "a", true, null);
-    _ = impl.set(alloc, std.testing.io, "cherry", "c", true, null);
-    _ = impl.set(alloc, std.testing.io, "orange", "o", true, null);
-
-    const iter = try iterInit(impl, std.testing.io, alloc);
-    defer iterDeinit(iter, std.testing.io);
-
-    // JumpUpper to "banana" (non-existent) should position at "cherry".
-    var status = iterJumpUpper(iter, std.testing.io, "banana", false);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-    try std.testing.expectEqualStrings("cherry", getCurrentKey(iter).?);
-
-    // JumpUpper to "cherry" (inclusive=false) should position at "orange".
-    status = iterJumpUpper(iter, std.testing.io, "cherry", false);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-    try std.testing.expectEqualStrings("orange", getCurrentKey(iter).?);
-
-    // JumpUpper to "cherry" (inclusive=true) should position at "cherry".
-    status = iterJumpUpper(iter, std.testing.io, "cherry", true);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-    try std.testing.expectEqualStrings("cherry", getCurrentKey(iter).?);
-}
-
-test "iterGet: retrieve key and value at current position" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    // Insert a record.
-    _ = impl.set(alloc, std.testing.io, "testkey", "testvalue", true, null);
-
-    const iter = try iterInit(impl, std.testing.io, alloc);
-    defer iterDeinit(iter, std.testing.io);
-
+    try std.testing.expectEqual(Code.SUCCESS, iterFirst(iter, std.testing.io).code);
+    try std.testing.expectEqual(Code.SUCCESS, impl.remove(std.testing.io, "key1").code);
+    // After removing the current key, get follows lower_bound to the next key (#20).
     var key_out: std.ArrayList(u8) = .empty;
     defer key_out.deinit(alloc);
     var value_out: std.ArrayList(u8) = .empty;
     defer value_out.deinit(alloc);
-
-    // Position and retrieve.
-    var status = iterFirst(iter, std.testing.io);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-
-    status = iterGet(iter, alloc, std.testing.io, &key_out, &value_out);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-    try std.testing.expectEqualStrings("testkey", key_out.items);
-    try std.testing.expectEqualStrings("testvalue", value_out.items);
+    try std.testing.expectEqual(Code.SUCCESS, iterGet(iter, alloc, std.testing.io, &key_out, &value_out).code);
+    try std.testing.expectEqualStrings("key2", key_out.items);
+    try std.testing.expectEqualStrings("value2", value_out.items);
+    try std.testing.expectEqual(Code.SUCCESS, iterNext(iter, std.testing.io).code);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, iterGet(iter, alloc, std.testing.io, &key_out, null).code);
 }
 
-test "iterProcess: modify record via iterator" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    // Insert a record.
-    _ = impl.set(alloc, std.testing.io, "testkey", "oldvalue", true, null);
-
-    const iter = try iterInit(impl, std.testing.io, alloc);
-    defer iterDeinit(iter, std.testing.io);
-
-    // Position at the record.
-    var status = iterFirst(iter, std.testing.io);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-
-    // Use ProcessorSet to modify.
-    var proc_status = Status.init(.SUCCESS);
-    var proc = ProcessorSet{
-        .status = &proc_status,
-        .value = "newvalue",
-        .overwrite = true,
-        .old_value = null,
-        .allocator = alloc,
-    };
-
-    status = iterProcess(iter, std.testing.io, ProcessorSet, &proc, true);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-
-    // Verify the change persisted.
-    var retrieved: std.ArrayList(u8) = .empty;
-    defer retrieved.deinit(alloc);
-    const get_status = impl.get(alloc, std.testing.io, "testkey", &retrieved);
-    try std.testing.expectEqual(Code.SUCCESS, get_status.code);
-    try std.testing.expectEqualStrings("newvalue", retrieved.items);
+/// Walks a cursor over the whole database, forward from first() or backward
+/// from last(), and returns "key=value," for every record it visits.
+fn collectCursorWalk(db: *BabyDBM, alloc: std.mem.Allocator, forward: bool) ![]u8 {
+    const io = std.testing.io;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(alloc);
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+    try std.testing.expect((if (forward) cur.first(io) else cur.last(io)).isOk());
+    while (cur.get(io, &key, &val).isOk()) {
+        try out.print(alloc, "{s}={s},", .{ key.items, val.items });
+        try std.testing.expect((if (forward) cur.next(io) else cur.previous(io)).isOk());
+    }
+    return out.toOwnedSlice(alloc);
 }
 
-test "iterGet: return NOT_FOUND_ERROR when key deleted" {
+test "BabyDBM.Cursor: walks across leaves, also past an emptied leaf" {
+    // 400 keys inserted in reverse order fill three leaves (a leaf splits
+    // above 256 records). Walking forward and backward must cross both leaf
+    // boundaries; after the middle leaf's records are all removed (without a
+    // write to merge it away), the walk must step over the empty leaf.
+    // Upstream C++ walks give the stored records in key order
+    // (scratch/tq-baby-cache/oracle.cc, baby_*_forward/backward.txt). It
+    // cannot run the emptied-leaf case: its ProcessImpl reads
+    // records.front() of the emptied leaf (SIGILL), so the oracle leaves one
+    // record there.
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
     const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    // Insert two records.
-    _ = impl.set(alloc, std.testing.io, "key1", "value1", true, null);
-    _ = impl.set(alloc, std.testing.io, "key2", "value2", true, null);
-
-    const iter = try iterInit(impl, std.testing.io, alloc);
-    defer iterDeinit(iter, std.testing.io);
-
-    // Position at key1.
-    var status = iterFirst(iter, std.testing.io);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-
-    // Delete key1 from the tree.
-    _ = impl.remove(std.testing.io, "key1");
-
-    // Try to get the now-deleted key.
-    var key_out: std.ArrayList(u8) = .empty;
-    defer key_out.deinit(alloc);
-    status = iterGet(iter, alloc, std.testing.io, &key_out, null);
-    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, status.code);
-}
-
-test "ordered iteration: 100 keys out of order, forward and backward" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    var buf: [16]u8 = undefined;
-
-    // Insert 100 keys out of order: 99, 98, 97, ..., 1, 0
-    for (0..100) |i| {
-        const idx = 99 - i;
-        const key = try std.fmt.bufPrint(&buf, "k{d:0>3}", .{idx});
-        const value = try std.fmt.bufPrint(buf[8..], "v{d:0>3}", .{idx});
-        _ = impl.set(alloc, std.testing.io, key, value, true, null);
+    var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
+    defer db.deinit(io);
+    const n = 400;
+    var kb: [8]u8 = undefined;
+    var vb: [8]u8 = undefined;
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>3}", .{n - 1 - i});
+        const v = try std.fmt.bufPrint(&vb, "v{d:0>3}", .{n - 1 - i});
+        try std.testing.expect(db.set(io, k, v, true, null).isOk());
     }
+    // Precondition: three leaves.
+    const middle = db.impl.first_node.next.?;
+    try std.testing.expect(middle.next != null and middle.next.?.next == null);
+    const lo = try std.fmt.parseInt(usize, middle.records.items[0].key[1..], 10);
+    const hi = try std.fmt.parseInt(usize, middle.records.items[middle.records.items.len - 1].key[1..], 10);
 
-    const iter = try iterInit(impl, std.testing.io, alloc);
-    defer iterDeinit(iter, std.testing.io);
-
-    // Forward pass: collect all keys.
-    var forward_keys: std.ArrayList(u32) = .empty;
-    defer forward_keys.deinit(alloc);
-
-    var status = iterFirst(iter, std.testing.io);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-
-    while (getCurrentKey(iter) != null) {
-        const key_str = getCurrentKey(iter).?;
-        const num = try std.fmt.parseInt(u32, key_str[1..], 10);
-        try forward_keys.append(alloc, num);
-
-        status = iterNext(iter, std.testing.io);
-        if (status.code == .NOT_FOUND_ERROR) break;
-    }
-
-    // Verify forward pass is sorted.
-    try std.testing.expectEqual(@as(usize, 100), forward_keys.items.len);
-    for (0..99) |i| {
-        try std.testing.expect(forward_keys.items[i] < forward_keys.items[i + 1]);
-    }
-
-    // Backward pass: collect all keys from last to first.
-    var backward_keys: std.ArrayList(u32) = .empty;
-    defer backward_keys.deinit(alloc);
-
-    status = iterLast(iter, std.testing.io);
-    try std.testing.expectEqual(Code.SUCCESS, status.code);
-
-    while (getCurrentKey(iter) != null) {
-        const key_str = getCurrentKey(iter).?;
-        const num = try std.fmt.parseInt(u32, key_str[1..], 10);
-        try backward_keys.append(alloc, num);
-
-        status = iterPrevious(iter, std.testing.io);
-        if (status.code == .NOT_FOUND_ERROR) break;
-    }
-
-    // Verify backward pass is reverse sorted.
-    try std.testing.expectEqual(@as(usize, 100), backward_keys.items.len);
-    for (0..99) |i| {
-        try std.testing.expect(backward_keys.items[i] > backward_keys.items[i + 1]);
+    for ([_]bool{ false, true }) |emptied| {
+        if (emptied) {
+            const RemoveMiddle = struct {
+                lo: []const u8,
+                hi: []const u8,
+                pub fn processFull(self: *@This(), key: []const u8, _: []const u8) RecordAction {
+                    const inside = std.mem.order(u8, key, self.lo) != .lt and std.mem.order(u8, key, self.hi) != .gt;
+                    return if (inside) .remove else .noop;
+                }
+                pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+                    return .noop;
+                }
+            };
+            var lo_buf: [8]u8 = undefined;
+            var hi_buf: [8]u8 = undefined;
+            var proc = RemoveMiddle{
+                .lo = try std.fmt.bufPrint(&lo_buf, "k{d:0>3}", .{lo}),
+                .hi = try std.fmt.bufPrint(&hi_buf, "k{d:0>3}", .{hi}),
+            };
+            try std.testing.expect(db.processEach(io, RemoveMiddle, &proc, true).isOk());
+            // Precondition: the middle leaf is still linked, and empty.
+            try std.testing.expect(db.impl.first_node.next.? == middle);
+            try std.testing.expectEqual(@as(usize, 0), middle.records.items.len);
+        }
+        var want_fwd: std.ArrayList(u8) = .empty;
+        defer want_fwd.deinit(alloc);
+        var want_bwd: std.ArrayList(u8) = .empty;
+        defer want_bwd.deinit(alloc);
+        for (0..n) |i| {
+            if (emptied and i >= lo and i <= hi) continue;
+            try want_fwd.print(alloc, "k{d:0>3}=v{d:0>3},", .{ i, i });
+        }
+        for (0..n) |i| {
+            const j = n - 1 - i;
+            if (emptied and j >= lo and j <= hi) continue;
+            try want_bwd.print(alloc, "k{d:0>3}=v{d:0>3},", .{ j, j });
+        }
+        const fwd = try collectCursorWalk(&db, alloc, true);
+        defer alloc.free(fwd);
+        try std.testing.expectEqualStrings(want_fwd.items, fwd);
+        const bwd = try collectCursorWalk(&db, alloc, false);
+        defer alloc.free(bwd);
+        try std.testing.expectEqualStrings(want_bwd.items, bwd);
     }
 }
 
@@ -4007,6 +3810,9 @@ test "BabyDBM.compareExchange: desired remove deletes record" {
     var found: bool = undefined;
     const st = db.compareExchange(std.testing.io, "key", .{ .exact = "foo" }, .remove, &actual, &found);
     try std.testing.expect(st.isOk());
+    // Upstream C++ gives found=true, actual "foo" (scratch/tq-baby-cache/oracle.cc).
+    try std.testing.expect(found);
+    try std.testing.expectEqualSlices(u8, "foo", actual.items);
 
     actual.clearRetainingCapacity();
     const get_st = db.get(std.testing.io, "key", &actual);
@@ -4122,8 +3928,11 @@ test "BabyDBM.popFirst: returns and removes first record" {
 
     const st = db.popFirst(std.testing.io, &key, &value);
     try std.testing.expect(st.isOk());
-    try std.testing.expect(key.items.len > 0);
-    try std.testing.expect(value.items.len > 0);
+    // Upstream C++ pops key1/value1 and leaves 2 records
+    // (scratch/tq-baby-cache/oracle.cc).
+    try std.testing.expectEqualStrings("key1", key.items);
+    try std.testing.expectEqualStrings("value1", value.items);
+    try std.testing.expect(db.get(std.testing.io, "key1", null).code == .NOT_FOUND_ERROR);
 
     const count = db.countSimple();
     try std.testing.expectEqual(@as(i64, 2), count);
@@ -4162,6 +3971,8 @@ test "BabyDBM.popFirst: returns lexicographic first" {
     const st = db.popFirst(std.testing.io, &key, &value);
     try std.testing.expect(st.isOk());
     try std.testing.expectEqualSlices(u8, "apple", key.items);
+    try std.testing.expectEqualSlices(u8, "a", value.items);
+    try std.testing.expect(db.get(std.testing.io, "apple", null).code == .NOT_FOUND_ERROR);
 }
 
 test "BabyDBM.pushLast: creates record with key_out" {
@@ -4174,7 +3985,10 @@ test "BabyDBM.pushLast: creates record with key_out" {
     defer key.deinit(alloc);
     const st = db.pushLast(std.testing.io, "hello", 1.0, &key);
     try std.testing.expect(st.isOk());
-    try std.testing.expect(key.items.len > 0);
+    // The key is wtime * 10^8 as 8 big-endian bytes: upstream C++ gives
+    // StrToIntBigEndian(key) == 100000000 (scratch/tq-baby-cache/oracle.cc).
+    var want: [8]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, str_util.intToStrBigEndian(100000000, 8, &want), key.items);
 
     var val: std.ArrayList(u8) = .empty;
     defer val.deinit(alloc);
@@ -4200,9 +4014,9 @@ test "BabyDBM.pushLast: two pushes at same wtime produce sequential keys" {
     try std.testing.expectEqual(@as(usize, 8), key1.items.len);
     try std.testing.expectEqual(@as(usize, 8), key2.items.len);
 
-    const k1 = str_util.strToIntBigEndian(key1.items);
-    const k2 = str_util.strToIntBigEndian(key2.items);
-    try std.testing.expectEqual(k1 + 1, k2);
+    // Upstream C++ gives 100000000 then 100000001 (scratch/tq-baby-cache/oracle.cc).
+    try std.testing.expectEqual(@as(u64, 100000000), str_util.strToIntBigEndian(key1.items));
+    try std.testing.expectEqual(@as(u64, 100000001), str_util.strToIntBigEndian(key2.items));
 }
 
 test "BabyDBM.pushLast: pop-after-push round-trips value" {
@@ -4313,8 +4127,14 @@ test "BabyDBM.Cursor: jump to a specific key" {
     try std.testing.expect(iter.get(std.testing.io, &key, &val).isOk());
     try std.testing.expectEqualSlices(u8, "ccc", key.items);
 
-    // Jump past the last key — must return NOT_FOUND_ERROR.
-    try std.testing.expect(iter.jump(std.testing.io, "zzz").code == .NOT_FOUND_ERROR);
+    // Jump past the last key returns SUCCESS with cleared position; get returns NOT_FOUND (#20).
+    try std.testing.expect(iter.jump(std.testing.io, "zzz").isOk());
+    try std.testing.expect(iter.get(std.testing.io, &key, &val).code == .NOT_FOUND_ERROR);
+
+    // Regression check: jumpLower past the last key must still position at the last record!
+    try std.testing.expect(iter.jumpLower(std.testing.io, "zzz", false).isOk());
+    try std.testing.expect(iter.get(std.testing.io, &key, &val).isOk());
+    try std.testing.expectEqualSlices(u8, "ddd", key.items);
 }
 
 test "BabyDBM.Cursor: last/previous" {
@@ -4433,6 +4253,19 @@ test "BabyDBM.Cursor: jumpLower and jumpUpper" {
     try std.testing.expect(iter.get(std.testing.io, &key, null).isOk());
     try std.testing.expectEqualSlices(u8, "bbb", key.items);
 
+    // Absent targets (upstream C++ gives aaa, bbb and ccc;
+    // scratch/tq-baby-cache/oracle.cc): the jump lands on the next key, which
+    // jumpLower must step back from and jumpUpper must keep.
+    try std.testing.expect(iter.jumpLower(std.testing.io, "banana", false).isOk());
+    try std.testing.expect(iter.get(std.testing.io, &key, null).isOk());
+    try std.testing.expectEqualSlices(u8, "aaa", key.items);
+    try std.testing.expect(iter.jumpUpper(std.testing.io, "banana", false).isOk());
+    try std.testing.expect(iter.get(std.testing.io, &key, null).isOk());
+    try std.testing.expectEqualSlices(u8, "bbb", key.items);
+    try std.testing.expect(iter.jumpLower(std.testing.io, "date", false).isOk());
+    try std.testing.expect(iter.get(std.testing.io, &key, null).isOk());
+    try std.testing.expectEqualSlices(u8, "ccc", key.items);
+
     // jumpLower before the first key: C++ returns SUCCESS with a cleared (invalid) position.
     try std.testing.expect(iter.jumpLower(std.testing.io, "aaa", false).isOk());
     // Position is cleared, so get() must return NOT_FOUND_ERROR.
@@ -4517,7 +4350,7 @@ test "BabyDBM.Iterator: Zig-style iterate() from beginning" {
     try std.testing.expectEqual(@as(usize, 3), count);
 }
 
-test "BabyDBM.Iterator: Zig-style iterateFrom(std.testing.io) with lifetime contract" {
+test "BabyDBM.Iterator: iterateFrom starts at the key and ends with null" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
     var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
@@ -4535,17 +4368,10 @@ test "BabyDBM.Iterator: Zig-style iterateFrom(std.testing.io) with lifetime cont
     try std.testing.expectEqualSlices(u8, "bbb", first.?.key);
     try std.testing.expectEqualSlices(u8, "v2", first.?.value);
 
-    // Copy the key before calling next() — demonstrates lifetime contract.
-    const key_copy = try alloc.dupe(u8, first.?.key);
-    defer alloc.free(key_copy);
-
-    // Second next() — first.?.key is now invalid, key_copy is safe.
     const second = try iter.next(std.testing.io);
     try std.testing.expect(second != null);
     try std.testing.expectEqualSlices(u8, "ccc", second.?.key);
-
-    // Verify key_copy still holds the original value.
-    try std.testing.expectEqualSlices(u8, "bbb", key_copy);
+    try std.testing.expectEqualSlices(u8, "v3", second.?.value);
 
     // Exhaust the iterator.
     const third = try iter.next(std.testing.io);
@@ -4556,51 +4382,260 @@ test "BabyDBM.Iterator: Zig-style iterateFrom(std.testing.io) with lifetime cont
     try std.testing.expect(fourth == null);
 }
 
-test "BabyDBM.Iterator: basic iteration" {
+/// Update logger for tests: records every call as one line of text.
+const RecordingLogger = struct {
+    alloc: std.mem.Allocator,
+    log: std.ArrayList(u8) = .empty,
+
+    const vtable: UpdateLogger.VTable = .{
+        .writeSet = writeSet,
+        .writeRemove = writeRemove,
+        .writeClear = writeClear,
+        .synchronize = synchronize,
+    };
+
+    fn logger(self: *RecordingLogger) UpdateLogger {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    fn deinit(self: *RecordingLogger) void {
+        self.log.deinit(self.alloc);
+    }
+
+    fn add(ctx: *anyopaque, comptime fmt: []const u8, args: anytype) Status {
+        const self: *RecordingLogger = @ptrCast(@alignCast(ctx));
+        self.log.print(self.alloc, fmt ++ "\n", args) catch return Status.init(.SYSTEM_ERROR);
+        return Status.init(.SUCCESS);
+    }
+
+    fn writeSet(ctx: *anyopaque, key: []const u8, value: []const u8) Status {
+        return add(ctx, "set {s} {s}", .{ key, value });
+    }
+
+    fn writeRemove(ctx: *anyopaque, key: []const u8) Status {
+        return add(ctx, "remove {s}", .{key});
+    }
+
+    fn writeClear(ctx: *anyopaque) Status {
+        return add(ctx, "clear", .{});
+    }
+
+    fn synchronize(ctx: *anyopaque, hard: bool) Status {
+        return add(ctx, "synchronize {s}", .{if (hard) "hard" else "soft"});
+    }
+};
+
+test "BabyDBM: the update logger sees every update, as upstream logs it" {
+    // Upstream C++ logs exactly these calls for the same operations
+    // (scratch/tq-baby-cache/oracle.cc): nothing for the refused set and the
+    // missing remove, the whole new value for an append.
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
     const std_file = try file_mod.StdFile.create(alloc);
     var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer db.deinit(std.testing.io);
+    defer db.deinit(io);
+    var rec = RecordingLogger{ .alloc = alloc };
+    defer rec.deinit();
+    var ul = rec.logger();
+    db.setUpdateLogger(&ul);
+    try std.testing.expect(db.getUpdateLogger() == &ul);
 
-    _ = db.set(std.testing.io, "a", "1", true, null);
-    _ = db.set(std.testing.io, "b", "2", true, null);
-    _ = db.set(std.testing.io, "c", "3", true, null);
-
-    var iter = try db.iterate(alloc, std.testing.io);
-    defer iter.deinit(std.testing.io);
-    
-    var count: usize = 0;
-    while (try iter.next(std.testing.io)) |entry| {
-        _ = entry.key;
-        _ = entry.value;
-        count += 1;
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.set(io, "b", "2", true, null).isOk());
+    try std.testing.expect(db.set(io, "a", "3", true, null).isOk());
+    try std.testing.expectEqual(Code.DUPLICATION_ERROR, db.set(io, "a", "4", false, null).code);
+    try std.testing.expect(db.remove(io, "b").isOk());
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.remove(io, "b").code);
+    try std.testing.expect(db.append(io, "a", "x", ":").isOk());
+    try std.testing.expect(db.append(io, "c", "y", ":").isOk());
+    {
+        var cur = try db.makeCursor(io);
+        defer cur.deinit(io);
+        try std.testing.expect(cur.jump(io, "c").isOk());
+        try std.testing.expect(cur.set(io, "z", null, null).isOk());
+        try std.testing.expect(cur.remove(io, null, null).isOk());
     }
-    try std.testing.expectEqual(3, count);
+    try std.testing.expect(db.clear(io).isOk());
+    try std.testing.expectEqual(@as(i64, 0), db.countSimple());
+    try std.testing.expectEqualStrings(
+        "set a 1\nset b 2\nset a 3\nremove b\nset a 3:x\nset c y\nset c z\nremove c\nclear\n",
+        rec.log.items,
+    );
 }
 
-test "BabyDBM.Iterator: iterateFrom and lifetime contract" {
+/// The value an increment processor hands back is stored by the database
+/// after the processor call has returned, so it must point into the
+/// processor itself, never into the call's own stack frame.
+fn expectIncrementValueInProcessor(proc: *const ProcessorIncrement, value: []const u8) !void {
+    const lo = @intFromPtr(proc);
+    const hi = lo + @sizeOf(ProcessorIncrement);
+    const p = @intFromPtr(value.ptr);
+    try std.testing.expect(p >= lo and p + value.len <= hi);
+}
+
+test "BabyDBM.ProcessorIncrement: the set value outlives the processor call" {
+    var status = Status.init(.SUCCESS);
+    var current: i64 = undefined;
+    var proc = ProcessorIncrement{
+        .status = &status,
+        .delta = 3,
+        .current_out = &current,
+        .initial = 10,
+        .allocator = std.testing.allocator,
+    };
+
+    // Fresh key: initial + delta.
+    const fresh = proc.processEmpty("counter");
+    try expectIncrementValueInProcessor(&proc, fresh.set);
+    try std.testing.expectEqual(@as(i64, 13), current);
+    const fresh_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(fresh.set)));
+    try std.testing.expectEqual(@as(i64, 13), fresh_stored);
+
+    // Existing key: current + delta.
+    var buf: [8]u8 = undefined;
+    const ten = str_util.intToStrBigEndian(10, 8, &buf);
+    const full = proc.processFull("counter", ten);
+    try expectIncrementValueInProcessor(&proc, full.set);
+    try std.testing.expectEqual(@as(i64, 13), current);
+    const full_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(full.set)));
+    try std.testing.expectEqual(@as(i64, 13), full_stored);
+}
+
+test "BabyDBM: collapsing the root frees the old root's link buffer" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
     var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
     defer db.deinit(std.testing.io);
 
-    _ = db.set(std.testing.io, "a", "1", true, null);
-    _ = db.set(std.testing.io, "b", "2", true, null);
-    _ = db.set(std.testing.io, "c", "3", true, null);
+    // 300 records split the root leaf (above 256 records), so the tree has
+    // two levels.
+    var key_buf: [8]u8 = undefined;
+    for (0..300) |i| {
+        const key = try std.fmt.bufPrint(&key_buf, "{d:0>4}", .{i});
+        _ = db.set(std.testing.io, key, "v", true, null);
+    }
+    try std.testing.expectEqual(@as(i32, 2), db.impl.tree_level);
 
-    var iter = try db.iterateFrom(alloc, std.testing.io, "b");
-    defer iter.deinit(std.testing.io);
-    
-    const first = try iter.next(std.testing.io);
-    try std.testing.expect(first != null);
-    try std.testing.expect(std.mem.startsWith(u8, first.?.key, "b"));
-    
-    // Copy before next() to demonstrate lifetime contract.
-    const key_copy = try alloc.dupe(u8, first.?.key);
-    defer alloc.free(key_copy);
-    
-    // Second next() — first.?.key is now invalid.
-    _ = try iter.next(std.testing.io);
-    // key_copy is still valid here.
-    try std.testing.expect(key_copy.len > 0);
+    for (0..300) |i| {
+        const key = try std.fmt.bufPrint(&key_buf, "{d:0>4}", .{i});
+        _ = db.remove(std.testing.io, key);
+    }
+    _ = db.set(std.testing.io, "x", "v", true, null);
+    // The set merges the last two leaves, which leaves the root with no
+    // links, so the root collapses into its heir.
+    try std.testing.expectEqual(@as(i32, 1), db.impl.tree_level);
+}
+
+test "BabyDBM: iterator moves take the locks on an unopened database" {
+    // Moves gated every lock on dbm.open, although an unopened BabyDBM can be
+    // shared by threads too and processImpl always locks. A hook runs where
+    // each move reads a leaf's records and tries to take the database lock
+    // and the leaf lock exclusively: both must fail. Single-threaded, no
+    // waiting.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const std_file = try file_mod.StdFile.create(alloc);
+    var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
+    defer db.deinit(io);
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |k| {
+        _ = db.set(io, k, "v", true, null);
+    }
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+
+    const Probe = struct {
+        var reads: usize = 0;
+        var unlocked: usize = 0;
+        fn check(dbm: *BabyDBMImpl, leaf: *BabyLeafNode) void {
+            reads += 1;
+            const tio = std.testing.io;
+            var free = false;
+            if (dbm.mutex.tryLock(tio)) {
+                free = true;
+                dbm.mutex.unlock(tio);
+            }
+            if (leaf.mutex.tryLock(tio)) {
+                free = true;
+                leaf.mutex.unlock(tio);
+            }
+            if (free) unlocked += 1;
+        }
+    };
+    const Move = enum { first, last, next, previous, jump, jump_lower, jump_upper };
+    // One line per move: whether it read a leaf at all, and how many of its
+    // leaf reads found the database lock or the leaf lock free.
+    var report: std.ArrayList(u8) = .empty;
+    defer report.deinit(alloc);
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(alloc);
+    inline for (@typeInfo(Move).@"enum".field_values) |value| {
+        const move: Move = @enumFromInt(value);
+        try std.testing.expect(cur.jump(io, "c").isOk());
+        Probe.reads = 0;
+        Probe.unlocked = 0;
+        leaf_read_hook = &Probe.check;
+        const st = switch (move) {
+            .first => cur.first(io),
+            .last => cur.last(io),
+            .next => cur.next(io),
+            .previous => cur.previous(io),
+            .jump => cur.jump(io, "c"),
+            .jump_lower => cur.jumpLower(io, "c", false),
+            .jump_upper => cur.jumpUpper(io, "c", false),
+        };
+        leaf_read_hook = null;
+        try std.testing.expect(st.isOk());
+        try report.print(alloc, "{s}: reads a leaf: {}, reads without both locks: {d}\n", .{ @tagName(move), Probe.reads > 0, Probe.unlocked });
+        try want.print(alloc, "{s}: reads a leaf: true, reads without both locks: 0\n", .{@tagName(move)});
+    }
+    try std.testing.expectEqualStrings(want.items, report.items);
+}
+
+test "BabyDBM: Cursor.get reads the iterator's leaf only once it holds the lock" {
+    // A reorganisation moves an iterator to another leaf under the exclusive
+    // database lock, so iterGet must read the iterator's leaf after taking
+    // that lock. A hook runs right after iterGet takes it and does what a
+    // merge does: moves the record to the previous leaf and points the
+    // iterator there. Reading the leaf before the lock still sees the old
+    // leaf and misses the record. Single-threaded, no waiting.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const std_file = try file_mod.StdFile.create(alloc);
+    var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
+    defer db.deinit(io);
+    // 300 records make two leaves; "0200" is in the second.
+    var key_buf: [8]u8 = undefined;
+    for (0..300) |i| {
+        const key = try std.fmt.bufPrint(&key_buf, "{d:0>4}", .{i});
+        _ = db.set(io, key, "v", true, null);
+    }
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try std.testing.expect(cur.jump(io, "0200").isOk());
+    // Precondition: the record has a previous leaf to move to.
+    try std.testing.expect(cur.impl.leaf_node.?.prev != null);
+    try cur.impl.leaf_node.?.prev.?.records.ensureUnusedCapacity(db.impl.allocator, 1);
+
+    const Merge = struct {
+        var calls: usize = 0;
+        fn run(it: *BabyDBMIteratorImpl) void {
+            calls += 1;
+            const dbm = it.dbm.?;
+            const old_leaf = it.leaf_node.?;
+            const new_leaf = old_leaf.prev.?;
+            // "0200" sorts above every key of the previous leaf, so appending
+            // keeps that leaf ordered.
+            const idx = dbm.lowerBoundInLeaf(old_leaf.records.items, "0200");
+            new_leaf.records.appendAssumeCapacity(old_leaf.records.orderedRemove(idx));
+            it.leaf_node = new_leaf;
+        }
+    };
+    var key_out: std.ArrayList(u8) = .empty;
+    defer key_out.deinit(alloc);
+    get_locked_hook = &Merge.run;
+    const st = cur.get(io, &key_out, null);
+    get_locked_hook = null;
+    try std.testing.expectEqual(@as(usize, 1), Merge.calls);
+    try std.testing.expect(st.isOk());
+    try std.testing.expectEqualStrings("0200", key_out.items);
 }

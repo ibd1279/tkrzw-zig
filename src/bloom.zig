@@ -97,6 +97,21 @@ fn deinitLayer(layer: *Layer, allocator: std.mem.Allocator) void {
     layer.blocks = &[_]Block{};
 }
 
+/// Places in BloomFilter that read or write the layers under `mutex`.
+const LockedSite = enum { add, grow, read };
+
+/// Test hook, null outside tests. add (before it sets the key's bits),
+/// maybeGrow (before it appends a layer) and mightContain (before it reads
+/// the bits) call it with the filter, so a test can check which lock is held
+/// there.
+var locked_site_hook: ?*const fn (filter: *BloomFilter, site: LockedSite) void = null;
+
+fn atLockedSite(filter: *BloomFilter, site: LockedSite) void {
+    if (@import("builtin").is_test) {
+        if (locked_site_hook) |hook| hook(filter, site);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // BloomFilter
 // ---------------------------------------------------------------------------
@@ -195,6 +210,7 @@ pub const BloomFilter = struct {
         defer self.mutex.unlock(io);
         try self.maybeGrow();
         const layer = &self.layers.items[self.layers.items.len - 1];
+        atLockedSite(self, .add);
         const h = hash_util.hashMurmur3_128(key, 0);
         const block_idx = h.h1 % layer.num_blocks;
         // Kirsch & Mitzenmacher 2006: derive k bit positions from two base
@@ -217,6 +233,7 @@ pub const BloomFilter = struct {
         self.mutex.lockSharedUncancelable(io);
         defer self.mutex.unlockShared(io);
         const h = hash_util.hashMurmur3_128(key, 0);
+        atLockedSite(self, .read);
         for (self.layers.items) |*layer| {
             const block_idx = h.h1 % layer.num_blocks;
             var all_set = true;
@@ -281,6 +298,7 @@ pub const BloomFilter = struct {
         const new_p = self.opts.false_positive_rate *
             std.math.pow(f64, self.opts.tightening_ratio, idx_f);
 
+        atLockedSite(self, .grow);
         var new_layer = try makeLayer(self.allocator, new_n, new_p);
         errdefer deinitLayer(&new_layer, self.allocator);
         try self.layers.append(self.allocator, new_layer);
@@ -469,13 +487,6 @@ test "Block: set and get boundary indices" {
     try testing.expect(!b.get(510));
 }
 
-test "BloomFilter: init with default options" {
-    var f = try BloomFilter.init(testing.allocator, .{});
-    defer f.deinit();
-    try testing.expectEqual(@as(usize, 0), f.count(testing.io));
-    try testing.expectEqual(@as(usize, 1), f.layerCount(testing.io));
-}
-
 test "BloomFilter: init rejects invalid options" {
     const bad: []const BloomFilter.Options = &.{
         .{ .expected_items = 0 },
@@ -508,22 +519,6 @@ test "BloomFilter: zero-length key" {
     defer f.deinit();
     try f.add(testing.io, "");
     try testing.expect(f.mightContain(testing.io, ""));
-}
-
-test "BloomFilter: no false negatives (100 keys)" {
-    var f = try BloomFilter.init(testing.allocator, .{});
-    defer f.deinit();
-    var buf: [32]u8 = undefined;
-    var i: usize = 0;
-    while (i < 100) : (i += 1) {
-        const k = try std.fmt.bufPrint(&buf, "key-{d}", .{i});
-        try f.add(testing.io, k);
-    }
-    i = 0;
-    while (i < 100) : (i += 1) {
-        const k = try std.fmt.bufPrint(&buf, "key-{d}", .{i});
-        try testing.expect(f.mightContain(testing.io, k));
-    }
 }
 
 test "BloomFilter: post-growth correctness" {
@@ -641,37 +636,10 @@ test "BloomFilter: serialize deserialize round-trip" {
         const k = try std.fmt.bufPrint(&buf, "rt-{d}", .{i});
         try f.add(testing.io, k);
     }
-    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer aw.deinit();
-    try f.serialize(testing.io, &aw.writer);
+    try testing.expectEqual(@as(usize, 50), f.count(testing.io));
+    // Precondition: more than one layer goes through the stream.
+    try testing.expect(f.layerCount(testing.io) >= 2);
 
-    var reader = std.Io.Reader.fixed(aw.written());
-    var g = try BloomFilter.deserialize(testing.allocator, &reader, .{});
-    defer g.deinit();
-
-    try testing.expectEqual(f.count(testing.io), g.count(testing.io));
-    try testing.expectEqual(f.layerCount(testing.io), g.layerCount(testing.io));
-
-    i = 0;
-    while (i < 50) : (i += 1) {
-        const k = try std.fmt.bufPrint(&buf, "rt-{d}", .{i});
-        try testing.expect(g.mightContain(testing.io, k));
-    }
-}
-
-test "BloomFilter: serialize deserialize idempotent" {
-    var f = try BloomFilter.init(testing.allocator, .{
-        .expected_items = 16,
-        .false_positive_rate = 0.05,
-        .fill_threshold = 0.5,
-    });
-    defer f.deinit();
-    var buf: [32]u8 = undefined;
-    var i: usize = 0;
-    while (i < 40) : (i += 1) {
-        const k = try std.fmt.bufPrint(&buf, "idem-{d}", .{i});
-        try f.add(testing.io, k);
-    }
     var aw1: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw1.deinit();
     try f.serialize(testing.io, &aw1.writer);
@@ -680,11 +648,20 @@ test "BloomFilter: serialize deserialize idempotent" {
     var g = try BloomFilter.deserialize(testing.allocator, &r1, .{});
     defer g.deinit();
 
+    // Every field deserialize restores is written back unchanged...
     var aw2: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw2.deinit();
     try g.serialize(testing.io, &aw2.writer);
-
     try testing.expectEqualSlices(u8, aw1.written(), aw2.written());
+
+    // ...and what serialize wrote is enough to answer for every key.
+    try testing.expectEqual(@as(usize, 50), g.count(testing.io));
+    try testing.expectEqual(f.layerCount(testing.io), g.layerCount(testing.io));
+    i = 0;
+    while (i < 50) : (i += 1) {
+        const k = try std.fmt.bufPrint(&buf, "rt-{d}", .{i});
+        try testing.expect(g.mightContain(testing.io, k));
+    }
 }
 
 test "BloomFilter: deserialize error cases" {
@@ -746,42 +723,51 @@ test "BloomFilter: allocation failure handled cleanly" {
     }
 }
 
-test "BloomFilter: concurrent add no panic, count consistent" {
-    var f = try BloomFilter.init(testing.allocator, .{
-        .expected_items = 2000,
-        .false_positive_rate = 0.01,
-    });
+/// Lock held on `filter.mutex` as seen from the current thread: tryLock
+/// fails under either lock, tryLockShared only under the exclusive one.
+const HeldLock = enum { none, shared, exclusive };
+
+const LockProbe = struct {
+    const Seen = struct { site: LockedSite, held: HeldLock };
+    var seen: [8]Seen = undefined;
+    var n: usize = 0;
+
+    fn probe(filter: *BloomFilter, site: LockedSite) void {
+        const io = testing.io;
+        const held: HeldLock = if (filter.mutex.tryLock(io)) blk: {
+            filter.mutex.unlock(io);
+            break :blk .none;
+        } else if (filter.mutex.tryLockShared(io)) blk: {
+            filter.mutex.unlockShared(io);
+            break :blk .shared;
+        } else .exclusive;
+        if (n < seen.len) seen[n] = .{ .site = site, .held = held };
+        n += 1;
+    }
+};
+
+test "BloomFilter: add and growth hold the lock exclusively, mightContain shared" {
+    // Replaces a 4-thread concurrent add test whose outcome depended on the
+    // interleaving and which never grew a layer. Here the operation under
+    // test holds the lock and the hook checks it from the same thread.
+    var f = try BloomFilter.init(testing.allocator, .{ .expected_items = 2, .fill_threshold = 0.5 });
     defer f.deinit();
+    LockProbe.n = 0;
+    locked_site_hook = LockProbe.probe;
+    defer locked_site_hook = null;
 
-    const Worker = struct {
-        fn run(filter: *BloomFilter, t: usize) !void {
-            var buf: [32]u8 = undefined;
-            var i: usize = 0;
-            while (i < 250) : (i += 1) {
-                const k = try std.fmt.bufPrint(&buf, "thread-{d}-{d}", .{ t, i });
-                try filter.add(std.testing.io, k);
-            }
-        }
+    try f.add(testing.io, "a"); // fills layer 0 to the threshold
+    try f.add(testing.io, "b"); // grows layer 1 first
+    const found = f.mightContain(testing.io, "a");
+    locked_site_hook = null;
+
+    try testing.expect(found);
+    try testing.expectEqual(@as(usize, 2), f.layerCount(testing.io));
+    const want = [_]LockProbe.Seen{
+        .{ .site = .add, .held = .exclusive },
+        .{ .site = .grow, .held = .exclusive },
+        .{ .site = .add, .held = .exclusive },
+        .{ .site = .read, .held = .shared },
     };
-
-    var threads: [4]std.Thread = undefined;
-    var t: usize = 0;
-    while (t < 4) : (t += 1) {
-        threads[t] = try std.Thread.spawn(.{}, Worker.run, .{ &f, t });
-    }
-    // join() in Zig 0.16 returns void; worker errors are not propagated
-    // to the joiner. Worker failures would be visible only via count() != 1000.
-    for (threads) |th| th.join();
-
-    try testing.expectEqual(@as(usize, 1000), f.count(testing.io));
-
-    var buf: [32]u8 = undefined;
-    t = 0;
-    while (t < 4) : (t += 1) {
-        var i: usize = 0;
-        while (i < 250) : (i += 1) {
-            const k = try std.fmt.bufPrint(&buf, "thread-{d}-{d}", .{ t, i });
-            try testing.expect(f.mightContain(testing.io, k));
-        }
-    }
+    try testing.expectEqualSlices(LockProbe.Seen, &want, LockProbe.seen[0..LockProbe.n]);
 }

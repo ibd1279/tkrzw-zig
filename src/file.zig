@@ -6,7 +6,7 @@ pub const StatusCode = lib_common.Code;
 /// Bit-flag options for File.open, matching the C++ OpenOptions bit positions.
 ///   bit 0: truncate   — truncate file to zero length on open
 ///   bit 1: no_create  — do not create if missing (return NOT_FOUND_ERROR)
-///   bit 2: no_wait    — non-blocking lock attempt; returns INFEASIBLE_ERROR on contention
+///   bit 2: no_wait    — non-blocking lock attempt; returns SYSTEM_ERROR on contention
 ///   bit 3: no_lock    — skip OS file locking entirely; caller is responsible for
 ///                       preventing concurrent access
 ///   bit 4: sync_hard  — use O_SYNC / O_DSYNC on open
@@ -43,7 +43,7 @@ pub const File = struct {
     /// (LOCK_EX for writable opens, LOCK_SH for read-only) via flock(2).
     /// Pass `options.no_lock = true` to skip locking (caller must ensure safety).
     /// Pass `options.no_wait = true` for a non-blocking attempt; returns
-    /// INFEASIBLE_ERROR immediately if the lock is held by another process.
+    /// SYSTEM_ERROR immediately if the lock is held by another opener.
     pub fn open(self: File, io: std.Io, path: []const u8, writable: bool, options: OpenOptions) Status {
         return self.vtable.open(self.ctx, io, path, writable, options);
     }
@@ -141,9 +141,10 @@ pub const StdFile = struct {
 
     /// Maps std.Io.Dir open/create errors to Status codes.
     fn mapOpenErr(err: anyerror, no_wait: bool) Status {
+        _ = no_wait;
         return switch (err) {
             error.FileNotFound => Status.init(.NOT_FOUND_ERROR),
-            error.WouldBlock => if (no_wait) Status.init(.INFEASIBLE_ERROR) else Status.init(.SYSTEM_ERROR),
+            error.WouldBlock => Status.init(.SYSTEM_ERROR),
             error.AccessDenied,
             error.PermissionDenied,
             => Status.init(.SYSTEM_ERROR),
@@ -235,7 +236,7 @@ pub const StdFile = struct {
         const n = self.file.?.readPositionalAll(io, buf, @intCast(off)) catch
             return Status.init(.SYSTEM_ERROR);
         return if (n < buf.len)
-            Status.initMsg(.BROKEN_DATA_ERROR, "short read")
+            Status.initMsg(.INFEASIBLE_ERROR, "excessive size")
         else
             Status.init(.SUCCESS);
     }
@@ -512,6 +513,7 @@ test "StdFile open/write/read/close round-trip" {
 
     const sf = try StdFile.create(std.testing.allocator);
     var f = sf.asFile();
+    defer f.deinit(std.testing.allocator);
 
     // Open for writing (create).
     var st = f.open(std.testing.io, file_name, true, .{});
@@ -536,11 +538,8 @@ test "StdFile open/write/read/close round-trip" {
     try std.testing.expect(st.isOk());
     try std.testing.expectEqualStrings(data, &buf);
 
-    // Close and destroy.
     st = f.close(std.testing.io);
     try std.testing.expect(st.isOk());
-
-    f.deinit(std.testing.allocator);
 }
 
 test "StdFile append increases logical size correctly" {
@@ -631,106 +630,80 @@ test "renameFile and removeFile" {
     }
 }
 
+/// Test helper: a file path in a fresh temporary directory, created empty.
+const LockFixture = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+
+    fn init() !LockFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const dir = try std.Io.Dir.realPathFileAlloc(tmp.dir, std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(dir);
+        const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/lock.bin", .{dir});
+        errdefer std.testing.allocator.free(path);
+        const sf = try StdFile.create(std.testing.allocator);
+        var f = sf.asFile();
+        defer f.deinit(std.testing.allocator);
+        try std.testing.expect(f.open(std.testing.io, path, true, .{ .no_lock = true }).isOk());
+        try std.testing.expect(f.close(std.testing.io).isOk());
+        return .{ .tmp = tmp, .path = path };
+    }
+
+    fn deinit(self: *LockFixture) void {
+        std.testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    /// Opens a first handle with `first`, then tries a second handle with
+    /// `second` plus no_wait, so a lock conflict fails at once instead of
+    /// blocking the test. Returns the second open's status.
+    fn second(self: *LockFixture, first_writable: bool, first: OpenOptions, second_writable: bool, second_opts: OpenOptions) !Status {
+        const sf1 = try StdFile.create(std.testing.allocator);
+        var f1 = sf1.asFile();
+        defer f1.deinit(std.testing.allocator);
+        const sf2 = try StdFile.create(std.testing.allocator);
+        var f2 = sf2.asFile();
+        defer f2.deinit(std.testing.allocator);
+        try std.testing.expect(f1.open(std.testing.io, self.path, first_writable, first).isOk());
+        defer _ = f1.close(std.testing.io);
+        var opts = second_opts;
+        opts.no_wait = true;
+        const st = f2.open(std.testing.io, self.path, second_writable, opts);
+        if (st.isOk()) _ = f2.close(std.testing.io);
+        return st;
+    }
+};
+
 test "StdFile no_lock skips flock" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path_len = try std.Io.Dir.realPathFile(tmp.dir, std.testing.io, ".", &path_buf);
-    const tmp_path = path_buf[0..path_len];
-
-    const file_name = try std.fmt.allocPrint(std.testing.allocator, "{s}/lock_test.bin", .{tmp_path});
-    defer std.testing.allocator.free(file_name);
-
-    const sf1 = try StdFile.create(std.testing.allocator);
-    var f1 = sf1.asFile();
-    defer f1.deinit(std.testing.allocator);
-
-    const sf2 = try StdFile.create(std.testing.allocator);
-    var f2 = sf2.asFile();
-    defer f2.deinit(std.testing.allocator);
-
-    // f1 acquires LOCK_EX via normal locking.
-    var st = f1.open(std.testing.io, file_name, true, .{});
-    try std.testing.expect(st.isOk());
-
-    // f2 uses no_lock=true — must succeed DESPITE f1 holding LOCK_EX.
-    // If no_lock were ignored, this would block (deadlock), proving the flag works.
-    st = f2.open(std.testing.io, file_name, true, .{ .no_lock = true });
-    try std.testing.expect(st.isOk());
-
-    _ = f1.close(std.testing.io);
-    _ = f2.close(std.testing.io);
+    var fx = try LockFixture.init();
+    defer fx.deinit();
+    // A no_lock writer holds no lock, so an exclusive writer gets in.
+    try std.testing.expect((try fx.second(true, .{ .no_lock = true }, true, .{})).isOk());
+    // A no_lock writer is not stopped by another writer's exclusive lock.
+    try std.testing.expect((try fx.second(true, .{}, true, .{ .no_lock = true })).isOk());
 }
 
-test "StdFile no_wait returns INFEASIBLE_ERROR on contention" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path_len = try std.Io.Dir.realPathFile(tmp.dir, std.testing.io, ".", &path_buf);
-    const tmp_path = path_buf[0..path_len];
-
-    const file_name = try std.fmt.allocPrint(std.testing.allocator, "{s}/lock_contention.bin", .{tmp_path});
-    defer std.testing.allocator.free(file_name);
-
-    const sf1 = try StdFile.create(std.testing.allocator);
-    var f1 = sf1.asFile();
-    defer f1.deinit(std.testing.allocator);
-
-    const sf2 = try StdFile.create(std.testing.allocator);
-    var f2 = sf2.asFile();
-    defer f2.deinit(std.testing.allocator);
-
-    // sf1 acquires LOCK_EX and holds it.
-    var st = f1.open(std.testing.io, file_name, true, .{});
-    try std.testing.expect(st.isOk());
-
-    // sf2 attempts LOCK_EX | LOCK_NB on the same file — must fail immediately.
-    st = f2.open(std.testing.io, file_name, true, .{ .no_wait = true });
-    try std.testing.expectEqual(StatusCode.INFEASIBLE_ERROR, st.code);
-
-    _ = f1.close(std.testing.io);
+test "StdFile no_wait fails at once on contention" {
+    var fx = try LockFixture.init();
+    defer fx.deinit();
+    // Upstream reports SYSTEM_ERROR on non-blocking lock contention (#22).
+    try std.testing.expectEqual(lib_common.Code.SYSTEM_ERROR, (try fx.second(true, .{}, true, .{})).code);
 }
 
 test "StdFile shared locks coexist" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fx = try LockFixture.init();
+    defer fx.deinit();
+    // Two read-only handles both take LOCK_SH.
+    try std.testing.expect((try fx.second(false, .{}, false, .{})).isOk());
+}
 
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path_len = try std.Io.Dir.realPathFile(tmp.dir, std.testing.io, ".", &path_buf);
-    const tmp_path = path_buf[0..path_len];
-
-    const file_name = try std.fmt.allocPrint(std.testing.allocator, "{s}/lock_shared.bin", .{tmp_path});
-    defer std.testing.allocator.free(file_name);
-
-    // Create the file first so read-only opens succeed.
-    {
-        const sf_init = try StdFile.create(std.testing.allocator);
-        var f_init = sf_init.asFile();
-        const st = f_init.open(std.testing.io, file_name, true, .{ .no_lock = true });
-        try std.testing.expect(st.isOk());
-        _ = f_init.close(std.testing.io);
-        f_init.deinit(std.testing.allocator);
-    }
-
-    const sf1 = try StdFile.create(std.testing.allocator);
-    var f1 = sf1.asFile();
-    defer f1.deinit(std.testing.allocator);
-
-    const sf2 = try StdFile.create(std.testing.allocator);
-    var f2 = sf2.asFile();
-    defer f2.deinit(std.testing.allocator);
-
-    // Both open read-only — LOCK_SH is compatible with another LOCK_SH.
-    var st = f1.open(std.testing.io, file_name, false, .{});
-    try std.testing.expect(st.isOk());
-
-    st = f2.open(std.testing.io, file_name, false, .{});
-    try std.testing.expect(st.isOk());
-
-    _ = f1.close(std.testing.io);
-    _ = f2.close(std.testing.io);
+test "StdFile writer and reader locks exclude each other" {
+    var fx = try LockFixture.init();
+    defer fx.deinit();
+    // Upstream differs on the status code and on same-process handles; see #22.
+    try std.testing.expect(!(try fx.second(true, .{}, false, .{})).isOk());
+    try std.testing.expect(!(try fx.second(false, .{}, true, .{})).isOk());
 }
 
 test "StdFile no_create on missing file returns NOT_FOUND_ERROR" {
@@ -761,8 +734,8 @@ test "StdFile no_create on existing file succeeds" {
         const sf2 = try StdFile.create(std.testing.allocator);
         var f2 = sf2.asFile();
         defer f2.deinit(std.testing.allocator);
-        _ = f2.open(std.testing.io, file_name, true, .{});
-        _ = f2.close(std.testing.io);
+        try std.testing.expect(f2.open(std.testing.io, file_name, true, .{}).isOk());
+        try std.testing.expect(f2.close(std.testing.io).isOk());
     }
 
     const sf = try StdFile.create(std.testing.allocator);
@@ -788,7 +761,7 @@ test "StdFile read-only open of missing file returns NOT_FOUND_ERROR" {
     try std.testing.expectEqual(lib_common.Code.NOT_FOUND_ERROR, st.code);
 }
 
-test "StdFile read beyond EOF returns BROKEN_DATA_ERROR" {
+test "StdFile read beyond EOF fails" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, std.testing.io, ".", std.testing.allocator);
@@ -800,17 +773,20 @@ test "StdFile read beyond EOF returns BROKEN_DATA_ERROR" {
         const sf = try StdFile.create(std.testing.allocator);
         var f = sf.asFile();
         defer f.deinit(std.testing.allocator);
-        _ = f.open(std.testing.io, file_name, true, .{});
-        _ = f.write(std.testing.io, 0, "hi");
-        _ = f.close(std.testing.io);
+        try std.testing.expect(f.open(std.testing.io, file_name, true, .{}).isOk());
+        try std.testing.expect(f.write(std.testing.io, 0, "hi").isOk());
+        try std.testing.expect(f.close(std.testing.io).isOk());
     }
 
     const sf2 = try StdFile.create(std.testing.allocator);
     var f2 = sf2.asFile();
     defer f2.deinit(std.testing.allocator);
-    _ = f2.open(std.testing.io, file_name, false, .{});
+    try std.testing.expect(f2.open(std.testing.io, file_name, false, .{}).isOk());
+    defer _ = f2.close(std.testing.io);
     var buf: [8]u8 = undefined;
-    const st = f2.read(std.testing.io, 0, &buf);
-    try std.testing.expectEqual(lib_common.Code.BROKEN_DATA_ERROR, st.code);
-    _ = f2.close(std.testing.io);
+    // Upstream File::Read returns INFEASIBLE_ERROR "excessive size" past EOF (#22).
+    try std.testing.expectEqual(lib_common.Code.INFEASIBLE_ERROR, f2.read(std.testing.io, 0, &buf).code);
+    var two: [2]u8 = undefined;
+    try std.testing.expect(f2.read(std.testing.io, 0, &two).isOk());
+    try std.testing.expectEqualStrings("hi", &two);
 }

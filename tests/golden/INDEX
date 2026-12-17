@@ -1,0 +1,25 @@
+# fixture status description (status: read, or parked <issue>)
+golden.tkh read HashDBM, default tuning: the production profile
+golden.tkt read TreeDBM, default tuning
+golden.tks read SkipDBM, default tuning
+golden.tkmt read TinyDBM flat file
+golden.tkmb read BabyDBM flat file
+golden.tkmc read CacheDBM flat file
+hash-history.tkh read HashDBM, 7 buckets (long chains), removals and overwrites in place
+hash-appending.tkh read HashDBM, appending mode: superseded and removal records stay in the file
+hash-ow3-ap0.tkh read HashDBM, 3-byte offsets, no alignment
+hash-ow5-ap8.tkh read HashDBM, 5-byte offsets, 256-byte alignment
+hash-rebuilt.tkh read HashDBM after the history, rebuilt with 31 buckets
+hash-unclosed.tkh read HashDBM copied after Synchronize while still open (not closed cleanly)
+hash-crc32.tkh read HashDBM with 32-bit record checksums
+hash-zlib.tkh read HashDBM with zlib-compressed records
+tree-history.tkt read TreeDBM, removals and overwrites
+tree-deep.tkt read TreeDBM, 512-byte pages, 4 branches: several levels, a third removed so pages merge
+tree-decimal.tkt read TreeDBM ordered by DecimalKeyComparator
+skip-history.tks read SkipDBM, removals and overwrites merged without a reducer: every value written is kept
+skip-reduced.tks read SkipDBM, removals and overwrites merged with ReduceToLast
+skip-tuned.tks read SkipDBM, step 2, 5 levels, 3-byte offsets, two merge generations
+skip-in-order.tks read SkipDBM written in insert_in_order mode
+tiny-history.tkmt read TinyDBM flat file after removals and overwrites
+baby-history.tkmb read BabyDBM flat file after removals and overwrites
+cache-history.tkmc read CacheDBM flat file after removals and overwrites
