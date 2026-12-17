@@ -4201,8 +4201,10 @@ pub fn reduceToTotalBigEndian(key: []const u8, values: []const []const u8, alloc
 // ---------------------------------------------------------------------------
 
 test "SkipDBM Phase 1: Constants defined" {
+    // File format constants, as upstream tkrzw_dbm_skip.cc:32-33 and
+    // tkrzw_dbm_skip_impl.cc (RECORD_MAGIC).
     try std.testing.expect(METADATA_SIZE == 128);
-    try std.testing.expect(META_MAGIC_DATA.len == 9);
+    try std.testing.expectEqualStrings("TkrzwSDB\n", META_MAGIC_DATA);
     try std.testing.expect(RECORD_MAGIC == 0xFF);
     try std.testing.expect(DEFAULT_OFFSET_WIDTH == 4);
     try std.testing.expect(DEFAULT_STEP_UNIT == 4);
@@ -4242,9 +4244,9 @@ test "SkipDBM Phase 2: powI64" {
 }
 
 test "SkipDBM Phase 2: REMOVING_VALUE constant" {
-    try std.testing.expect(REMOVING_VALUE.len == 7);
-    try std.testing.expect(REMOVING_VALUE[0] == 0xDE);
-    try std.testing.expect(REMOVING_VALUE[1] == 0xAD);
+    // The tombstone is stored in files, so every byte must be upstream's
+    // (tkrzw_dbm_skip.cc:1761: "\xDE\xAD\x00\x19\x78\x02\x11").
+    try std.testing.expectEqualSlices(u8, &.{ 0xDE, 0xAD, 0x00, 0x19, 0x78, 0x02, 0x11 }, REMOVING_VALUE);
 }
 
 // --------------------------------------------------------------------------
@@ -4472,34 +4474,45 @@ test "SkipDBM.processEach visits all records" {
         db.deinit(std.testing.io);
     }
 
-    // Process phase.
+    // Process phase. Upstream C++ ProcessEach, read-only and writable alike:
+    // ProcessEmpty, ProcessFull for k1, k2, k3 in order, ProcessEmpty
+    // (tkrzw_dbm_skip.cc:577-604; scratch/tq-skip/oracle_crud.cc). The key
+    // of the two ProcessEmpty calls is upstream's NOOP marker, not checked.
     {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
 
-        var call_count: i32 = 0;
-
-        const Proc = struct {
-            count: *i32,
-            pub fn processFull(self: @This(), _key: []const u8, _val: []const u8) RecordAction {
-                _ = _key; _ = _val;
-                self.count.* += 1;
-                return .noop;
-            }
-            pub fn processEmpty(self: @This(), _key: []const u8) RecordAction {
-                _ = self; _ = _key;
-                return .noop;
-            }
-        };
-
-        var proc: Proc = .{ .count = &call_count };
-        const st = db.processEach( std.testing.io,Proc, &proc, false);
-        try std.testing.expect(st.isOk());
-        try std.testing.expectEqual(@as(i32, 3), call_count);
+        for ([_]bool{ false, true }) |writable| {
+            var proc: TestEventProc = .{};
+            defer proc.events.deinit(alloc);
+            const st = db.processEach( std.testing.io,TestEventProc, &proc, writable);
+            try std.testing.expect(st.isOk());
+            try std.testing.expectEqualStrings("E;F k1=v1;F k2=v2;F k3=v3;E;", proc.events.items);
+        }
 
         _ = db.close(std.testing.io);
     }
 }
+
+/// Test helper: a processor that records its calls as "F key=value;" and
+/// "E;" (ProcessEmpty), or "E key;" when `empty_keys` is set.
+const TestEventProc = struct {
+    events: std.ArrayList(u8) = .empty,
+    empty_keys: bool = false,
+
+    pub fn processFull(self: *TestEventProc, key: []const u8, value: []const u8) RecordAction {
+        self.events.print(std.testing.allocator, "F {s}={s};", .{ key, value }) catch @panic("OOM");
+        return .noop;
+    }
+    pub fn processEmpty(self: *TestEventProc, key: []const u8) RecordAction {
+        if (self.empty_keys) {
+            self.events.print(std.testing.allocator, "E {s};", .{key}) catch @panic("OOM");
+        } else {
+            self.events.appendSlice(std.testing.allocator, "E;") catch @panic("OOM");
+        }
+        return .noop;
+    }
+};
 
 test "SkipDBM.processMulti processes multiple keys" {
     const alloc = std.testing.allocator;
@@ -4520,32 +4533,23 @@ test "SkipDBM.processMulti processes multiple keys" {
         db.deinit(std.testing.io);
     }
 
-    // Process phase.
+    // Process phase: each key goes to its own processor. Upstream C++
+    // ProcessMulti on the same pairs: x1 -> ProcessFull x1=val1, missing ->
+    // ProcessEmpty missing, x2 -> ProcessFull x2=val2, status SUCCESS
+    // (scratch/tq-skip/oracle_crud.cc).
     {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
 
-        var call_count: i32 = 0;
-
-        const Proc = struct {
-            count: *i32,
-            pub fn processFull(self: @This(), _key: []const u8, _val: []const u8) RecordAction {
-                _ = _key; _ = _val;
-                self.count.* += 1;
-                return .noop;
-            }
-            pub fn processEmpty(self: @This(), _key: []const u8) RecordAction {
-                _ = self; _ = _key;
-                return .noop;
-            }
-        };
-
-        var proc: Proc = .{ .count = &call_count };
-        const keys = [_][]const u8{ "x1", "x2" };
-        const procs = [_]*Proc{ &proc, &proc };
-        const st = db.processMulti( std.testing.io,Proc, &keys, &procs, false);
+        var procs = [_]TestEventProc{ .{ .empty_keys = true }, .{ .empty_keys = true }, .{ .empty_keys = true } };
+        defer for (&procs) |*p| p.events.deinit(alloc);
+        const keys = [_][]const u8{ "x1", "missing", "x2" };
+        const proc_ptrs = [_]*TestEventProc{ &procs[0], &procs[1], &procs[2] };
+        const st = db.processMulti( std.testing.io,TestEventProc, &keys, &proc_ptrs, false);
         try std.testing.expect(st.isOk());
-        try std.testing.expectEqual(@as(i32, 2), call_count);
+        try std.testing.expectEqualStrings("F x1=val1;", procs[0].events.items);
+        try std.testing.expectEqualStrings("E missing;", procs[1].events.items);
+        try std.testing.expectEqualStrings("F x2=val2;", procs[2].events.items);
 
         _ = db.close(std.testing.io);
     }
@@ -5160,8 +5164,10 @@ test "SkipDBM.pushLast: two pushes generate different keys" {
 
         try std.testing.expect(st1.isOk());
         try std.testing.expect(st2.isOk());
-        try std.testing.expectEqual(@as(usize, 8), key1.items.len);
-        try std.testing.expectEqual(@as(usize, 8), key2.items.len);
+        // Upstream C++ PushLast at 1000.0 and 2000.0 s gives these keys
+        // (scratch/tq-skip/oracle_crud2.cc).
+        try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x00, 0x17, 0x48, 0x76, 0xe8, 0x00 }, key1.items);
+        try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x00, 0x2e, 0x90, 0xed, 0xd0, 0x00 }, key2.items);
 
         @memcpy(key1_data[0..8], key1.items[0..8]);
         @memcpy(key2_data[0..8], key2.items[0..8]);
@@ -5268,6 +5274,12 @@ test "SkipDBM: set, get, remove, countSimple" {
     // flushed to the main file only on close(). get() reads from the main file, so
     // values are visible only after a close+reopen cycle. remove() appends a tombstone;
     // countSimple reflects in-memory record count during the open session.
+    // Upstream C++ on these steps: count 2 and "missing" NOT_FOUND in the
+    // first session; alpha "one" and beta "two" after reopening, remove alpha
+    // SUCCESS; after reopening alpha and "missing" NOT_FOUND, beta "two",
+    // count 1 (scratch/tq-skip/oracle_crud2.cc). The removal has a session
+    // of its own: insert_in_order needs the keys in order, and upstream
+    // applies no removal in the first cycle of an insert_in_order file.
 
     // Write phase: insert two records and verify in-memory count.
     {
@@ -5277,10 +5289,23 @@ test "SkipDBM: set, get, remove, countSimple" {
         try std.testing.expectEqual(@as(i64, 2), db.countSimple());
         // missing key is not found even before the merge.
         try std.testing.expect(db.get( std.testing.io,"missing", null).code == .NOT_FOUND_ERROR);
-        // remove appends a tombstone and succeeds.
-        try std.testing.expect(db.remove( std.testing.io,"alpha", null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
+    }
+
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+
+    // Read and remove phase.
+    {
+        var db = try openSkipDB(alloc, file_path);
+        defer db.deinit(std.testing.io);
+        try std.testing.expect(db.get( std.testing.io,"alpha", &val).isOk());
+        try std.testing.expectEqualStrings("one", val.items);
+        try std.testing.expect(db.get( std.testing.io,"beta", &val).isOk());
+        try std.testing.expectEqualStrings("two", val.items);
+        try std.testing.expect(db.remove( std.testing.io,"alpha", null).isOk());
+        try std.testing.expect(db.close(std.testing.io).isOk());
     }
 
     // Read phase: reopen after close to verify the merge result.
@@ -5288,15 +5313,11 @@ test "SkipDBM: set, get, remove, countSimple" {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
 
-        var val: std.ArrayList(u8) = .empty;
-        defer val.deinit(alloc);
-
-        // beta was set and should be readable after merge.
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"alpha", null).code);
         try std.testing.expect(db.get( std.testing.io,"beta", &val).isOk());
         try std.testing.expectEqualStrings("two", val.items);
-
-        // missing key still returns NOT_FOUND_ERROR.
-        try std.testing.expect(db.get( std.testing.io,"missing", null).code == .NOT_FOUND_ERROR);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"missing", null).code);
+        try std.testing.expectEqual(@as(i64, 1), db.countSimple());
 
         _ = db.close(std.testing.io);
     }
@@ -5331,22 +5352,22 @@ test "SkipDBM: iterator forward traversal" {
         defer iter.deinit(std.testing.io);
         try std.testing.expect(iter.first(std.testing.io).isOk());
 
-        var seen: usize = 0;
-        while (true) {
-            var key: std.ArrayList(u8) = .empty;
-            defer key.deinit(alloc);
-            var value: std.ArrayList(u8) = .empty;
-            defer value.deinit(alloc);
-
+        // Upstream C++ First/Get/Next: aaa=v1, bbb=v2, ccc=v3, then
+        // NOT_FOUND_ERROR (scratch/tq-skip/oracle_crud2.cc).
+        var seen: std.ArrayList(u8) = .empty;
+        defer seen.deinit(alloc);
+        var key: std.ArrayList(u8) = .empty;
+        defer key.deinit(alloc);
+        var value: std.ArrayList(u8) = .empty;
+        defer value.deinit(alloc);
+        for (0..4) |_| {
             const st = iter.get( std.testing.io,&key, &value);
             if (st.code == .NOT_FOUND_ERROR) break;
             try std.testing.expect(st.isOk());
-            try std.testing.expect(key.items.len > 0);
-            try std.testing.expect(value.items.len > 0);
-            seen += 1;
+            try seen.print(alloc, "{s}={s};", .{ key.items, value.items });
             _ = iter.next(std.testing.io);
         }
-        try std.testing.expectEqual(@as(usize, 3), seen);
+        try std.testing.expectEqualStrings("aaa=v1;bbb=v2;ccc=v3;", seen.items);
 
         _ = db.close(std.testing.io);
     }
@@ -5380,19 +5401,20 @@ test "SkipDBM: Zig-style Iterator iterate()" {
         var iter = try db.iterate(alloc, std.testing.io);
         defer iter.deinit(std.testing.io);
 
-        var count: usize = 0;
+        // Upstream C++ from First: aaa=v1, bbb=v2, ccc=v3.
+        var seen: std.ArrayList(u8) = .empty;
+        defer seen.deinit(alloc);
         while (try iter.next(std.testing.io)) |entry| {
-            try std.testing.expect(entry.key.len > 0);
-            try std.testing.expect(entry.value.len > 0);
-            count += 1;
+            try seen.print(alloc, "{s}={s};", .{ entry.key, entry.value });
+            if (seen.items.len > 64) break;
         }
-        try std.testing.expectEqual(@as(usize, 3), count);
+        try std.testing.expectEqualStrings("aaa=v1;bbb=v2;ccc=v3;", seen.items);
 
         _ = db.close(std.testing.io);
     }
 }
 
-test "SkipDBM: Zig-style Iterator iterateFrom(std.testing.io) with lifetime contract" {
+test "SkipDBM: Zig-style Iterator iterateFrom starts at the key" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5412,7 +5434,8 @@ test "SkipDBM: Zig-style Iterator iterateFrom(std.testing.io) with lifetime cont
         db.deinit(std.testing.io);
     }
 
-    // Read phase: iterateFrom "bbb" and demonstrate lifetime contract.
+    // Read phase: iterateFrom "bbb". Upstream C++ Jump("bbb") then Get/Next:
+    // bbb=v2, ccc=v3, end (scratch/tq-skip/oracle_crud2.cc).
     {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
@@ -5420,21 +5443,13 @@ test "SkipDBM: Zig-style Iterator iterateFrom(std.testing.io) with lifetime cont
         var iter = try db.iterateFrom( alloc, std.testing.io,"bbb");
         defer iter.deinit(std.testing.io);
 
-        const first = try iter.next(std.testing.io);
-        try std.testing.expect(first != null);
-        try std.testing.expect(std.mem.startsWith(u8, first.?.key, "b"));
-
-        // Copy the key to demonstrate the lifetime contract.
-        const key_copy = try alloc.dupe(u8, first.?.key);
-        defer alloc.free(key_copy);
-
-        // Second next() — first.?.key is now invalid, but key_copy is safe.
-        const second = try iter.next(std.testing.io);
-        try std.testing.expect(second != null);
-        try std.testing.expect(std.mem.startsWith(u8, second.?.key, "c"));
-
-        // Verify the copy is still valid.
-        try std.testing.expectEqualStrings("bbb", key_copy);
+        var seen: std.ArrayList(u8) = .empty;
+        defer seen.deinit(alloc);
+        while (try iter.next(std.testing.io)) |entry| {
+            try seen.print(alloc, "{s}={s};", .{ entry.key, entry.value });
+            if (seen.items.len > 64) break;
+        }
+        try std.testing.expectEqualStrings("bbb=v2;ccc=v3;", seen.items);
 
         _ = db.close(std.testing.io);
     }
@@ -5570,9 +5585,13 @@ test "SkipDBM.*Multi: bulk set/get/remove/append" {
             }
             records.deinit();
         }
+        // Upstream C++: NOT_FOUND_ERROR with key1=val1 and key2=val2
+        // (scratch/tq-skip/oracle_crud2.cc).
         const get_st = db.getMulti( std.testing.io,&.{ "key1", "key2", "missing" }, &records);
         try std.testing.expectEqual(Code.NOT_FOUND_ERROR, get_st.code);
         try std.testing.expectEqual(@as(usize, 2), records.count());
+        try std.testing.expectEqualStrings("val1", records.get("key1").?);
+        try std.testing.expectEqualStrings("val2", records.get("key2").?);
 
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
@@ -5586,9 +5605,16 @@ test "SkipDBM.*Multi: bulk set/get/remove/append" {
         db.deinit(std.testing.io);
     }
 
-    // Append phase: appendMulti then close to flush.
+    // Append phase: the removed keys are gone (upstream C++: key1 and key2
+    // NOT_FOUND, key3 "val3"), then appendMulti and close to flush.
     {
         var db = try openSkipDB(alloc, file_path);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"key1", null).code);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"key2", null).code);
+        var key3: std.ArrayList(u8) = .empty;
+        defer key3.deinit(alloc);
+        try std.testing.expect(db.get( std.testing.io,"key3", &key3).isOk());
+        try std.testing.expectEqualStrings("val3", key3.items);
         const app = [_][2][]const u8{.{ "key3", "_appended" }};
         try std.testing.expect(db.appendMulti( std.testing.io,&app, "").isOk());
         // Upstream merges without a reducer keep every record of a key and
@@ -5607,8 +5633,10 @@ test "SkipDBM.*Multi: bulk set/get/remove/append" {
 
         var val_buf: std.ArrayList(u8) = .empty;
         defer val_buf.deinit(alloc);
+        // Upstream C++: key3 "val3_appended" is the only record.
         try std.testing.expect(db.get( std.testing.io,"key3", &val_buf).isOk());
         try std.testing.expectEqualStrings("val3_appended", val_buf.items);
+        try std.testing.expectEqual(@as(i64, 1), db.countSimple());
 
         _ = db.close(std.testing.io);
     }
@@ -5865,6 +5893,11 @@ test "SkipDBM: rebuild prepares the next write cycle under the database lock" {
     defer db.deinit(io);
     _ = db.set(io, "one", "1", true, null);
     _ = db.set(io, "two", "2", true, null);
+    // No pending updates, so the rebuild prepares storage only once, after
+    // the merge, as upstream Rebuild calls PrepareStorage once
+    // (tkrzw_dbm_skip.cc:843). The port also prepares after merging pending
+    // updates first, which upstream does not.
+    try std.testing.expect(db.synchronize(io, false).isOk());
 
     const Probe = struct {
         var calls: usize = 0;
@@ -5878,10 +5911,12 @@ test "SkipDBM: rebuild prepares the next write cycle under the database lock" {
             }
         }
     };
+    Probe.calls = 0;
+    Probe.unlocked = 0;
     prepare_storage_hook = &Probe.check;
     defer prepare_storage_hook = null;
     try std.testing.expect(db.rebuild(io).isOk());
-    try std.testing.expect(Probe.calls >= 1);
+    try std.testing.expectEqual(@as(usize, 1), Probe.calls);
     try std.testing.expectEqual(@as(usize, 0), Probe.unlocked);
     try std.testing.expect(db.close(io).isOk());
 }
