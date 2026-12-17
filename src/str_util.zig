@@ -1,14 +1,17 @@
 const std = @import("std");
 const varint = @import("varint.zig");
 
-/// Parses a decimal integer from str, trimming leading/trailing whitespace and
+fn trimLeadingControlAndSpace(str: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < str.len and str[i] <= ' ') : (i += 1) {}
+    return str[i..];
+}
+
+/// Parses a decimal integer from str, trimming leading bytes <= 0x20 and
 /// handling an optional leading sign character. Returns defval when no digits
 /// are found. Faithful port of tkrzw StrToInt.
 pub fn strToInt(str: []const u8, defval: i64) i64 {
-    // Trim leading whitespace. std.ascii.whitespace covers the common 6 chars
-    // (space, tab, LF, CR, VT, FF); the original C++ trimmed all bytes <= 0x20
-    // (33 chars). The deviation is acceptable for human-readable integer input.
-    var rest = std.mem.trimStart(u8, str, &std.ascii.whitespace);
+    var rest = trimLeadingControlAndSpace(str);
 
     var sign: i64 = 1;
     if (rest.len > 0 and rest[0] == '-') {
@@ -18,8 +21,8 @@ pub fn strToInt(str: []const u8, defval: i64) i64 {
         rest = rest[1..];
     }
 
-    // Trim whitespace between sign and digits.
-    rest = std.mem.trimStart(u8, rest, &std.ascii.whitespace);
+    // Trim control bytes and spaces between sign and digits.
+    rest = trimLeadingControlAndSpace(rest);
 
     var has_number = false;
     var num: i64 = 0;
@@ -292,13 +295,15 @@ test "strToInt defval on empty and non-numeric" {
     try std.testing.expectEqual(@as(i64, -1), strToInt("  ", -1));
 }
 
-test "strToInt trims leading whitespace bytes" {
-    // Upstream StrToInt gives 7 for each (oracle.cc).
+test "strToInt trims leading control bytes and spaces (#19)" {
+    // Upstream StrToInt skips all bytes <= 0x20 before and after sign.
     try std.testing.expectEqual(@as(i64, 7), strToInt(" 7", 0));
     try std.testing.expectEqual(@as(i64, 7), strToInt("\t7", 0));
     try std.testing.expectEqual(@as(i64, 7), strToInt("\n7", 0));
     try std.testing.expectEqual(@as(i64, 7), strToInt("\r7", 0));
-    // Upstream differs; see #19.
+    try std.testing.expectEqual(@as(i64, 7), strToInt("\x017", 0));
+    try std.testing.expectEqual(@as(i64, -42), strToInt("\x00\x1f-\x0242", 0));
+    try std.testing.expectEqual(@as(i64, 9), strToInt("\x07+\x089", 0));
 }
 
 test "intToStrBigEndian and strToIntBigEndian round-trip" {

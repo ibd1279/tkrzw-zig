@@ -107,6 +107,7 @@ fn detectExistingNumShards(io: Io, base_path: []const u8) ScanError!u64 {
         while (end < digits.len and digits[end] >= '0' and digits[end] <= '9') : (end += 1) {}
         if (end == 0) continue;
         const n = std.fmt.parseInt(u64, digits[0..end], 10) catch continue;
+        if (n < 1) continue;
 
         if (found) |prev| {
             if (prev != n) return ScanError.Duplication;
@@ -204,9 +205,6 @@ pub const ShardDBM = struct {
         if (self.is_open) {
             return Status.initMsg(.PRECONDITION_ERROR, "opened database");
         }
-        if (num_shards == 0) {
-            return Status.initMsg(.INVALID_ARGUMENT_ERROR, "num_shards must be >= 1");
-        }
         if (num_shards > std.math.maxInt(usize)) {
             return Status.initMsg(.INVALID_ARGUMENT_ERROR, "num_shards exceeds addressable limit");
         }
@@ -222,32 +220,37 @@ pub const ShardDBM = struct {
             };
         }
 
-        // Validate num_shards against any existing shard files.
-        if (detectExistingNumShards(io, path)) |existing| {
-            if (existing != num_shards) {
-                return Status.initMsg(.DUPLICATION_ERROR, "num_shards mismatch with existing files");
+        // Match upstream ShardDBM::OpenAdvanced (#21): when num_shards >= 1 is
+        // explicitly requested, open with that count; when num_shards == 0,
+        // auto-detect from existing shard files (defaulting to 1 if none found).
+        const eff_num_shards: u64 = if (num_shards >= 1) num_shards else blk: {
+            if (detectExistingNumShards(io, path)) |existing| {
+                break :blk existing;
+            } else |err| switch (err) {
+                ScanError.NoneFound => break :blk 1,
+                ScanError.Duplication => return Status.initMsg(.DUPLICATION_ERROR, "multiple shard-count candidates"),
+                ScanError.SystemError => return Status.init(.SYSTEM_ERROR),
             }
-        } else |err| switch (err) {
-            ScanError.NoneFound => {}, // fresh database or empty directory
-            ScanError.Duplication => return Status.initMsg(.DUPLICATION_ERROR, "multiple shard-count candidates"),
-            ScanError.SystemError => return Status.init(.SYSTEM_ERROR),
+        };
+        if (eff_num_shards == 0 or eff_num_shards > std.math.maxInt(usize)) {
+            return Status.initMsg(.INVALID_ARGUMENT_ERROR, "invalid number of shards");
         }
 
         const base_dup = self.allocator.dupe(u8, path) catch
             return Status.init(.SYSTEM_ERROR);
-        const shards_buf = self.allocator.alloc(PolyDBM, @intCast(num_shards)) catch {
+        const shards_buf = self.allocator.alloc(PolyDBM, @intCast(eff_num_shards)) catch {
             self.allocator.free(base_dup);
             return Status.init(.SYSTEM_ERROR);
         };
 
-        openAllShards(self.allocator, path, num_shards, shard_opts, io, shards_buf) catch {
+        openAllShards(self.allocator, path, eff_num_shards, shard_opts, io, shards_buf) catch {
             self.allocator.free(shards_buf);
             self.allocator.free(base_dup);
             return Status.init(.SYSTEM_ERROR);
         };
 
         self.shards = shards_buf;
-        self.num_shards = num_shards;
+        self.num_shards = eff_num_shards;
         self.base_path = base_dup;
         self.writable = writable;
         self.is_open = true;
@@ -492,7 +495,7 @@ pub const ShardDBM = struct {
             return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
         }
 
-        // Create a proxy processor that forwards calls to the original processor
+        // Proxy forwards only ProcessFull, matching upstream ShardDBM::ProcessEach (#21).
         const ProxyProcessor = struct {
             original: *P,
 
@@ -500,8 +503,8 @@ pub const ShardDBM = struct {
                 return proxy.original.processFull(key, value);
             }
 
-            pub fn processEmpty(proxy: *@This(), key: []const u8) RecordAction {
-                return proxy.original.processEmpty(key);
+            pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+                return .noop;
             }
         };
 
@@ -578,12 +581,17 @@ pub const ShardDBM = struct {
         return total;
     }
 
-    /// Returns the timestamp of shard 0.
+    /// Returns the oldest (minimum) timestamp across all shards, matching upstream (#21).
     pub fn getTimestamp(self: *const Self) f64 {
         if (!self.is_open or self.shards.len == 0) {
             return 0.0;
         }
-        return self.shards[0].getTimestamp();
+        var min_ts = self.shards[0].getTimestamp();
+        for (self.shards[1..]) |*shard| {
+            const ts = shard.getTimestamp();
+            if (std.math.isNan(min_ts) or ts < min_ts) min_ts = ts;
+        }
+        return min_ts;
     }
 
     /// Returns whether any shard needs to be rebuilt.
@@ -693,9 +701,8 @@ pub const ShardDBM = struct {
     /// \param io Io handle for file operations
     /// \return Number of shards, or error
     pub fn getNumberOfShards(path: []const u8, io: std.Io) !u64 {
-
         return detectExistingNumShards(io, path) catch |err| switch (err) {
-            ScanError.NoneFound => return 0,
+            ScanError.NoneFound => return error.NotFound,
             ScanError.Duplication => return error.DuplicationError,
             ScanError.SystemError => return error.SystemError,
         };
@@ -710,13 +717,11 @@ pub const ShardDBM = struct {
     pub fn restoreDatabase(old_path: []const u8, new_path: []const u8, io: std.Io) Status {
 
         // Get number of shards from old location
-        const num_shards = getNumberOfShards(old_path, io) catch {
-            return Status.init(.SYSTEM_ERROR);
+        const num_shards = getNumberOfShards(old_path, io) catch |err| switch (err) {
+            error.NotFound => return Status.initMsg(.NOT_FOUND_ERROR, "no shard files found"),
+            error.DuplicationError => return Status.initMsg(.DUPLICATION_ERROR, "multiple shard-count candidates"),
+            else => return Status.init(.SYSTEM_ERROR),
         };
-
-        if (num_shards == 0) {
-            return Status.initMsg(.NOT_FOUND_ERROR, "no shard files found");
-        }
 
         // Create destination directory if it doesn't exist
         const dest_dir = std.fs.path.dirname(new_path) orelse ".";
@@ -763,13 +768,11 @@ pub const ShardDBM = struct {
     pub fn renameDatabase(old_path: []const u8, new_path: []const u8, io: std.Io) Status {
 
         // Get number of shards from old location
-        const num_shards = getNumberOfShards(old_path, io) catch {
-            return Status.init(.SYSTEM_ERROR);
+        const num_shards = getNumberOfShards(old_path, io) catch |err| switch (err) {
+            error.NotFound => return Status.initMsg(.NOT_FOUND_ERROR, "no shard files found"),
+            error.DuplicationError => return Status.initMsg(.DUPLICATION_ERROR, "multiple shard-count candidates"),
+            else => return Status.init(.SYSTEM_ERROR),
         };
-
-        if (num_shards == 0) {
-            return Status.initMsg(.NOT_FOUND_ERROR, "no shard files found");
-        }
 
         // Create destination directory if it doesn't exist
         const dest_dir = std.fs.path.dirname(new_path) orelse ".";
@@ -1045,6 +1048,13 @@ pub const ShardCursor = struct {
 
         const get_status = min_slot_ptr.iter.get(self.allocator, io, &key_list, &value_list);
         if (!get_status.isOk()) {
+            if (get_status.code == .NOT_FOUND_ERROR) {
+                self.popHeap();
+                if (self.heap.len == 0) {
+                    return Status.init(.NOT_FOUND_ERROR);
+                }
+                return Status.init(.SUCCESS);
+            }
             return get_status;
         }
 
@@ -2413,6 +2423,67 @@ test "ShardDBM.iterate() empty database" {
 
     try std.testing.expect(try iter.next(std.testing.io) == null);
     try std.testing.expect(try iter.next(std.testing.io) == null);
+}
+
+test "ShardDBM: #21 parity (getNumberOfShards NotFound, processEach empty calls, oldest timestamp)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base_path = try shardTestPath(alloc, io, tmp, "parity21.tkh");
+    defer alloc.free(base_path);
+
+    // 1. getNumberOfShards returns error.NotFound when no shard files exist.
+    try std.testing.expectError(error.NotFound, ShardDBM.getNumberOfShards(base_path, io));
+
+    // 2. Open with 2 shards, check processEach calls processEmpty exactly 2 times (not 6).
+    const db = try ShardDBM.init(alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.open(alloc, io, base_path, 2, true, .{ .num_buckets = 16 }).isOk());
+    try std.testing.expect(db.set(io, "a", "1", true).isOk());
+    try std.testing.expect(db.set(io, "b", "2", true).isOk());
+
+    const Counter = struct {
+        full: usize = 0,
+        empty: usize = 0,
+        pub fn processFull(self: *@This(), _: []const u8, _: []const u8) RecordAction {
+            self.full += 1;
+            return .noop;
+        }
+        pub fn processEmpty(self: *@This(), _: []const u8) RecordAction {
+            self.empty += 1;
+            return .noop;
+        }
+    };
+    var counter: Counter = .{};
+    const st = try db.processEach(io, Counter, &counter, false);
+    try std.testing.expect(st.isOk());
+    try std.testing.expectEqual(@as(usize, 2), counter.full);
+    try std.testing.expectEqual(@as(usize, 2), counter.empty);
+
+    // 3. getTimestamp returns the minimum (oldest) timestamp across all shards.
+    db.shards[0].backend.hash.impl.timestamp = 2_000_000;
+    db.shards[1].backend.hash.impl.timestamp = 1_000_000;
+    try std.testing.expectEqual(@as(f64, 1.0), db.getTimestamp());
+
+    try std.testing.expect(db.close(io).isOk());
+
+    // 4. Reopening with num_shards = 0 auto-detects the existing 2 shards;
+    //    opening with an explicit different num_shards (3) succeeds like upstream.
+    {
+        const db_auto = try ShardDBM.init(alloc);
+        defer db_auto.deinit(io);
+        try std.testing.expect(db_auto.open(alloc, io, base_path, 0, false, .{}).isOk());
+        try std.testing.expectEqual(@as(u64, 2), db_auto.num_shards);
+        try std.testing.expect(db_auto.close(io).isOk());
+    }
+    {
+        const db_diff = try ShardDBM.init(alloc);
+        defer db_diff.deinit(io);
+        try std.testing.expect(db_diff.open(alloc, io, base_path, 3, true, .{ .num_buckets = 16 }).isOk());
+        try std.testing.expectEqual(@as(u64, 3), db_diff.num_shards);
+        try std.testing.expect(db_diff.close(io).isOk());
+    }
 }
 
 // [DONE:wave.5.1]

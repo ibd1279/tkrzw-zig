@@ -6,7 +6,7 @@ pub const StatusCode = lib_common.Code;
 /// Bit-flag options for File.open, matching the C++ OpenOptions bit positions.
 ///   bit 0: truncate   — truncate file to zero length on open
 ///   bit 1: no_create  — do not create if missing (return NOT_FOUND_ERROR)
-///   bit 2: no_wait    — non-blocking lock attempt; returns INFEASIBLE_ERROR on contention
+///   bit 2: no_wait    — non-blocking lock attempt; returns SYSTEM_ERROR on contention
 ///   bit 3: no_lock    — skip OS file locking entirely; caller is responsible for
 ///                       preventing concurrent access
 ///   bit 4: sync_hard  — use O_SYNC / O_DSYNC on open
@@ -43,7 +43,7 @@ pub const File = struct {
     /// (LOCK_EX for writable opens, LOCK_SH for read-only) via flock(2).
     /// Pass `options.no_lock = true` to skip locking (caller must ensure safety).
     /// Pass `options.no_wait = true` for a non-blocking attempt; returns
-    /// INFEASIBLE_ERROR immediately if the lock is held by another process.
+    /// SYSTEM_ERROR immediately if the lock is held by another opener.
     pub fn open(self: File, io: std.Io, path: []const u8, writable: bool, options: OpenOptions) Status {
         return self.vtable.open(self.ctx, io, path, writable, options);
     }
@@ -141,9 +141,10 @@ pub const StdFile = struct {
 
     /// Maps std.Io.Dir open/create errors to Status codes.
     fn mapOpenErr(err: anyerror, no_wait: bool) Status {
+        _ = no_wait;
         return switch (err) {
             error.FileNotFound => Status.init(.NOT_FOUND_ERROR),
-            error.WouldBlock => if (no_wait) Status.init(.INFEASIBLE_ERROR) else Status.init(.SYSTEM_ERROR),
+            error.WouldBlock => Status.init(.SYSTEM_ERROR),
             error.AccessDenied,
             error.PermissionDenied,
             => Status.init(.SYSTEM_ERROR),
@@ -235,7 +236,7 @@ pub const StdFile = struct {
         const n = self.file.?.readPositionalAll(io, buf, @intCast(off)) catch
             return Status.init(.SYSTEM_ERROR);
         return if (n < buf.len)
-            Status.initMsg(.BROKEN_DATA_ERROR, "short read")
+            Status.initMsg(.INFEASIBLE_ERROR, "excessive size")
         else
             Status.init(.SUCCESS);
     }
@@ -686,11 +687,8 @@ test "StdFile no_lock skips flock" {
 test "StdFile no_wait fails at once on contention" {
     var fx = try LockFixture.init();
     defer fx.deinit();
-    // The port's flock locks conflict between two handles of one process;
-    // upstream's fcntl locks do not, and upstream reports SYSTEM_ERROR for a
-    // lock held by another process where the port reports INFEASIBLE_ERROR.
-    // Upstream differs; see #22.
-    try std.testing.expect(!(try fx.second(true, .{}, true, .{})).isOk());
+    // Upstream reports SYSTEM_ERROR on non-blocking lock contention (#22).
+    try std.testing.expectEqual(lib_common.Code.SYSTEM_ERROR, (try fx.second(true, .{}, true, .{})).code);
 }
 
 test "StdFile shared locks coexist" {
@@ -786,8 +784,8 @@ test "StdFile read beyond EOF fails" {
     try std.testing.expect(f2.open(std.testing.io, file_name, false, .{}).isOk());
     defer _ = f2.close(std.testing.io);
     var buf: [8]u8 = undefined;
-    // Upstream differs; see #22.
-    try std.testing.expect(!f2.read(std.testing.io, 0, &buf).isOk());
+    // Upstream File::Read returns INFEASIBLE_ERROR "excessive size" past EOF (#22).
+    try std.testing.expectEqual(lib_common.Code.INFEASIBLE_ERROR, f2.read(std.testing.io, 0, &buf).code);
     var two: [2]u8 = undefined;
     try std.testing.expect(f2.read(std.testing.io, 0, &two).isOk());
     try std.testing.expectEqualStrings("hi", &two);
