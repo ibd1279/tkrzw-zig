@@ -2646,125 +2646,9 @@ fn writeRecordImpl(impl: *SkipDBMImpl, io: std.Io, file: File, key: []const u8, 
 // Processors for atomic and queue operations (compareExchange, increment, popFirst)
 // ---------------------------------------------------------------------------
 
-pub const ProcessorCompareExchange = struct {
-    status: *Status,
-    expected: dbm_mod.CompareExpected,
-    desired: dbm_mod.CompareDesired,
-    actual_out: ?*std.ArrayList(u8),
-    found_out: ?*bool,
-    allocator: std.mem.Allocator,
-
-    pub fn processFull(self: @This(), key: []const u8, value: []const u8) RecordAction {
-        _ = key;
-        if (self.found_out) |f| f.* = true;
-        if (self.actual_out) |ao| {
-            ao.clearRetainingCapacity();
-            ao.appendSlice(self.allocator, value) catch {
-                self.status.* = Status.init(.SYSTEM_ERROR);
-                return .noop;
-            };
-        }
-        const expected_match = switch (self.expected) {
-            .absent => false,
-            .any => true,
-            .exact => |exp| std.mem.eql(u8, value, exp),
-        };
-        if (!expected_match) {
-            self.status.* = Status.init(.INFEASIBLE_ERROR);
-            return .noop;
-        }
-        return switch (self.desired) {
-            .remove => .remove,
-            .noop => .noop,
-            .set => |s| RecordAction{ .set = s },
-        };
-    }
-
-    pub fn processEmpty(self: @This(), key: []const u8) RecordAction {
-        _ = key;
-        if (self.found_out) |f| f.* = false;
-        if (self.actual_out) |ao| {
-            ao.clearRetainingCapacity();
-        }
-        const expected_match = switch (self.expected) {
-            .absent => true,
-            .any => false,
-            .exact => false,
-        };
-        if (!expected_match) {
-            self.status.* = Status.init(.INFEASIBLE_ERROR);
-            return .noop;
-        }
-        return switch (self.desired) {
-            .remove => .noop,
-            .noop => .noop,
-            .set => |s| RecordAction{ .set = s },
-        };
-    }
-};
-
-pub const ProcessorIncrement = struct {
-    status: *Status,
-    delta: i64,
-    current_out: ?*i64,
-    initial: i64,
-    result_buf: [8]u8 = @splat(0),
-    result_slice: []const u8 = &[_]u8{},
-
-    // Pointer receiver: the encoded value is returned as a slice, so its
-    // buffer must outlive this call. It lives in the processor (as in HashDBM)
-    // and would be a copy's stack frame under a by-value receiver.
-    pub fn processFull(self: *ProcessorIncrement, key: []const u8, value: []const u8) RecordAction {
-        _ = key;
-        const current = @as(i64, @bitCast(str_util.strToIntBigEndian(value)));
-        if (self.delta == lib_common.INT64MIN) {
-            if (self.current_out) |c| c.* = current;
-            return .noop;
-        }
-        const new_val = current +% self.delta;
-        const enc_val = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &self.result_buf);
-        self.result_slice = enc_val;
-        if (self.current_out) |c| c.* = new_val;
-        return RecordAction{ .set = self.result_slice };
-    }
-
-    pub fn processEmpty(self: *ProcessorIncrement, key: []const u8) RecordAction {
-        _ = key;
-        if (self.delta == lib_common.INT64MIN) {
-            if (self.current_out) |c| c.* = self.initial;
-            return .noop;
-        }
-        const new_val = self.initial +% self.delta;
-        const enc_val = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &self.result_buf);
-        self.result_slice = enc_val;
-        if (self.current_out) |c| c.* = new_val;
-        return RecordAction{ .set = self.result_slice };
-    }
-};
-
-pub const ProcessorPopFirst = struct {
-    key_out: ?*std.ArrayList(u8),
-    value_out: ?*std.ArrayList(u8),
-    allocator: std.mem.Allocator,
-
-    pub fn processFull(self: @This(), key: []const u8, value: []const u8) RecordAction {
-        if (self.key_out) |ko| {
-            ko.clearRetainingCapacity();
-            ko.appendSlice(self.allocator, key) catch {};
-        }
-        if (self.value_out) |vo| {
-            vo.clearRetainingCapacity();
-            vo.appendSlice(self.allocator, value) catch {};
-        }
-        return .remove;
-    }
-
-    pub fn processEmpty(self: @This(), key: []const u8) RecordAction {
-        _ = self;
-        _ = key;
-        return .noop;
-    }
-};
+pub const ProcessorCompareExchange = dbm_mod.ProcessorCompareExchange;
+pub const ProcessorIncrement = dbm_mod.ProcessorIncrement;
+pub const ProcessorPopFirst = dbm_mod.ProcessorPopFirst;
 
 // ---------------------------------------------------------------------------
 // Public SkipDBM Wrapper and Iterator (Phase 15 stubs)
@@ -4016,12 +3900,16 @@ pub const SkipDBM = struct {
         key_out: ?*std.ArrayList(u8),
         value_out: ?*std.ArrayList(u8),
     ) Status {
+        var status = Status.init(.SUCCESS);
         var proc = ProcessorPopFirst{
+            .status = &status,
             .key_out = key_out,
             .value_out = value_out,
             .allocator = self.allocator,
         };
-        return self.processFirst( io,ProcessorPopFirst, &proc, true);
+        const st = self.processFirst(io, ProcessorPopFirst, &proc, true);
+        if (!st.isOk()) return st;
+        return status;
     }
 
     /// Push a value at the lexicographic end using a timestamp-based key.
@@ -5941,43 +5829,6 @@ test "SkipDBM.Cursor: previous traversal" {
 
         _ = db.close(std.testing.io);
     }
-}
-
-/// The value an increment processor hands back is stored by the database
-/// after the processor call has returned, so it must point into the
-/// processor itself, never into the call's own stack frame.
-fn expectIncrementValueInProcessor(proc: *const ProcessorIncrement, value: []const u8) !void {
-    const lo = @intFromPtr(proc);
-    const hi = lo + @sizeOf(ProcessorIncrement);
-    const p = @intFromPtr(value.ptr);
-    try std.testing.expect(p >= lo and p + value.len <= hi);
-}
-
-test "SkipDBM.ProcessorIncrement: the set value outlives the processor call" {
-    var status = Status.init(.SUCCESS);
-    var current: i64 = undefined;
-    var proc = ProcessorIncrement{
-        .status = &status,
-        .delta = 3,
-        .current_out = &current,
-        .initial = 10,
-    };
-
-    // Fresh key: initial + delta.
-    const fresh = proc.processEmpty("counter");
-    try expectIncrementValueInProcessor(&proc, fresh.set);
-    try std.testing.expectEqual(@as(i64, 13), current);
-    const fresh_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(fresh.set)));
-    try std.testing.expectEqual(@as(i64, 13), fresh_stored);
-
-    // Existing key: current + delta.
-    var buf: [8]u8 = undefined;
-    const ten = str_util.intToStrBigEndian(10, 8, &buf);
-    const full = proc.processFull("counter", ten);
-    try expectIncrementValueInProcessor(&proc, full.set);
-    try std.testing.expectEqual(@as(i64, 13), current);
-    const full_stored = @as(i64, @bitCast(str_util.strToIntBigEndian(full.set)));
-    try std.testing.expectEqual(@as(i64, 13), full_stored);
 }
 
 test "SkipDBM: rebuild prepares the next write cycle under the database lock" {

@@ -2890,28 +2890,17 @@ pub const TreeDBM = struct {
     }
 
     pub fn append(self: *TreeDBM, io: std.Io, key: []const u8, value: []const u8, delim: []const u8) Status {
-        const AppendProc = struct {
-            value: []const u8,
-            delim: []const u8,
-            allocator: Allocator,
-            combined: ?[]u8 = null,
-
-            pub fn processFull(ap: *@This(), _: []const u8, existing: []const u8) RecordAction {
-                const new_buf = ap.allocator.alloc(u8, existing.len + ap.delim.len + ap.value.len) catch return .noop;
-                @memcpy(new_buf[0..existing.len], existing);
-                @memcpy(new_buf[existing.len .. existing.len + ap.delim.len], ap.delim);
-                @memcpy(new_buf[existing.len + ap.delim.len ..], ap.value);
-                ap.combined = new_buf;
-                return RecordAction{ .set = new_buf };
-            }
-
-            pub fn processEmpty(ap: *@This(), _: []const u8) RecordAction {
-                return RecordAction{ .set = ap.value };
-            }
+        var status = Status.init(.SUCCESS);
+        var proc = dbm.ProcessorAppend{
+            .status = &status,
+            .value = value,
+            .delim = delim,
+            .allocator = self.impl.allocator,
         };
-        var proc = AppendProc{ .value = value, .delim = delim, .allocator = self.impl.allocator };
-        defer if (proc.combined) |c| self.impl.allocator.free(c);
-        return self.impl.processImpl( io,key, &proc, true);
+        defer proc.deinit();
+        const st = self.impl.processImpl(io, key, &proc, true);
+        if (!st.isOk()) return st;
+        return status;
     }
 
     /// Fetches values for each key in `keys`, inserting found entries into `records`.
@@ -3008,148 +2997,50 @@ pub const TreeDBM = struct {
         actual_out: ?*std.ArrayList(u8),
         found_out: ?*bool,
     ) Status {
-        const CmpExchProc = struct {
-            status: Status = Status.init(.SUCCESS),
-            expected: dbm.CompareExpected,
-            desired: dbm.CompareDesired,
-            allocator: Allocator,
-            actual_out: ?*std.ArrayList(u8),
-            found_out: ?*bool,
-
-            pub fn processFull(p: *@This(), _: []const u8, value: []const u8) RecordAction {
-                if (p.found_out) |f| f.* = true;
-                if (p.actual_out) |ao| {
-                    ao.clearRetainingCapacity();
-                    ao.appendSlice(p.allocator, value) catch {
-                        p.status = Status.init(.SYSTEM_ERROR);
-                        return .noop;
-                    };
-                }
-                const match = switch (p.expected) {
-                    .absent => false,
-                    .any => true,
-                    .exact => |ev| std.mem.eql(u8, ev, value),
-                };
-                if (!match) {
-                    p.status = Status.init(.INFEASIBLE_ERROR);
-                    return .noop;
-                }
-                return switch (p.desired) {
-                    .remove => .remove,
-                    .noop => .noop,
-                    .set => |s| RecordAction{ .set = s },
-                };
-            }
-
-            pub fn processEmpty(p: *@This(), _: []const u8) RecordAction {
-                if (p.found_out) |f| f.* = false;
-                const match = switch (p.expected) {
-                    .absent => true,
-                    .any => false,
-                    .exact => false,
-                };
-                if (!match) {
-                    p.status = Status.init(.INFEASIBLE_ERROR);
-                    return .noop;
-                }
-                return switch (p.desired) {
-                    .remove => .noop,
-                    .noop => .noop,
-                    .set => |s| RecordAction{ .set = s },
-                };
-            }
-        };
-        var proc = CmpExchProc{
+        var status = Status.init(.SUCCESS);
+        var proc = dbm.ProcessorCompareExchange{
+            .status = &status,
             .expected = expected,
             .desired = desired,
-            .allocator = self.impl.allocator,
             .actual_out = actual_out,
             .found_out = found_out,
+            .allocator = self.impl.allocator,
         };
-        const st = self.impl.processImpl( io,key, &proc, true);
+        const st = self.impl.processImpl(io, key, &proc, true);
         if (!st.isOk()) return st;
-        return proc.status;
+        return status;
     }
 
     pub fn increment(self: *TreeDBM, io: std.Io, key: []const u8, delta: i64, current_out: ?*i64, initial: i64) Status {
-        const IncrProc = struct {
-            status: Status = Status.init(.SUCCESS),
-            delta: i64,
-            current_out: ?*i64,
-            initial: i64,
-            result_buf: [8]u8 = @splat(0),
-            result_slice: []const u8 = &[_]u8{},
-
-            pub fn processFull(p: *@This(), _: []const u8, value: []const u8) RecordAction {
-                const current = @as(i64, @bitCast(str_util.strToIntBigEndian(value)));
-                if (p.delta == lib_common.INT64MIN) {
-                    if (p.current_out) |c| c.* = current;
-                    return .noop;
-                }
-                const new_val = current +% p.delta;
-                const enc = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &p.result_buf);
-                p.result_slice = enc;
-                if (p.current_out) |c| c.* = new_val;
-                return RecordAction{ .set = p.result_slice };
-            }
-
-            pub fn processEmpty(p: *@This(), _: []const u8) RecordAction {
-                if (p.delta == lib_common.INT64MIN) {
-                    if (p.current_out) |c| c.* = p.initial;
-                    return .noop;
-                }
-                const new_val = p.initial +% p.delta;
-                const enc = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &p.result_buf);
-                p.result_slice = enc;
-                if (p.current_out) |c| c.* = new_val;
-                return RecordAction{ .set = p.result_slice };
-            }
+        var status = Status.init(.SUCCESS);
+        var proc = dbm.ProcessorIncrement{
+            .status = &status,
+            .delta = delta,
+            .current_out = current_out,
+            .initial = initial,
         };
-        var proc = IncrProc{ .delta = delta, .current_out = current_out, .initial = initial };
-        const st = self.impl.processImpl( io,key, &proc, true);
+        const st = self.impl.processImpl(io, key, &proc, true);
         if (!st.isOk()) return st;
-        return proc.status;
+        return status;
     }
 
     pub fn incrementSimple(self: *TreeDBM, io: std.Io, key: []const u8, delta: i64, initial: i64) i64 {
         var result: i64 = initial;
-        _ = self.increment( io,key, delta, &result, initial);
+        _ = self.increment(io, key, delta, &result, initial);
         return result;
     }
 
     pub fn popFirst(self: *TreeDBM, io: std.Io, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
-        const PopProc = struct {
-            status: Status = Status.init(.SUCCESS),
-            key_out: ?*std.ArrayList(u8),
-            value_out: ?*std.ArrayList(u8),
-            allocator: Allocator,
-
-            pub fn processFull(p: *@This(), k: []const u8, v: []const u8) RecordAction {
-                if (p.key_out) |ko| {
-                    ko.clearRetainingCapacity();
-                    ko.appendSlice(p.allocator, k) catch {
-                        p.status = Status.init(.SYSTEM_ERROR);
-                        return .noop;
-                    };
-                }
-                if (p.value_out) |vo| {
-                    vo.clearRetainingCapacity();
-                    vo.appendSlice(p.allocator, v) catch {
-                        p.status = Status.init(.SYSTEM_ERROR);
-                        return .noop;
-                    };
-                }
-                return .remove;
-            }
-
-            pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
-                return .noop;
-            }
+        var status = Status.init(.SUCCESS);
+        var proc = dbm.ProcessorPopFirst{
+            .status = &status,
+            .key_out = key_out,
+            .value_out = value_out,
+            .allocator = self.impl.allocator,
         };
-        var proc = PopProc{ .key_out = key_out, .value_out = value_out, .allocator = self.impl.allocator };
-        const st = self.impl.processFirstImpl( io,&proc, true);
+        const st = self.impl.processFirstImpl(io, &proc, true);
         if (!st.isOk()) return st;
-        return proc.status;
+        return status;
     }
 
     pub fn pushLast(self: *TreeDBM, io: std.Io, value: []const u8, wtime: f64, key_out: ?*std.ArrayList(u8)) Status {

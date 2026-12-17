@@ -2673,166 +2673,11 @@ const HashDBMImpl = struct {
 // Built-in processors
 // ---------------------------------------------------------------------------
 
-const ProcessorGet = struct {
-    status: *Status,
-    value: ?*std.ArrayList(u8),
-    allocator: std.mem.Allocator,
-
-    pub fn processFull(self: *ProcessorGet, key: []const u8, value: []const u8) RecordAction {
-        _ = key;
-        if (self.value) |v| {
-            v.clearRetainingCapacity();
-            v.appendSlice(self.allocator, value) catch {
-                self.status.* = Status.init(.SYSTEM_ERROR);
-                return .noop;
-            };
-        }
-        self.status.* = Status.init(.SUCCESS);
-        return .noop;
-    }
-
-    pub fn processEmpty(self: *ProcessorGet, key: []const u8) RecordAction {
-        _ = key;
-        self.status.* = Status.init(.NOT_FOUND_ERROR);
-        return .noop;
-    }
-};
-
-const ProcessorSet = struct {
-    status: *Status,
-    value: []const u8,
-    overwrite: bool,
-    old_value: ?*std.ArrayList(u8),
-    allocator: std.mem.Allocator,
-
-    pub fn processFull(self: *ProcessorSet, key: []const u8, value: []const u8) RecordAction {
-        _ = key;
-        if (self.old_value) |ov| {
-            ov.clearRetainingCapacity();
-            ov.appendSlice(self.allocator, value) catch {
-                self.status.* = Status.init(.SYSTEM_ERROR);
-                return .noop;
-            };
-        }
-        if (self.overwrite) {
-            return RecordAction{ .set = self.value };
-        }
-        self.status.* = Status.init(.DUPLICATION_ERROR);
-        return .noop;
-    }
-
-    pub fn processEmpty(self: *ProcessorSet, key: []const u8) RecordAction {
-        _ = key;
-        return RecordAction{ .set = self.value };
-    }
-};
-
-const ProcessorRemove = struct {
-    status: *Status,
-
-    pub fn processFull(self: *ProcessorRemove, key: []const u8, value: []const u8) RecordAction {
-        _ = self;
-        _ = key;
-        _ = value;
-        return .remove;
-    }
-
-    pub fn processEmpty(self: *ProcessorRemove, key: []const u8) RecordAction {
-        _ = key;
-        self.status.* = Status.init(.NOT_FOUND_ERROR);
-        return .noop;
-    }
-};
-
-const ProcessorCompareExchange = struct {
-    status: *Status,
-    expected: dbm_mod.CompareExpected,
-    desired: dbm_mod.CompareDesired,
-    allocator: std.mem.Allocator,
-    actual_out: ?*std.ArrayList(u8) = null,
-    found_out: ?*bool = null,
-
-    pub fn processFull(self: *ProcessorCompareExchange, key: []const u8, value: []const u8) RecordAction {
-        _ = key;
-        if (self.found_out) |f| f.* = true;
-        if (self.actual_out) |ao| {
-            ao.clearRetainingCapacity();
-            ao.appendSlice(self.allocator, value) catch {
-                self.status.* = Status.init(.SYSTEM_ERROR);
-                return .noop;
-            };
-        }
-        const expected_match = switch (self.expected) {
-            .absent => false,
-            .any => true,
-            .exact => |exp| std.mem.eql(u8, value, exp),
-        };
-        if (!expected_match) {
-            self.status.* = Status.init(.INFEASIBLE_ERROR);
-            return .noop;
-        }
-        return switch (self.desired) {
-            .remove => .remove,
-            .noop => .noop,
-            .set => |s| RecordAction{ .set = s },
-        };
-    }
-
-    pub fn processEmpty(self: *ProcessorCompareExchange, key: []const u8) RecordAction {
-        _ = key;
-        if (self.found_out) |f| f.* = false;
-        const expected_match = switch (self.expected) {
-            .absent => true,
-            .any => false,
-            .exact => false,
-        };
-        if (!expected_match) {
-            self.status.* = Status.init(.INFEASIBLE_ERROR);
-            return .noop;
-        }
-        return switch (self.desired) {
-            .remove => .noop,
-            .noop => .noop,
-            .set => |s| RecordAction{ .set = s },
-        };
-    }
-};
-
-const ProcessorIncrement = struct {
-    status: *Status,
-    delta: i64,
-    current_out: ?*i64,
-    initial: i64,
-    result_buf: [8]u8 = @splat(0),
-    result_slice: []const u8 = &[_]u8{},
-
-    pub fn processFull(self: *ProcessorIncrement, key: []const u8, value: []const u8) RecordAction {
-        _ = key;
-        const current = @as(i64, @bitCast(str_util.strToIntBigEndian(value)));
-        if (self.delta == lib_common.INT64MIN) {
-            if (self.current_out) |c| c.* = current;
-            return .noop;
-        }
-        const new_val = current +% self.delta;
-        const enc = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &self.result_buf);
-        self.result_slice = enc;
-        if (self.current_out) |c| c.* = new_val;
-        return RecordAction{ .set = self.result_slice };
-    }
-
-    pub fn processEmpty(self: *ProcessorIncrement, key: []const u8) RecordAction {
-        _ = key;
-        if (self.delta == lib_common.INT64MIN) {
-            if (self.current_out) |c| c.* = self.initial;
-            return .noop;
-        }
-        const new_val = self.initial +% self.delta;
-        const enc = str_util.intToStrBigEndian(@as(u64, @bitCast(new_val)), 8, &self.result_buf);
-        self.result_slice = enc;
-        if (self.current_out) |c| c.* = new_val;
-        return RecordAction{ .set = self.result_slice };
-    }
-};
+const ProcessorGet = dbm_mod.ProcessorGet;
+const ProcessorSet = dbm_mod.ProcessorSet;
+const ProcessorRemove = dbm_mod.ProcessorRemove;
+const ProcessorCompareExchange = dbm_mod.ProcessorCompareExchange;
+const ProcessorIncrement = dbm_mod.ProcessorIncrement;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -2966,40 +2811,14 @@ pub const HashDBM = struct {
     }
 
     pub fn append(self: *HashDBM, io: std.Io, key: []const u8, value: []const u8, delim: []const u8) Status {
-        const AppendProc = struct {
-            value: []const u8,
-            delim: []const u8,
-            status: *Status,
-            allocator: std.mem.Allocator,
-            combined: ?[]u8 = null,
-
-            pub fn processFull(ap: *@This(), key2: []const u8, existing: []const u8) RecordAction {
-                _ = key2;
-                const new_buf = ap.allocator.alloc(u8, existing.len + ap.delim.len + ap.value.len) catch {
-                    ap.status.* = Status.init(.SYSTEM_ERROR);
-                    return .noop;
-                };
-                @memcpy(new_buf[0..existing.len], existing);
-                @memcpy(new_buf[existing.len .. existing.len + ap.delim.len], ap.delim);
-                @memcpy(new_buf[existing.len + ap.delim.len ..], ap.value);
-                ap.combined = new_buf;
-                return RecordAction{ .set = new_buf };
-            }
-
-            pub fn processEmpty(ap: *@This(), key2: []const u8) RecordAction {
-                _ = key2;
-                return RecordAction{ .set = ap.value };
-            }
-        };
-
         var status = Status.init(.SUCCESS);
-        var proc = AppendProc{
+        var proc = dbm_mod.ProcessorAppend{
+            .status = &status,
             .value = value,
             .delim = delim,
-            .status = &status,
             .allocator = self.allocator,
         };
-        defer if (proc.combined) |buf| self.allocator.free(buf);
+        defer proc.deinit();
         const st = self.impl.process(io, key, &proc, true);
         if (!st.isOk()) return st;
         return status;
@@ -3636,44 +3455,16 @@ pub const HashDBM = struct {
     }
 
     pub fn popFirst(self: *HashDBM, io: std.Io, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
-        const PopFirstProc = struct {
-            status: *Status,
-            key_out: ?*std.ArrayList(u8),
-            value_out: ?*std.ArrayList(u8),
-            allocator: std.mem.Allocator,
-
-            pub fn processFull(ap: *@This(), key2: []const u8, value2: []const u8) RecordAction {
-                if (ap.key_out) |ko| {
-                    ko.clearRetainingCapacity();
-                    ko.appendSlice(ap.allocator, key2) catch {
-                        ap.status.* = Status.init(.SYSTEM_ERROR);
-                        return .noop;
-                    };
-                }
-                if (ap.value_out) |vo| {
-                    vo.clearRetainingCapacity();
-                    vo.appendSlice(ap.allocator, value2) catch {
-                        ap.status.* = Status.init(.SYSTEM_ERROR);
-                        return .noop;
-                    };
-                }
-                return .remove;
-            }
-
-            pub fn processEmpty(ap: *@This(), key2: []const u8) RecordAction {
-                _ = ap;
-                _ = key2;
-                return .noop;
-            }
-        };
         var status = Status.init(.SUCCESS);
-        var proc = PopFirstProc{
+        var proc = dbm_mod.ProcessorPopFirst{
             .status = &status,
             .key_out = key_out,
             .value_out = value_out,
             .allocator = self.allocator,
         };
-        return self.impl.processFirst(io, &proc, true);
+        const st = self.impl.processFirst(io, &proc, true);
+        if (!st.isOk()) return st;
+        return status;
     }
 
     pub fn pushLast(self: *HashDBM, io: std.Io, value: []const u8, wtime: f64, key_out: ?*std.ArrayList(u8)) Status {
