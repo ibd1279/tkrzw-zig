@@ -4234,6 +4234,11 @@ test "SkipDBM Phase 2: powI64" {
     try std.testing.expect(powI64(4, 1) == 4);
     try std.testing.expect(powI64(4, 2) == 16);
     try std.testing.expect(powI64(4, 3) == 64);
+    // Past 2^63 the power saturates (its documented contract: callers only
+    // compare it with counts and indexes); 2^62 is still exact.
+    try std.testing.expectEqual(@as(i64, 1) << 62, powI64(2, 62));
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), powI64(2, 63));
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), powI64(64, 15));
 }
 
 test "SkipDBM Phase 2: REMOVING_VALUE constant" {
@@ -6605,11 +6610,14 @@ test "SkipDBM: rebuild replaces the record cache" {
 
 test "SkipDBM: step units whose powers pass 2^63 work as in C++" {
     // Record 0 has every level, so with step_unit 64 and max_level 14 its
-    // top level spans 64^14 = 2^84 records. Upstream C++ on 300 records for
-    // each tuning below: synchronize succeeds, every record reads back,
-    // GetByIndex(299) gives k000299, a cursor walks all 300 records and
-    // ShouldBeRebuilt answers true (the offset width is larger than the
-    // file needs).
+    // top level spans 64^14 = 2^84 records; 70 records give record 64 a
+    // first level with step 64. Upstream C++ on 70 records with offset
+    // width 3 for each tuning below: synchronize succeeds, every record
+    // reads back, GetByIndex(69) gives k000069, a cursor walks k000000..
+    // k000069 with their values, and ShouldBeRebuilt answers false
+    // (scratch/tq-skip/oracle_skip.cc, mode "step" 70 3). With offset width
+    // 3 the answer depends only on step_unit^(max_level+1) exceeding the
+    // record count, so a power that wraps negative answers true.
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -6618,12 +6626,12 @@ test "SkipDBM: step units whose powers pass 2^63 work as in C++" {
     defer alloc.free(tmp_path);
     const path = try std.fmt.allocPrint(alloc, "{s}/big-step.tks", .{tmp_path});
     defer alloc.free(path);
-    const n = 300;
+    const n = 70;
     for ([_][2]i32{ .{ 64, 14 }, .{ 64, 32 }, .{ 16, 32 }, .{ 2, 32 } }) |c| {
         const sf = try file_mod.StdFile.create(alloc);
         var db = try SkipDBM.init(sf.asFile(), alloc, .{});
         defer db.deinit(io);
-        try fillRebuildFixture(&db, path, .{ .step_unit = c[0], .max_level = c[1] }, n);
+        try fillRebuildFixture(&db, path, .{ .offset_width = 3, .step_unit = c[0], .max_level = c[1] }, n);
         const wrong = try countWrongFixtureReads(&db, n);
         var key = std.ArrayList(u8).empty;
         defer key.deinit(alloc);
@@ -6634,19 +6642,25 @@ test "SkipDBM: step units whose powers pass 2^63 work as in C++" {
         var st = cur.first(io);
         var ck = std.ArrayList(u8).empty;
         defer ck.deinit(alloc);
+        var cv = std.ArrayList(u8).empty;
+        defer cv.deinit(alloc);
+        var kb: [16]u8 = undefined;
+        var vb: [32]u8 = undefined;
         while (st.isOk()) : (st = cur.next(io)) {
             ck.clearRetainingCapacity();
-            if (!cur.get(io, &ck, null).isOk()) break;
+            cv.clearRetainingCapacity();
+            if (!cur.get(io, &ck, &cv).isOk()) break;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&kb, "k{d:0>6}", .{walked}), ck.items);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&vb, "value-k{d:0>6}", .{walked}), cv.items);
             walked += 1;
         }
-        var tobe = false;
+        var tobe = true;
         try std.testing.expect(db.shouldBeRebuilt(&tobe).isOk());
-        std.debug.print("step {d} level {d}: wrong {d}, getByIndex {any} '{s}', walked {d}, shouldBeRebuilt {}\n", .{ c[0], c[1], wrong, by_index.code, key.items, walked, tobe });
         try std.testing.expectEqual(@as(usize, 0), wrong);
         try std.testing.expect(by_index.isOk());
-        try std.testing.expectEqualStrings("k000299", key.items);
+        try std.testing.expectEqualStrings("k000069", key.items);
         try std.testing.expectEqual(@as(usize, n), walked);
-        try std.testing.expect(tobe);
+        try std.testing.expect(!tobe);
         try std.testing.expect(db.close(io).isOk());
     }
 }
