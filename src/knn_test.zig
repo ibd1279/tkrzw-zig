@@ -307,6 +307,8 @@ test "findByVector across all 6 backends: unique, duplicate, and absent" {
 
         var db = try util.openBackend(backend, tmp_path, name, true, io, alloc);
         defer db.deinit(io);
+        // A record that is not a vector is scanned and skipped, not an error.
+        try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, "not_a_vector", "hello", true).code);
         try util.loadInto(&db, io, alloc, dataset);
 
         {
@@ -328,7 +330,7 @@ test "findByVector across all 6 backends: unique, duplicate, and absent" {
             var r = try tkrzw.findByVector(&db, io, alloc, &absent_vec);
             defer r.deinit(alloc);
             try testing.expectEqual(@as(usize, 0), r.keys.len);
-            try testing.expectEqual(dataset.len, r.scanned);
+            try testing.expectEqual(dataset.len + 1, r.scanned);
         }
     }
 }

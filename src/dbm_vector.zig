@@ -670,130 +670,7 @@ test "internal TopKHeap keeps k best hits, owns copies, rejects NaN, matches ful
     }
 }
 
-test "searchSimilar ranks seeded vectors matching scalar oracle across all metrics" {
-    const testing = std.testing;
-    const io = testing.io;
-    const alloc = testing.allocator;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
-    defer alloc.free(tmp_path);
-    const db_path = try std.fmt.allocPrint(alloc, "{s}/knn.tkmt", .{tmp_path});
-    defer alloc.free(db_path);
-
-    var db = try PolyDBM.open(db_path, .{ .writable = true, .backend = .tiny }, io, alloc);
-    defer db.deinit(io);
-
-    const n: usize = 20;
-    const d: usize = 8;
-    var prng = std.Random.DefaultPrng.init(1);
-    const rng = prng.random();
-
-    var vecs: [n][d]f32 = undefined;
-    var keys: [n][8]u8 = undefined;
-    for (0..n) |i| {
-        _ = std.fmt.bufPrint(&keys[i], "vec_{d:0>4}", .{i}) catch unreachable;
-        for (0..d) |j| vecs[i][j] = rng.float(f32) * 2.0 - 1.0;
-        const encoded = try vector_util.encodeF32(alloc, &vecs[i]);
-        defer alloc.free(encoded);
-        try testing.expectEqual(Code.SUCCESS, db.set(io, &keys[i], encoded, true).code);
-    }
-
-    var query: [d]f32 = undefined;
-    for (0..d) |j| query[j] = rng.float(f32) * 2.0 - 1.0;
-
-    const k: usize = 5;
-    for ([_]VectorMetric{ .l2, .dot, .cosine }) |metric| {
-        const OracleItem = struct { key: []const u8, score: f64 };
-        var oracle: [n]OracleItem = undefined;
-        for (0..n) |i| {
-            const s = try vector_util.similarityScore(metric, &query, &vecs[i]);
-            oracle[i] = .{ .key = &keys[i], .score = s };
-        }
-        std.mem.sort(OracleItem, &oracle, {}, struct {
-            fn lt(_: void, a: OracleItem, b: OracleItem) bool {
-                return vector_util.hitIsBetter(a.score, a.key, b.score, b.key);
-            }
-        }.lt);
-
-        var res = try searchSimilar(&db, io, alloc, &query, k, metric, .{});
-        defer res.deinit(alloc);
-
-        try testing.expectEqual(n, res.scanned);
-        try testing.expectEqual(@as(usize, 0), res.invalid_records);
-        try testing.expectEqual(k, res.hits.len);
-        for (0..k) |rank| {
-            try testing.expectEqualStrings(oracle[rank].key, res.hits[rank].key);
-            try testing.expectEqual(@as(u64, @bitCast(oracle[rank].score)), @as(u64, @bitCast(res.hits[rank].score)));
-        }
-    }
-}
-
-test "searchSimilar skip vs strict error policy for malformed and mismatched records" {
-    const testing = std.testing;
-    const io = testing.io;
-    const alloc = testing.allocator;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
-    defer alloc.free(tmp_path);
-    const db_path = try std.fmt.allocPrint(alloc, "{s}/mixed.tkmt", .{tmp_path});
-    defer alloc.free(db_path);
-
-    var db = try PolyDBM.open(db_path, .{ .writable = true, .backend = .tiny }, io, alloc);
-    defer db.deinit(io);
-
-    const v1 = try vector_util.encodeF32(alloc, &[_]f32{ 1.0, 0.0, 0.0 });
-    defer alloc.free(v1);
-    const v2 = try vector_util.encodeF32(alloc, &[_]f32{ 0.0, 1.0, 0.0 });
-    defer alloc.free(v2);
-    const wrong_dim = try vector_util.encodeF32(alloc, &[_]f32{ 1.0, 2.0 });
-    defer alloc.free(wrong_dim);
-
-    try testing.expectEqual(Code.SUCCESS, db.set(io, "good_1", v1, true).code);
-    try testing.expectEqual(Code.SUCCESS, db.set(io, "good_2", v2, true).code);
-    try testing.expectEqual(Code.SUCCESS, db.set(io, "wrong_dim", wrong_dim, true).code);
-
-    const query = [_]f32{ 1.0, 0.0, 0.0 };
-
-    // Default mode: skips dim-mismatched record and counts it.
-    {
-        var res = try searchSimilar(&db, io, alloc, &query, 5, .l2, .{});
-        defer res.deinit(alloc);
-        try testing.expectEqual(@as(usize, 3), res.scanned);
-        try testing.expectEqual(@as(usize, 1), res.invalid_records);
-        try testing.expectEqual(@as(usize, 2), res.hits.len);
-        try testing.expectEqualStrings("good_1", res.hits[0].key);
-    }
-
-    // Strict mode on dim-mismatch -> BrokenData.
-    try testing.expectError(PolyError.BrokenData, searchSimilar(&db, io, alloc, &query, 5, .l2, .{ .strict = true }));
-
-    // Add malformed garbage string (len % 4 != 0) + NaN vector.
-    try testing.expectEqual(Code.SUCCESS, db.remove(io, "wrong_dim").code);
-    try testing.expectEqual(Code.SUCCESS, db.set(io, "garbage", "not a vector!", true).code);
-    var nan_bytes: [12]u8 = undefined;
-    std.mem.writeInt(u32, nan_bytes[0..4], @bitCast(std.math.nan(f32)), .little);
-    std.mem.writeInt(u32, nan_bytes[4..8], @bitCast(@as(f32, 0.0)), .little);
-    std.mem.writeInt(u32, nan_bytes[8..12], @bitCast(@as(f32, 0.0)), .little);
-    try testing.expectEqual(Code.SUCCESS, db.set(io, "nan_vec", &nan_bytes, true).code);
-
-    // Default mode skips both malformed records.
-    {
-        var res = try searchSimilar(&db, io, alloc, &query, 5, .l2, .{});
-        defer res.deinit(alloc);
-        try testing.expectEqual(@as(usize, 4), res.scanned);
-        try testing.expectEqual(@as(usize, 2), res.invalid_records);
-        try testing.expectEqual(@as(usize, 2), res.hits.len);
-    }
-
-    // Strict mode on malformed records -> BrokenData.
-    try testing.expectError(PolyError.BrokenData, searchSimilar(&db, io, alloc, &query, 5, .l2, .{ .strict = true }));
-}
-
-test "searchSimilar handles empty db, k=0, k>N, and invalid query" {
+test "searchSimilar handles empty db, k=0, k>N, and invalid query; findByVector rejects invalid targets" {
     const testing = std.testing;
     const io = testing.io;
     const alloc = testing.allocator;
@@ -814,6 +691,9 @@ test "searchSimilar handles empty db, k=0, k>N, and invalid query" {
     try testing.expectError(PolyError.InvalidArgument, searchSimilar(&db, io, alloc, &[_]f32{}, 5, .l2, .{}));
     try testing.expectError(PolyError.InvalidArgument, searchSimilar(&db, io, alloc, &[_]f32{ 1.0, std.math.nan(f32) }, 5, .l2, .{}));
     try testing.expectError(PolyError.InvalidArgument, searchSimilar(&db, io, alloc, &query, 5, .l2, .{ .expected_dim = 4 }));
+    try testing.expectError(PolyError.InvalidArgument, findByVector(&db, io, alloc, &[_]f32{}));
+    try testing.expectError(PolyError.InvalidArgument, findByVector(&db, io, alloc, &[_]f32{std.math.nan(f32)}));
+    try testing.expectError(PolyError.InvalidArgument, findByVectorBytes(&db, io, alloc, "bad"));
 
     // Empty DB.
     {
@@ -844,69 +724,6 @@ test "searchSimilar handles empty db, k=0, k>N, and invalid query" {
         try testing.expectEqualStrings("a", res_many.hits[0].key);
         try testing.expectEqualStrings("b", res_many.hits[1].key);
     }
-}
-
-test "findByVector finds unique key, duplicate keys sorted, and empty on no match" {
-    const testing = std.testing;
-    const io = testing.io;
-    const alloc = testing.allocator;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
-    defer alloc.free(tmp_path);
-    const db_path = try std.fmt.allocPrint(alloc, "{s}/exact.tkmt", .{tmp_path});
-    defer alloc.free(db_path);
-
-    var db = try PolyDBM.open(db_path, .{ .writable = true, .backend = .tiny }, io, alloc);
-    defer db.deinit(io);
-
-    const v1 = [_]f32{ 1.0, 2.0, 3.0 };
-    const v2 = [_]f32{ 4.0, 5.0, 6.0 };
-    const v3 = [_]f32{ 7.0, 8.0, 9.0 };
-    const b1 = try vector_util.encodeF32(alloc, &v1);
-    defer alloc.free(b1);
-    const b2 = try vector_util.encodeF32(alloc, &v2);
-    defer alloc.free(b2);
-    const b3 = try vector_util.encodeF32(alloc, &v3);
-    defer alloc.free(b3);
-
-    try testing.expectEqual(Code.SUCCESS, db.set(io, "k1", b1, true).code);
-    try testing.expectEqual(Code.SUCCESS, db.set(io, "k2_z", b2, true).code);
-    try testing.expectEqual(Code.SUCCESS, db.set(io, "k2_a", b2, true).code);
-    try testing.expectEqual(Code.SUCCESS, db.set(io, "k3", b3, true).code);
-    try testing.expectEqual(Code.SUCCESS, db.set(io, "non_vec", "hello", true).code);
-
-    // Unique match.
-    {
-        var res = try findByVector(&db, io, alloc, &v1);
-        defer res.deinit(alloc);
-        try testing.expectEqual(@as(usize, 5), res.scanned);
-        try testing.expectEqual(@as(usize, 1), res.keys.len);
-        try testing.expectEqualStrings("k1", res.keys[0]);
-    }
-
-    // Duplicate match returns all matching keys in sorted ascending order.
-    {
-        var res = try findByVector(&db, io, alloc, &v2);
-        defer res.deinit(alloc);
-        try testing.expectEqual(@as(usize, 2), res.keys.len);
-        try testing.expectEqualStrings("k2_a", res.keys[0]);
-        try testing.expectEqualStrings("k2_z", res.keys[1]);
-    }
-
-    // No match returns empty keys, no error.
-    {
-        var res = try findByVector(&db, io, alloc, &[_]f32{ 99.0, 99.0, 99.0 });
-        defer res.deinit(alloc);
-        try testing.expectEqual(@as(usize, 5), res.scanned);
-        try testing.expectEqual(@as(usize, 0), res.keys.len);
-    }
-
-    // Invalid targets rejected pre-scan.
-    try testing.expectError(PolyError.InvalidArgument, findByVector(&db, io, alloc, &[_]f32{}));
-    try testing.expectError(PolyError.InvalidArgument, findByVector(&db, io, alloc, &[_]f32{std.math.nan(f32)}));
-    try testing.expectError(PolyError.InvalidArgument, findByVectorBytes(&db, io, alloc, "bad"));
 }
 
 /// Probes, from inside a KNN or exact-lookup scan, the locks a writer of the
