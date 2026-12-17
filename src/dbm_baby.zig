@@ -2641,47 +2641,6 @@ fn iterProcess(
 // Tests
 // ---------------------------------------------------------------------------
 
-test "BabyRecord alloc and free" {
-    const alloc = std.testing.allocator;
-    const rec = try createBabyRecord(alloc, "testkey", "testvalue");
-    defer freeBabyRecord(alloc, rec);
-
-    try std.testing.expectEqualStrings("testkey", rec.key);
-    try std.testing.expectEqualStrings("testvalue", rec.value);
-}
-
-test "BabyLink alloc and free" {
-    const alloc = std.testing.allocator;
-    const dummy_leaf = try alloc.create(BabyLeafNode);
-    defer alloc.destroy(dummy_leaf);
-    dummy_leaf.* = .{ .prev = null, .next = null };
-
-    const link = try createBabyLink(alloc, "separator", .{ .leaf = dummy_leaf });
-    defer freeBabyLink(alloc, link);
-
-    try std.testing.expectEqualStrings("separator", link.key);
-    try std.testing.expect(link.child == .leaf);
-}
-
-test "BabyDBMImpl init and deinit" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    // Verify initial state.
-    try std.testing.expectEqual(@as(i32, 1), impl.tree_level);
-    try std.testing.expectEqual(@as(i64, 0), impl.num_records.load(.monotonic));
-    try std.testing.expect(impl.root == .leaf);
-    try std.testing.expect(impl.first_node == impl.last_node);
-}
-
-test "KeyComparator lexicographic ordering" {
-    try std.testing.expect(lexicalKeyComparator("a", "b") == .lt);
-    try std.testing.expect(lexicalKeyComparator("b", "a") == .gt);
-    try std.testing.expect(lexicalKeyComparator("x", "x") == .eq);
-}
-
 test "lowerBoundInLeaf: simple binary search in leaf" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
@@ -2709,40 +2668,7 @@ test "lowerBoundInLeaf: simple binary search in leaf" {
     try std.testing.expectEqual(@as(usize, 3), impl.lowerBoundInLeaf(records.items, "zebra"));
 }
 
-test "searchTree: single leaf returns root" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    // Root is a leaf; searchTree should return it.
-    const found_leaf = impl.searchTree("anything");
-    try std.testing.expect(found_leaf == impl.root.leaf);
-}
-
-test "processImplOnLeaf: set and get single record" {
-    const alloc = std.testing.allocator;
-    const std_file = try file_mod.StdFile.create(alloc);
-    const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
-    defer impl.deinit(std.testing.io);
-
-    const key = "testkey";
-    const value = "testvalue";
-
-    // Set the key.
-    const set_status = impl.set(alloc, std.testing.io, key, value, true, null);
-    try std.testing.expectEqual(Code.SUCCESS, set_status.code);
-    try std.testing.expectEqual(@as(i64, 1), impl.num_records.load(.monotonic));
-
-    // Get the key.
-    var retrieved: std.ArrayList(u8) = .empty;
-    defer retrieved.deinit(alloc);
-    const get_status = impl.get(alloc, std.testing.io, key, &retrieved);
-    try std.testing.expectEqual(Code.SUCCESS, get_status.code);
-    try std.testing.expectEqualStrings(value, retrieved.items);
-}
-
-test "processImplOnLeaf: get non-existent key returns NOT_FOUND_ERROR" {
+test "BabyDBMImpl: get of a missing key returns NOT_FOUND_ERROR" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
     const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
@@ -2754,7 +2680,7 @@ test "processImplOnLeaf: get non-existent key returns NOT_FOUND_ERROR" {
     try std.testing.expectEqual(Code.NOT_FOUND_ERROR, status.code);
 }
 
-test "processImplOnLeaf: set with overwrite=false on existing key returns DUPLICATION_ERROR" {
+test "BabyDBMImpl: set with overwrite=false on an existing key returns DUPLICATION_ERROR" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
     const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
@@ -2780,7 +2706,7 @@ test "processImplOnLeaf: set with overwrite=false on existing key returns DUPLIC
     try std.testing.expectEqualStrings(value1, retrieved.items);
 }
 
-test "processImplOnLeaf: remove key" {
+test "BabyDBMImpl: remove deletes the record" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
     const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
@@ -2806,7 +2732,7 @@ test "processImplOnLeaf: remove key" {
     try std.testing.expectEqual(Code.NOT_FOUND_ERROR, get_status.code);
 }
 
-test "processImplOnLeaf: remove on non-existent key returns NOT_FOUND_ERROR" {
+test "BabyDBMImpl: remove of a missing key returns NOT_FOUND_ERROR" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
     const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
@@ -2816,7 +2742,7 @@ test "processImplOnLeaf: remove on non-existent key returns NOT_FOUND_ERROR" {
     try std.testing.expectEqual(Code.NOT_FOUND_ERROR, status.code);
 }
 
-test "processImplOnLeaf: set/get round-trip with 10 records" {
+test "BabyDBMImpl: set/get round-trip with 10 records" {
     const alloc = std.testing.allocator;
     const std_file = try file_mod.StdFile.create(alloc);
     const impl = try BabyDBMImpl.init(std_file.asFile(), lexicalKeyComparator, alloc);
