@@ -55,8 +55,94 @@ const PKG_MAJOR_VERSION: u8 = 1;
 const PKG_MINOR_VERSION: u8 = 0;
 const STATIC_FLAG_UPDATE_IN_PLACE: u8 = 1 << 0;
 const STATIC_FLAG_UPDATE_APPENDING: u8 = 1 << 1;
+const STATIC_FLAG_RECORD_CRC_8: u8 = 1 << 2;
+const STATIC_FLAG_RECORD_CRC_16: u8 = 1 << 3;
+const STATIC_FLAG_RECORD_CRC_32: u8 = (1 << 2) | (1 << 3);
+const STATIC_FLAG_RECORD_COMP_ZLIB: u8 = 1 << 4;
+const STATIC_FLAG_RECORD_COMP_ZSTD: u8 = 1 << 5;
+const STATIC_FLAG_RECORD_COMP_LZ4: u8 = (1 << 4) | (1 << 5);
+const STATIC_FLAG_RECORD_COMP_LZMA: u8 = 1 << 6;
+const STATIC_FLAG_RECORD_COMP_RC4: u8 = (1 << 6) | (1 << 4);
+const STATIC_FLAG_RECORD_COMP_AES: u8 = (1 << 6) | (1 << 5);
+const STATIC_FLAG_RECORD_COMP_EXTRA: u8 = (1 << 4) | (1 << 5) | (1 << 6);
+const MIN_OFFSET_WIDTH: i32 = 3;
+const MAX_OFFSET_WIDTH: i32 = 6;
+const MAX_ALIGN_POW: i32 = 16;
+const MAX_NUM_BUCKETS: i64 = 1_099_511_627_689;
 pub const DEFAULT_MIN_READ_SIZE: i32 = 48;
 const META_MAGIC: []const u8 = "TkrzwHDB\n";
+
+fn crcWidthFromStaticFlags(sf: u8) i32 {
+    return switch (sf & STATIC_FLAG_RECORD_CRC_32) {
+        STATIC_FLAG_RECORD_CRC_8 => 1,
+        STATIC_FLAG_RECORD_CRC_16 => 2,
+        STATIC_FLAG_RECORD_CRC_32 => 4,
+        else => 0,
+    };
+}
+
+fn isCompSupportedFromStaticFlags(sf: u8) bool {
+    const comp = sf & STATIC_FLAG_RECORD_COMP_EXTRA;
+    return comp == 0 or comp == STATIC_FLAG_RECORD_COMP_ZLIB;
+}
+
+fn computeRecordCRC(crc_width: i32, key: []const u8, value: []const u8) u32 {
+    return switch (crc_width) {
+        1 => hash_util.hashCRC8Continuous(value, true, hash_util.hashCRC8Continuous(key, false, 0)),
+        2 => hash_util.hashCRC16Continuous(value, true, hash_util.hashCRC16Continuous(key, false, 0)),
+        4 => hash_util.hashCRC32Continuous(value, true, hash_util.hashCRC32Continuous(key, false, 0xFFFFFFFF)),
+        else => 0,
+    };
+}
+
+/// Raw DEFLATE compression matching upstream tkrzw::ZLibCompressor(6, METADATA_NONE).
+fn compressZlibRaw(allocator: std.mem.Allocator, plain: []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = try .initCapacity(allocator, @max(@as(usize, 64), plain.len + 16));
+    defer aw.deinit();
+    const win_buf = try allocator.alloc(u8, std.compress.flate.max_window_len);
+    defer allocator.free(win_buf);
+    const comp = try allocator.create(std.compress.flate.Compress);
+    defer allocator.destroy(comp);
+    comp.* = try std.compress.flate.Compress.init(&aw.writer, win_buf, .raw, .default);
+    try comp.writer.writeAll(plain);
+    try comp.finish();
+    return try aw.toOwnedSlice();
+}
+
+const MAX_DECOMPRESSED_VALUE_SIZE: usize = 256 * 1024 * 1024; // 256 MiB cap against deflate bombs
+
+/// Raw DEFLATE decompression matching upstream tkrzw::ZLibCompressor(6, METADATA_NONE),
+/// bounded to MAX_DECOMPRESSED_VALUE_SIZE to prevent OOM on crafted inputs.
+fn decompressZlibRaw(allocator: std.mem.Allocator, compressed: []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    var in: std.Io.Reader = .fixed(compressed);
+    var decomp: std.compress.flate.Decompress = .init(&in, .raw, &.{});
+    var total: usize = 0;
+    while (true) {
+        const remaining = MAX_DECOMPRESSED_VALUE_SIZE - total;
+        const n = decomp.reader.stream(&aw.writer, .limited(remaining + 1)) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return error.BrokenData,
+        };
+        total += n;
+        if (total > MAX_DECOMPRESSED_VALUE_SIZE) return error.BrokenData;
+    }
+    return try aw.toOwnedSlice();
+}
+
+/// Zeroes `[start_off, end_off)` in fixed 64 KiB stack chunks (O(1) memory, never OOMs).
+fn zeroFileRange(file: File, io: std.Io, start_off: i64, end_off: i64) Status {
+    const zero_chunk: [65536]u8 = @splat(0);
+    var off = start_off;
+    while (off < end_off) {
+        const n: usize = @intCast(@min(end_off - off, @as(i64, zero_chunk.len)));
+        const st = file.write(io, off, zero_chunk[0..n]);
+        if (!st.isOk()) return st;
+        off += @intCast(n);
+    }
+    return Status.init(.SUCCESS);
+}
 
 // ---------------------------------------------------------------------------
 // Helper functions
@@ -119,23 +205,32 @@ const RecordHeader = struct {
     key_size: u64,
     value_size: u64,
     padding_size: u64,
-    header_size: usize, // bytes consumed for header (1 + ow + varints)
+    crc_value: u32 = 0,
+    header_size: usize, // bytes consumed for header (1 + ow + varints + crc_width)
     extra_padding_size: usize, // ps_bytes - 1 (0 for 1-byte padding_size varint)
     whole_size: usize, // total on-disk record footprint (matches official HashRecord::GetWholeSize)
 };
 
 fn readRecordHeader(buf: []const u8, offset_width: i32) ?RecordHeader {
-    return readRecordHeaderCore(buf, offset_width, false);
+    return readRecordHeaderCore(buf, offset_width, 0, false);
+}
+
+fn readRecordHeaderWithCRC(buf: []const u8, offset_width: i32, crc_width: i32) ?RecordHeader {
+    return readRecordHeaderCore(buf, offset_width, crc_width, false);
 }
 
 /// Scanner-only variant for import/restore repair of legacy v0.1.0-zig0.17.1 files
 /// that wrote voided records with bare 0xC0 (checksum 0). Header fields after byte 0
 /// are intact, so callers can advance by `whole_size` and omit the voided record.
 fn readRecordHeaderAllowLegacyVoid(buf: []const u8, offset_width: i32) ?RecordHeader {
-    return readRecordHeaderCore(buf, offset_width, true);
+    return readRecordHeaderCore(buf, offset_width, 0, true);
 }
 
-fn readRecordHeaderCore(buf: []const u8, offset_width: i32, allow_legacy_void: bool) ?RecordHeader {
+fn readRecordHeaderAllowLegacyVoidWithCRC(buf: []const u8, offset_width: i32, crc_width: i32) ?RecordHeader {
+    return readRecordHeaderCore(buf, offset_width, crc_width, true);
+}
+
+fn readRecordHeaderCore(buf: []const u8, offset_width: i32, crc_width: i32, allow_legacy_void: bool) ?RecordHeader {
     if (buf.len < 1) return null;
     const magic = buf[0];
     if ((magic & 0x3F) < 3) {
@@ -158,6 +253,13 @@ fn readRecordHeaderCore(buf: []const u8, offset_width: i32, allow_legacy_void: b
     const ps_bytes = varint.readVarNum(buf[rp..], &padding_size);
     if (ps_bytes == 0) return null;
     rp += ps_bytes;
+    var crc_value: u32 = 0;
+    if (crc_width > 0) {
+        const cw: usize = @intCast(crc_width);
+        if (buf.len < rp + cw) return null;
+        crc_value = @intCast(readOffsetWidth(buf[rp .. rp + cw], crc_width));
+        rp += cw;
+    }
     // Official tkrzw HashRecord::ReadMetadataKey:
     //   extra_padding_size = ps_bytes - 1;
     //   whole_size = header_size + key_size + value_size + padding_size - extra_padding_size;
@@ -176,6 +278,7 @@ fn readRecordHeaderCore(buf: []const u8, offset_width: i32, allow_legacy_void: b
         .key_size = key_size,
         .value_size = value_size,
         .padding_size = padding_size,
+        .crc_value = crc_value,
         .header_size = rp,
         .extra_padding_size = @intCast(extra_padding_size),
         .whole_size = whole_size,
@@ -204,6 +307,7 @@ fn isValidNextBoundary(
     end_offset: i64,
     offset_width: i32,
     align_pow: i32,
+    crc_width: i32,
 ) bool {
     if (next_off == end_offset) return true;
     if (next_off < 0 or next_off > end_offset) return false;
@@ -217,7 +321,7 @@ fn isValidNextBoundary(
     // Zero-filled padding tail is never a valid record magic byte.
     if (buf[0] == 0) return false;
 
-    const cand = readRecordHeader(buf[0..read_n], offset_width) orelse return false;
+    const cand = readRecordHeaderWithCRC(buf[0..read_n], offset_width, crc_width) orelse return false;
     if (cand.whole_size == 0) return false;
     // Non-VOID records always store checksum in 3..63 (`sum % 61 + 3`).
     if (cand.op_type != RECORD_MAGIC_VOID and (cand.magic & 0x3F) < 3) return false;
@@ -289,7 +393,21 @@ fn resolveRecordWholeSize(
     align_pow: i32,
     hdr: RecordHeader,
 ) usize {
+    return resolveRecordWholeSizeWithCRC(file, io, record_offset, end_offset, offset_width, align_pow, 0, hdr);
+}
+
+fn resolveRecordWholeSizeWithCRC(
+    file: File,
+    io: std.Io,
+    record_offset: i64,
+    end_offset: i64,
+    offset_width: i32,
+    align_pow: i32,
+    crc_width: i32,
+    hdr: RecordHeader,
+) usize {
     const official = hdr.whole_size;
+    if (crc_width != 0) return official; // legacy 8db376c never wrote CRC records
     const ps_bytes: usize = hdr.extra_padding_size + 1;
     const has_multi_legacy = hdr.extra_padding_size > 0;
     const has_drop_legacy = isLegacyVarintDropPadding(hdr.padding_size, ps_bytes);
@@ -326,7 +444,7 @@ fn resolveRecordWholeSize(
 
     // Prefer official stride whenever it is aligned and lands on EOF or a valid record.
     if ((official % align_size) == 0 and
-        isValidNextBoundary(file, io, next_official, end_offset, offset_width, align_pow))
+        isValidNextBoundary(file, io, next_official, end_offset, offset_width, align_pow, crc_width))
     {
         return official;
     }
@@ -336,7 +454,7 @@ fn resolveRecordWholeSize(
     for (candidates) |maybe_cand| {
         const cand = maybe_cand orelse continue;
         if (!rangeIsAllZero(file, io, next_official, cand.delta)) continue;
-        if (isValidNextBoundary(file, io, cand.next_cand, end_offset, offset_width, align_pow)) {
+        if (isValidNextBoundary(file, io, cand.next_cand, end_offset, offset_width, align_pow, crc_width)) {
             return cand.cand_whole;
         }
     }
@@ -532,6 +650,7 @@ const HashDBMImpl = struct {
     // rejects a static_flags of 0 as "invalid static flags", so fresh files
     // must be created with the in-place flag set.
     static_flags: u8 = STATIC_FLAG_UPDATE_IN_PLACE,
+    crc_width: i32 = 0,
     offset_width: i32 = DEFAULT_OFFSET_WIDTH,
     align_pow: i32 = DEFAULT_ALIGN_POW,
     num_buckets: i64 = DEFAULT_NUM_BUCKETS,
@@ -549,8 +668,15 @@ const HashDBMImpl = struct {
     cyclic_magic: u8 = 0,
     closure_flags: u8 = 0,
 
+    fn isZlib(self: *const HashDBMImpl) bool {
+        return (self.static_flags & STATIC_FLAG_RECORD_COMP_EXTRA) == STATIC_FLAG_RECORD_COMP_ZLIB;
+    }
+
     fn init(file: file_mod.File, num_buckets_hint: i64, align_pow_hint: i32, allocator: std.mem.Allocator) !*HashDBMImpl {
-        const nb = if (num_buckets_hint > 0) num_buckets_hint else DEFAULT_NUM_BUCKETS;
+        const nb = if (num_buckets_hint > 0)
+            hash_util.getHashBucketSize(@min(num_buckets_hint, MAX_NUM_BUCKETS))
+        else
+            DEFAULT_NUM_BUCKETS;
         const ap = if (align_pow_hint >= 0) align_pow_hint else DEFAULT_ALIGN_POW;
         const self = try allocator.create(HashDBMImpl);
         errdefer allocator.destroy(self);
@@ -587,7 +713,7 @@ const HashDBMImpl = struct {
         self.allocator.destroy(self);
     }
 
-    fn openImpl(self: *HashDBMImpl, io: std.Io, path: []const u8, writable: bool, options: file_mod.OpenOptions) Status {
+    fn openImpl(self: *HashDBMImpl, io: std.Io, path: []const u8, writable: bool, options: file_mod.OpenOptions, params_opt: ?HashDBM.TuningParameters) Status {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -595,16 +721,57 @@ const HashDBMImpl = struct {
             return Status.initMsg(.PRECONDITION_ERROR, "already open");
         }
 
+        const restore_mode_arg: i32 = if (params_opt) |p| p.restore_mode else 0;
+        if (params_opt) |params| {
+            if (params.num_buckets >= 0) {
+                self.num_buckets = hash_util.getHashBucketSize(@min(params.num_buckets, MAX_NUM_BUCKETS));
+            }
+            if (params.align_pow >= 0) {
+                self.align_pow = @min(params.align_pow, MAX_ALIGN_POW);
+            }
+            if (params.offset_width >= 0) {
+                self.offset_width = @min(@max(params.offset_width, MIN_OFFSET_WIDTH), MAX_OFFSET_WIDTH);
+            }
+            var sf: u8 = switch (params.update_mode) {
+                .appending => STATIC_FLAG_UPDATE_APPENDING,
+                .in_place, .default => STATIC_FLAG_UPDATE_IN_PLACE,
+            };
+            sf |= switch (params.record_crc_mode) {
+                .crc_8 => STATIC_FLAG_RECORD_CRC_8,
+                .crc_16 => STATIC_FLAG_RECORD_CRC_16,
+                .crc_32 => STATIC_FLAG_RECORD_CRC_32,
+                .default, .none => 0,
+            };
+            sf |= switch (params.record_comp_mode) {
+                .zlib => STATIC_FLAG_RECORD_COMP_ZLIB,
+                .zstd => STATIC_FLAG_RECORD_COMP_ZSTD,
+                .lz4 => STATIC_FLAG_RECORD_COMP_LZ4,
+                .lzma => STATIC_FLAG_RECORD_COMP_LZMA,
+                .rc4 => STATIC_FLAG_RECORD_COMP_RC4,
+                .aes => STATIC_FLAG_RECORD_COMP_AES,
+                .default, .none => 0,
+            };
+            self.static_flags = sf;
+        }
+
         const st_open = self.file.open(io, path, writable, options);
         if (!st_open.isOk()) return st_open;
 
         const file_sz = self.file.getSizeSimple();
+        var is_healthy: bool = true;
+        var is_auto_restored: bool = false;
         if (file_sz < METADATA_SIZE) {
             // New file — write initial metadata + FBP + bucket array.
             if (!writable) {
                 _ = self.file.close(io);
                 return Status.initMsg(.BROKEN_DATA_ERROR, "new file opened read-only");
             }
+            if (!isCompSupportedFromStaticFlags(self.static_flags)) {
+                _ = self.file.close(io);
+                return Status.initMsg(.NOT_IMPLEMENTED_ERROR, "unsupported compression");
+            }
+            self.crc_width = crcWidthFromStaticFlags(self.static_flags);
+            self.record_mutex.rehash(self.num_buckets);
             const ts_i64: i64 = std.Io.Clock.real.now(io).toMicroseconds();
             self.timestamp = ts_i64;
             self.num_records.store(0, .release);
@@ -612,6 +779,7 @@ const HashDBMImpl = struct {
             const rb = recordBaseOffset(self.num_buckets, self.offset_width, self.align_pow);
             self.record_base = rb;
             self.file_size = rb;
+            self.closure_flags = CLOSURE_FLAG_CLOSE;
 
             // Write header.
             var cm: u8 = 0;
@@ -637,17 +805,10 @@ const HashDBMImpl = struct {
             }
             self.cyclic_magic = cm;
 
-            // Zero the bucket array and the reserved gap first — the FBP and
-            // record-header sections below live inside that range and must be
-            // written AFTER the fill (official InitializeBuckets order).
-            const total_zero: usize = @intCast(rb - BUCKET_BASE_OFFSET);
-            const zero_buf = self.allocator.alloc(u8, total_zero) catch {
-                _ = self.file.close(io);
-                return Status.init(.SYSTEM_ERROR);
-            };
-            defer self.allocator.free(zero_buf);
-            @memset(zero_buf, 0);
-            const st_zero = self.file.write(io, BUCKET_BASE_OFFSET, zero_buf);
+            // Zero the bucket array and the reserved gap in fixed 64 KiB chunks first —
+            // the FBP and record-header sections below live inside that range and must
+            // be written AFTER the fill (official InitializeBuckets order).
+            const st_zero = zeroFileRange(self.file, io, BUCKET_BASE_OFFSET, rb);
             if (!st_zero.isOk()) {
                 _ = self.file.close(io);
                 return st_zero;
@@ -709,15 +870,234 @@ const HashDBMImpl = struct {
                 _ = self.file.close(io);
                 return st_load;
             }
-            self.auto_restored = auto_restored_flag;
+            const update_bits = self.static_flags & (STATIC_FLAG_UPDATE_IN_PLACE | STATIC_FLAG_UPDATE_APPENDING);
+            if (update_bits == 0 or update_bits == (STATIC_FLAG_UPDATE_IN_PLACE | STATIC_FLAG_UPDATE_APPENDING)) {
+                _ = self.file.close(io);
+                return Status.initMsg(.BROKEN_DATA_ERROR, "invalid static flags");
+            }
+            if (!isCompSupportedFromStaticFlags(self.static_flags)) {
+                _ = self.file.close(io);
+                return Status.initMsg(.NOT_IMPLEMENTED_ERROR, "unsupported compression");
+            }
+            if (self.offset_width < MIN_OFFSET_WIDTH or self.offset_width > MAX_OFFSET_WIDTH) {
+                _ = self.file.close(io);
+                return Status.initMsg(.BROKEN_DATA_ERROR, "invalid offset width");
+            }
+            if (self.align_pow < 0 or self.align_pow > MAX_ALIGN_POW) {
+                _ = self.file.close(io);
+                return Status.initMsg(.BROKEN_DATA_ERROR, "invalid alignment power");
+            }
+            if (self.num_buckets < 1 or self.num_buckets > MAX_NUM_BUCKETS) {
+                _ = self.file.close(io);
+                return Status.initMsg(.BROKEN_DATA_ERROR, "invalid number of buckets");
+            }
+            if (nr < 0 or eds < 0 or fsz < METADATA_SIZE) {
+                _ = self.file.close(io);
+                return Status.initMsg(.BROKEN_DATA_ERROR, "invalid header counters");
+            }
+            self.crc_width = crcWidthFromStaticFlags(self.static_flags);
             self.num_records.store(nr, .release);
             self.eff_data_size.store(eds, .release);
             self.timestamp = ts;
             self.record_base = recordBaseOffset(self.num_buckets, self.offset_width, self.align_pow);
             // Actual file size from OS.
-            self.file_size = self.file.getSizeSimple();
+            const act_file_size = self.file.getSizeSimple();
+            if (act_file_size < self.record_base) {
+                _ = self.file.close(io);
+                return Status.initMsg(.BROKEN_DATA_ERROR, "file smaller than record_base");
+            }
+            self.file_size = act_file_size;
             // Update HashMutex num_buckets in case it differs from init hint.
             self.record_mutex.rehash(self.num_buckets);
+
+            is_healthy = (self.closure_flags & CLOSURE_FLAG_CLOSE) != 0 and fsz >= self.record_base;
+            if (fsz != act_file_size) {
+                is_healthy = false;
+            }
+
+            if (writable) {
+                const restore_mode = restore_mode_arg & 0xffff;
+                if (is_healthy) {
+                    // Mark file as open on disk (closure_flags = 0), matching upstream OpenImpl.
+                    var cm = self.cyclic_magic;
+                    const st_mark = saveMetadata(
+                        io,
+                        self.file,
+                        &cm,
+                        self.static_flags,
+                        self.offset_width,
+                        self.align_pow,
+                        self.num_buckets,
+                        nr,
+                        eds,
+                        act_file_size,
+                        ts,
+                        self.db_type,
+                        &self.opaque_metadata,
+                        false,
+                    );
+                    if (!st_mark.isOk()) {
+                        _ = self.file.close(io);
+                        return st_mark;
+                    }
+                    self.cyclic_magic = cm;
+                } else if (restore_mode == @intFromEnum(HashDBM.RestoreMode.restore_read_only)) {
+                    is_healthy = false;
+                    is_auto_restored = false;
+                } else if (restore_mode == @intFromEnum(HashDBM.RestoreMode.restore_noop)) {
+                    is_healthy = true;
+                    self.closure_flags |= CLOSURE_FLAG_CLOSE;
+                    is_auto_restored = false;
+                } else {
+                    // Writable open of an unclosed file with restore enabled — mirror upstream HashDBMImpl::Open.
+                    const restore_options = restore_mode_arg & 0x7fff0000;
+                    const no_shortcuts = (restore_options & HashDBM.RESTORE_NO_SHORTCUTS) != 0;
+                    const in_place = (self.static_flags & STATIC_FLAG_UPDATE_IN_PLACE) != 0;
+                    var shortcut_ok = false;
+
+                    if (!no_shortcuts and !in_place and fsz == act_file_size) {
+                        // Appending shortcut: file size matches header.
+                        is_healthy = true;
+                        self.closure_flags |= CLOSURE_FLAG_CLOSE;
+                        is_auto_restored = false;
+                        shortcut_ok = true;
+                    } else if (!no_shortcuts and restore_mode == @intFromEnum(HashDBM.RestoreMode.restore_default) and
+                        in_place and fsz <= act_file_size)
+                    {
+                        var act_count: i64 = 0;
+                        var act_eds: i64 = 0;
+                        var null_end: i64 = -1;
+                        if (self.validateRecordsRange(io, self.record_base, act_file_size, &null_end, &act_count, &act_eds).isOk()) {
+                            self.num_records.store(act_count, .release);
+                            self.eff_data_size.store(act_eds, .release);
+                            if (null_end > 0) {
+                                const st_tr = self.file.truncate(io, null_end);
+                                if (!st_tr.isOk()) {
+                                    _ = self.file.close(io);
+                                    return st_tr;
+                                }
+                                self.file_size = null_end;
+                            }
+                            is_healthy = true;
+                            self.closure_flags |= CLOSURE_FLAG_CLOSE;
+                            is_auto_restored = true;
+                            shortcut_ok = true;
+                        }
+                    }
+
+                    if (shortcut_ok) {
+                        var cm = self.cyclic_magic;
+                        const st_mark = saveMetadata(
+                            io,
+                            self.file,
+                            &cm,
+                            self.static_flags,
+                            self.offset_width,
+                            self.align_pow,
+                            self.num_buckets,
+                            self.num_records.load(.acquire),
+                            self.eff_data_size.load(.acquire),
+                            self.file_size,
+                            self.timestamp,
+                            self.db_type,
+                            &self.opaque_metadata,
+                            false,
+                        );
+                        if (!st_mark.isOk()) {
+                            _ = self.file.close(io);
+                            return st_mark;
+                        }
+                        self.cyclic_magic = cm;
+                    } else {
+                        // Full restore via HashDBM.restoreDatabase + unique temp path + atomic rename.
+                        // Keep self.file open/locked during restore and rename (POSIX) so concurrent
+                        // writable openers cannot race across the restore/replace window.
+                        const nonce: u64 = @as(u64, @truncate(@as(u96, @bitCast(std.Io.Clock.real.now(io).nanoseconds)))) ^ @intFromPtr(self);
+                        const tmp_path = std.fmt.allocPrint(self.allocator, "{s}.tmp.restore.{x}", .{ path, nonce }) catch {
+                            _ = self.file.close(io);
+                            return Status.init(.SYSTEM_ERROR);
+                        };
+                        defer self.allocator.free(tmp_path);
+                        _ = file_mod.removeFile(tmp_path);
+                        const end_off: i64 = if (restore_mode == @intFromEnum(HashDBM.RestoreMode.restore_sync)) 0 else -1;
+                        const st_res = HashDBM.restoreDatabase(self.allocator, io, path, tmp_path, end_off, "");
+                        if (!st_res.isOk()) {
+                            _ = file_mod.removeFile(tmp_path);
+                            _ = self.file.close(io);
+                            return st_res;
+                        }
+                        const st_ren = file_mod.renameFile(tmp_path, path);
+                        if (!st_ren.isOk()) {
+                            _ = file_mod.removeFile(tmp_path);
+                            _ = self.file.close(io);
+                            return st_ren;
+                        }
+                        _ = self.file.close(io);
+                        const st_reopen = self.file.open(io, path, writable, options);
+                        if (!st_reopen.isOk()) return st_reopen;
+                        var ar2: bool = false;
+                        var nr2: i64 = 0;
+                        var eds2: i64 = 0;
+                        var fsz2: i64 = 0;
+                        var ts2: i64 = 0;
+                        const st_reload = loadMetadata(
+                            io,
+                            self.file,
+                            &self.static_flags,
+                            &self.offset_width,
+                            &self.align_pow,
+                            &self.num_buckets,
+                            &nr2,
+                            &eds2,
+                            &fsz2,
+                            &ts2,
+                            &self.db_type,
+                            &self.opaque_metadata,
+                            &self.cyclic_magic,
+                            &self.closure_flags,
+                            &ar2,
+                        );
+                        if (!st_reload.isOk()) {
+                            _ = self.file.close(io);
+                            return st_reload;
+                        }
+                        self.crc_width = crcWidthFromStaticFlags(self.static_flags);
+                        self.num_records.store(nr2, .release);
+                        self.eff_data_size.store(eds2, .release);
+                        self.timestamp = ts2;
+                        self.record_base = recordBaseOffset(self.num_buckets, self.offset_width, self.align_pow);
+                        self.file_size = self.file.getSizeSimple();
+                        self.record_mutex.rehash(self.num_buckets);
+                        var cm = self.cyclic_magic;
+                        const st_mark = saveMetadata(
+                            io,
+                            self.file,
+                            &cm,
+                            self.static_flags,
+                            self.offset_width,
+                            self.align_pow,
+                            self.num_buckets,
+                            nr2,
+                            eds2,
+                            self.file_size,
+                            ts2,
+                            self.db_type,
+                            &self.opaque_metadata,
+                            false,
+                        );
+                        if (!st_mark.isOk()) {
+                            _ = self.file.close(io);
+                            return st_mark;
+                        }
+                        self.cyclic_magic = cm;
+                        is_healthy = true;
+                        is_auto_restored = true;
+                    }
+                }
+            } else {
+                // Read-only open never restores and never modifies the file.
+                is_auto_restored = false;
+            }
         }
 
         self.path.clearRetainingCapacity();
@@ -727,7 +1107,8 @@ const HashDBMImpl = struct {
         };
         self.open = true;
         self.writable = writable;
-        self.healthy = true;
+        self.healthy = is_healthy;
+        self.auto_restored = is_auto_restored;
         self.open_options = options;
         return Status.init(.SUCCESS);
     }
@@ -742,7 +1123,7 @@ const HashDBMImpl = struct {
 
         var status = Status.init(.SUCCESS);
 
-        if (self.writable) {
+        if (self.writable and self.healthy) {
             self.file_size = self.file.getSizeSimple();
             var cm = self.cyclic_magic;
             const st_meta = saveMetadata(
@@ -833,6 +1214,7 @@ const HashDBMImpl = struct {
         header: RecordHeader,
         key: []u8,
         value: []u8,
+        raw_value_size: usize,
         allocator: std.mem.Allocator,
 
         fn deinit(self: *FullRecord) void {
@@ -842,28 +1224,15 @@ const HashDBMImpl = struct {
     };
 
     // Read just the record header from file at record_offset without allocating key/value.
-    // Reads the fixed prefix (magic + child) first, then varint bytes one-at-a-time until
-    // the header parses successfully.  Uses an on-stack buffer; safe for small records.
     fn readRecordHeaderFromFile(self: *HashDBMImpl, io: std.Io, record_offset: i64) !RecordHeader {
+        const file_sz = self.file.getSizeSimple();
+        if (record_offset < 0 or record_offset >= file_sz) return error.IOError;
         var hdr_buf: [64]u8 = undefined;
-        const fixed_hdr_size: usize = 1 + @as(usize, @intCast(self.offset_width));
-        {
-            const st = self.file.read(io, record_offset, hdr_buf[0..fixed_hdr_size]);
-            if (!st.isOk()) return error.IOError;
-        }
-        var varint_read: usize = 0;
-        const max_varint_bytes: usize = 30; // 3 varints × max 10 bytes each
-        while (varint_read < max_varint_bytes) : (varint_read += 1) {
-            const byte_off: i64 = record_offset + @as(i64, @intCast(fixed_hdr_size + varint_read));
-            const st = self.file.read(io, byte_off, hdr_buf[fixed_hdr_size + varint_read .. fixed_hdr_size + varint_read + 1]);
-            if (!st.isOk()) break;
-            const tentative = readRecordHeader(hdr_buf[0 .. fixed_hdr_size + varint_read + 1], self.offset_width);
-            if (tentative != null) {
-                varint_read += 1;
-                break;
-            }
-        }
-        return readRecordHeader(hdr_buf[0 .. fixed_hdr_size + varint_read], self.offset_width) orelse error.BrokenData;
+        const avail: i64 = file_sz - record_offset;
+        const read_n: usize = @intCast(@min(64, avail));
+        const st = self.file.read(io, record_offset, hdr_buf[0..read_n]);
+        if (!st.isOk()) return error.IOError;
+        return readRecordHeaderWithCRC(hdr_buf[0..read_n], self.offset_width, self.crc_width) orelse error.BrokenData;
     }
 
     fn readFullRecord(self: *HashDBMImpl, allocator: std.mem.Allocator, io: std.Io, record_offset: i64) !FullRecord {
@@ -874,31 +1243,52 @@ const HashDBMImpl = struct {
             break :blk h;
         };
 
-        // Phase 2: read key + value at their exact offset.
+        // Phase 2: bounds-check key + value against remaining file size BEFORE allocating.
+        const file_sz = self.file.getSizeSimple();
         const data_start: i64 = record_offset + @as(i64, @intCast(hdr.header_size));
         const key_size: usize = std.math.cast(usize, hdr.key_size) orelse return error.BrokenData;
         const value_size: usize = std.math.cast(usize, hdr.value_size) orelse return error.BrokenData;
         const total_data = std.math.add(usize, key_size, value_size) catch return error.BrokenData;
+        if (data_start < 0 or data_start > file_sz or total_data > @as(usize, @intCast(file_sz - data_start))) {
+            return error.BrokenData;
+        }
 
         const key = try allocator.alloc(u8, key_size);
         errdefer allocator.free(key);
-        const value = try allocator.alloc(u8, value_size);
-        errdefer allocator.free(value);
+        const raw_value = try allocator.alloc(u8, value_size);
+        errdefer allocator.free(raw_value);
 
         if (total_data > 0) {
-            // Read key and value together for efficiency if sizes are small.
             const data_buf = try allocator.alloc(u8, total_data);
             defer allocator.free(data_buf);
             const st = self.file.read(io, data_start, data_buf);
             if (!st.isOk()) return error.IOError;
             @memcpy(key, data_buf[0..key_size]);
-            if (value_size > 0) @memcpy(value, data_buf[key_size..]);
+            if (value_size > 0) @memcpy(raw_value, data_buf[key_size..]);
         }
+
+        // Verify magic checksum and extra CRC (when enabled) on non-VOID records.
+        if (hdr.op_type != RECORD_MAGIC_VOID) {
+            if ((hdr.magic & 0x3F) != computeMagicChecksum(key, raw_value)) {
+                return error.BrokenData;
+            }
+            if (self.crc_width > 0 and hdr.crc_value != computeRecordCRC(self.crc_width, key, raw_value)) {
+                return error.BrokenData;
+            }
+        }
+
+        const is_live_val = (hdr.op_type == RECORD_MAGIC_SET or hdr.op_type == RECORD_MAGIC_ADD);
+        const final_value: []u8 = if (is_live_val and self.isZlib()) blk: {
+            const decomp = try decompressZlibRaw(allocator, raw_value);
+            allocator.free(raw_value);
+            break :blk decomp;
+        } else raw_value;
 
         return FullRecord{
             .header = hdr,
             .key = key,
-            .value = value,
+            .value = final_value,
+            .raw_value_size = value_size,
             .allocator = allocator,
         };
     }
@@ -910,6 +1300,7 @@ const HashDBMImpl = struct {
                 varint.sizeVarNum(key_size) +
                 varint.sizeVarNum(value_size) +
                 1 + // min 1-byte padding varint
+                @as(usize, @intCast(self.crc_width)) +
                 key_size + value_size,
         );
         const align_size: i64 = @as(i64, 1) << @intCast(self.align_pow);
@@ -917,9 +1308,9 @@ const HashDBMImpl = struct {
         return alignUp(min_size, align_size);
     }
 
-    // Write a new record to file (appended). Returns the file offset of the new record.
+    // Write a new record to file (appended). `value` is the already-encoded (on-disk) value bytes.
     // Follows official tkrzw HashRecord::SetData + HashRecord::Write exact padding encoding:
-    //   base_size = 1 + ow + sizeVarNum(key) + sizeVarNum(val) + 1 + key + val
+    //   base_size = 1 + ow + sizeVarNum(key) + sizeVarNum(val) + 1 + crc_width + key + val
     //   padding_size = whole_size - base_size
     //   trailing padding bytes = padding_size - sizeVarNum(padding_size) + 1
     fn appendRecord(
@@ -933,9 +1324,10 @@ const HashDBMImpl = struct {
     ) !i64 {
         const key_vsize = varint.sizeVarNum(key.len);
         const val_vsize = varint.sizeVarNum(value.len);
+        const cw: usize = @intCast(self.crc_width);
         const base_size: i64 = @intCast(
             1 + @as(usize, @intCast(self.offset_width)) +
-                key_vsize + val_vsize + 1 + key.len + value.len,
+                key_vsize + val_vsize + 1 + cw + key.len + value.len,
         );
         const align_size: i64 = @as(i64, 1) << @intCast(self.align_pow);
         const min_size = @max(base_size, ideal_whole_size);
@@ -955,12 +1347,17 @@ const HashDBMImpl = struct {
         const raw_child = encodeOffset(child_offset, self.align_pow);
         writeOffsetWidth(buf[1..@intCast(1 + self.offset_width)], raw_child, self.offset_width);
 
-        // Write varints and data.
+        // Write varints, optional CRC, and data.
         var wp: usize = @intCast(1 + self.offset_width);
         wp += varint.writeVarNum(buf[wp..], key.len);
         wp += varint.writeVarNum(buf[wp..], value.len);
         const pad_vsize = varint.writeVarNum(buf[wp..], padding_size);
         wp += pad_vsize;
+        if (cw > 0) {
+            const crc_val = computeRecordCRC(self.crc_width, key, value);
+            writeOffsetWidth(buf[wp .. wp + cw], @intCast(crc_val), self.crc_width);
+            wp += cw;
+        }
         @memcpy(buf[wp .. wp + key.len], key);
         wp += key.len;
         @memcpy(buf[wp .. wp + value.len], value);
@@ -980,6 +1377,7 @@ const HashDBMImpl = struct {
 
     // Rewrite an existing record in-place inside its exact on-disk whole_size slot,
     // matching official tkrzw HashRecord::SetData + HashRecord::Write encoding.
+    // `new_value` is the already-encoded (on-disk) value bytes.
     fn updateRecordValueInPlace(
         self: *HashDBMImpl,
         io: std.Io,
@@ -1005,6 +1403,12 @@ const HashDBMImpl = struct {
         wp += varint.writeVarNum(buf[wp..], new_value.len);
         const pad_vsize = varint.writeVarNum(buf[wp..], new_padding);
         wp += pad_vsize;
+        const cw: usize = @intCast(self.crc_width);
+        if (cw > 0) {
+            const crc_val = computeRecordCRC(self.crc_width, key, new_value);
+            writeOffsetWidth(buf[wp .. wp + cw], @intCast(crc_val), self.crc_width);
+            wp += cw;
+        }
         @memcpy(buf[wp .. wp + key.len], key);
         wp += key.len;
         @memcpy(buf[wp .. wp + new_value.len], new_value);
@@ -1021,6 +1425,7 @@ const HashDBMImpl = struct {
 
     // Core process implementation — called with bucket mutex already held.
     fn processImpl(self: *HashDBMImpl, io: std.Io, key: []const u8, proc: anytype, writable: bool, bucket_index: i64) Status {
+        const in_place = (self.static_flags & STATIC_FLAG_UPDATE_IN_PLACE) != 0;
         // Read first_offset from bucket.
         const first_raw = self.readBucket(io, bucket_index) catch return Status.init(.SYSTEM_ERROR);
         const first_offset: i64 = if (first_raw == 0) 0 else decodeChildOffset(first_raw, self.align_pow);
@@ -1045,7 +1450,47 @@ const HashDBMImpl = struct {
                 continue;
             }
 
-            // Found matching key.
+            // Found matching key — the first record in the chain decides it.
+            const old_is_set = (rec.header.op_type == RECORD_MAGIC_SET or rec.header.op_type == RECORD_MAGIC_ADD);
+            if (!old_is_set) {
+                // Removal tombstone (appending mode): key is absent.
+                if (!writable) {
+                    _ = proc.processEmpty(key);
+                    return Status.init(.NOT_FOUND_ERROR);
+                }
+                const action = proc.processEmpty(key);
+                switch (action) {
+                    .noop, .remove => return Status.init(.NOT_FOUND_ERROR),
+                    .set => |new_v| {
+                        var comp_buf: ?[]u8 = null;
+                        defer if (comp_buf) |b| self.allocator.free(b);
+                        const stored_v: []const u8 = if (self.isZlib()) blk: {
+                            comp_buf = compressZlibRaw(self.allocator, new_v) catch return Status.init(.SYSTEM_ERROR);
+                            break :blk comp_buf.?;
+                        } else new_v;
+
+                        const new_child = if (in_place or prev_offset == 0) rec.header.child_offset else first_offset;
+                        const new_off = self.appendRecord(io, RECORD_MAGIC_ADD, new_child, key, stored_v, 0) catch
+                            return Status.init(.SYSTEM_ERROR);
+                        if (in_place and prev_offset != 0) {
+                            self.writeChildOffset(io, prev_offset, new_off) catch return Status.init(.SYSTEM_ERROR);
+                        } else {
+                            const raw_new = encodeOffset(new_off, self.align_pow);
+                            self.writeBucket(io, bucket_index, raw_new) catch return Status.init(.SYSTEM_ERROR);
+                        }
+                        if (in_place) {
+                            self.voidRecord(io, cur_offset, rec.header.magic) catch return Status.init(.SYSTEM_ERROR);
+                        }
+                        _ = self.num_records.fetchAdd(1, .monotonic);
+                        _ = self.eff_data_size.fetchAdd(@as(i64, @intCast(key.len + stored_v.len)), .monotonic);
+                        if (self.update_logger) |ul| {
+                            _ = ul.writeSet(key, new_v);
+                        }
+                        return Status.init(.SUCCESS);
+                    },
+                }
+            }
+
             if (!writable) {
                 const action = proc.processFull(key, rec.value);
                 _ = action; // readonly — noop always
@@ -1056,19 +1501,26 @@ const HashDBMImpl = struct {
             switch (action) {
                 .noop => return Status.init(.SUCCESS),
                 .remove => {
-                    // Void record and unlink from chain.
-                    self.voidRecord(io, cur_offset, rec.header.magic) catch return Status.init(.SYSTEM_ERROR);
-                    // Unlink: point prev (or bucket) to child.
-                    const child = rec.header.child_offset;
-                    if (prev_offset == 0) {
-                        // Update bucket to point to child.
-                        const raw_child = if (child == 0) @as(i64, 0) else encodeOffset(child, self.align_pow);
-                        self.writeBucket(io, bucket_index, raw_child) catch return Status.init(.SYSTEM_ERROR);
+                    if (in_place) {
+                        // Void record and unlink from chain.
+                        self.voidRecord(io, cur_offset, rec.header.magic) catch return Status.init(.SYSTEM_ERROR);
+                        const child = rec.header.child_offset;
+                        if (prev_offset == 0) {
+                            const raw_child = if (child == 0) @as(i64, 0) else encodeOffset(child, self.align_pow);
+                            self.writeBucket(io, bucket_index, raw_child) catch return Status.init(.SYSTEM_ERROR);
+                        } else {
+                            self.writeChildOffset(io, prev_offset, child) catch return Status.init(.SYSTEM_ERROR);
+                        }
                     } else {
-                        self.writeChildOffset(io, prev_offset, child) catch return Status.init(.SYSTEM_ERROR);
+                        // Appending mode: append a REMOVE tombstone at the bucket head.
+                        const new_child = if (prev_offset == 0) rec.header.child_offset else first_offset;
+                        const new_off = self.appendRecord(io, RECORD_MAGIC_REMOVE, new_child, key, "", 0) catch
+                            return Status.init(.SYSTEM_ERROR);
+                        const raw_new = encodeOffset(new_off, self.align_pow);
+                        self.writeBucket(io, bucket_index, raw_new) catch return Status.init(.SYSTEM_ERROR);
                     }
                     _ = self.num_records.fetchSub(1, .monotonic);
-                    const eds_delta: i64 = -@as(i64, @intCast(key.len + rec.value.len));
+                    const eds_delta: i64 = -@as(i64, @intCast(key.len + rec.raw_value_size));
                     _ = self.eff_data_size.fetchAdd(eds_delta, .monotonic);
                     if (self.update_logger) |ul| {
                         _ = ul.writeRemove(key);
@@ -1076,42 +1528,55 @@ const HashDBMImpl = struct {
                     return Status.init(.SUCCESS);
                 },
                 .set => |new_v| {
-                    // Check if the updated record fits inside the existing on-disk slot
-                    // (resolving legacy 8db376c multi-byte/varint-drop strides only on overwrite).
-                    const old_whole_size: usize = resolveRecordWholeSize(
-                        self.file,
-                        io,
-                        cur_offset,
-                        self.file.getSizeSimple(),
-                        self.offset_width,
-                        self.align_pow,
-                        rec.header,
-                    );
-                    const new_base_size: usize = 1 + @as(usize, @intCast(self.offset_width)) +
-                        varint.sizeVarNum(key.len) + varint.sizeVarNum(new_v.len) + 1 +
-                        key.len + new_v.len;
-                    if (new_base_size <= old_whole_size) {
-                        const new_padding: u64 = @intCast(old_whole_size - new_base_size);
-                        self.updateRecordValueInPlace(io, cur_offset, rec.header, old_whole_size, new_padding, key, new_v) catch
-                            return Status.init(.SYSTEM_ERROR);
-                        const eds_delta: i64 = @as(i64, @intCast(new_v.len)) - @as(i64, @intCast(rec.header.value_size));
-                        _ = self.eff_data_size.fetchAdd(eds_delta, .monotonic);
-                    } else {
-                        // Append new record with child = rec.child_offset.
-                        const new_off = self.appendRecord(io, RECORD_MAGIC_SET, rec.header.child_offset, key, new_v, 0) catch
-                            return Status.init(.SYSTEM_ERROR);
-                        // Void the old record.
-                        self.voidRecord(io, cur_offset, rec.header.magic) catch return Status.init(.SYSTEM_ERROR);
-                        // Update chain link.
-                        if (prev_offset == 0) {
-                            const raw_new = encodeOffset(new_off, self.align_pow);
-                            self.writeBucket(io, bucket_index, raw_new) catch return Status.init(.SYSTEM_ERROR);
+                    var comp_buf: ?[]u8 = null;
+                    defer if (comp_buf) |b| self.allocator.free(b);
+                    const stored_v: []const u8 = if (self.isZlib()) blk: {
+                        comp_buf = compressZlibRaw(self.allocator, new_v) catch return Status.init(.SYSTEM_ERROR);
+                        break :blk comp_buf.?;
+                    } else new_v;
+
+                    if (in_place) {
+                        // Check if the updated record fits inside the existing on-disk slot
+                        // (resolving legacy 8db376c multi-byte/varint-drop strides only on overwrite).
+                        const old_whole_size: usize = resolveRecordWholeSizeWithCRC(
+                            self.file,
+                            io,
+                            cur_offset,
+                            self.file.getSizeSimple(),
+                            self.offset_width,
+                            self.align_pow,
+                            self.crc_width,
+                            rec.header,
+                        );
+                        const new_base_size: usize = 1 + @as(usize, @intCast(self.offset_width)) +
+                            varint.sizeVarNum(key.len) + varint.sizeVarNum(stored_v.len) + 1 +
+                            @as(usize, @intCast(self.crc_width)) +
+                            key.len + stored_v.len;
+                        if (new_base_size <= old_whole_size) {
+                            const new_padding: u64 = @intCast(old_whole_size - new_base_size);
+                            self.updateRecordValueInPlace(io, cur_offset, rec.header, old_whole_size, new_padding, key, stored_v) catch
+                                return Status.init(.SYSTEM_ERROR);
                         } else {
-                            self.writeChildOffset(io, prev_offset, new_off) catch return Status.init(.SYSTEM_ERROR);
+                            const new_off = self.appendRecord(io, RECORD_MAGIC_SET, rec.header.child_offset, key, stored_v, 0) catch
+                                return Status.init(.SYSTEM_ERROR);
+                            self.voidRecord(io, cur_offset, rec.header.magic) catch return Status.init(.SYSTEM_ERROR);
+                            if (prev_offset == 0) {
+                                const raw_new = encodeOffset(new_off, self.align_pow);
+                                self.writeBucket(io, bucket_index, raw_new) catch return Status.init(.SYSTEM_ERROR);
+                            } else {
+                                self.writeChildOffset(io, prev_offset, new_off) catch return Status.init(.SYSTEM_ERROR);
+                            }
                         }
-                        const eds_delta: i64 = @as(i64, @intCast(new_v.len)) - @as(i64, @intCast(rec.header.value_size));
-                        _ = self.eff_data_size.fetchAdd(eds_delta, .monotonic);
+                    } else {
+                        // Appending mode: append a SET record at the bucket head, never mutating the old record.
+                        const new_child = if (prev_offset == 0) rec.header.child_offset else first_offset;
+                        const new_off = self.appendRecord(io, RECORD_MAGIC_SET, new_child, key, stored_v, 0) catch
+                            return Status.init(.SYSTEM_ERROR);
+                        const raw_new = encodeOffset(new_off, self.align_pow);
+                        self.writeBucket(io, bucket_index, raw_new) catch return Status.init(.SYSTEM_ERROR);
                     }
+                    const eds_delta: i64 = @as(i64, @intCast(stored_v.len)) - @as(i64, @intCast(rec.raw_value_size));
+                    _ = self.eff_data_size.fetchAdd(eds_delta, .monotonic);
                     if (self.update_logger) |ul| {
                         _ = ul.writeSet(key, new_v);
                     }
@@ -1131,16 +1596,19 @@ const HashDBMImpl = struct {
         switch (action) {
             .noop, .remove => return Status.init(.NOT_FOUND_ERROR),
             .set => |new_v| {
-                // Append ADD record with child = old first_offset.
-                const raw_first = if (first_offset == 0) @as(i64, 0) else first_raw;
-                _ = raw_first;
-                const new_off = self.appendRecord(io, RECORD_MAGIC_ADD, first_offset, key, new_v, 0) catch
+                var comp_buf: ?[]u8 = null;
+                defer if (comp_buf) |b| self.allocator.free(b);
+                const stored_v: []const u8 = if (self.isZlib()) blk: {
+                    comp_buf = compressZlibRaw(self.allocator, new_v) catch return Status.init(.SYSTEM_ERROR);
+                    break :blk comp_buf.?;
+                } else new_v;
+
+                const new_off = self.appendRecord(io, RECORD_MAGIC_ADD, first_offset, key, stored_v, 0) catch
                     return Status.init(.SYSTEM_ERROR);
-                // Update bucket to point to new record.
                 const raw_new = encodeOffset(new_off, self.align_pow);
                 self.writeBucket(io, bucket_index, raw_new) catch return Status.init(.SYSTEM_ERROR);
                 _ = self.num_records.fetchAdd(1, .monotonic);
-                _ = self.eff_data_size.fetchAdd(@as(i64, @intCast(key.len + new_v.len)), .monotonic);
+                _ = self.eff_data_size.fetchAdd(@as(i64, @intCast(key.len + stored_v.len)), .monotonic);
                 if (self.update_logger) |ul| {
                     _ = ul.writeSet(key, new_v);
                 }
@@ -1150,8 +1618,11 @@ const HashDBMImpl = struct {
     }
 
     fn process(self: *HashDBMImpl, io: std.Io, key: []const u8, proc: anytype, writable: bool) Status {
+        self.mutex.lockSharedUncancelable(io);
+        defer self.mutex.unlockShared(io);
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (writable and !self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
+        if (writable and !self.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
         const bucket_index = if (writable)
             self.record_mutex.lockOne(key)
         else
@@ -1171,8 +1642,11 @@ const HashDBMImpl = struct {
         procs: []const *P,
         writable: bool,
     ) Status {
+        self.mutex.lockSharedUncancelable(io);
+        defer self.mutex.unlockShared(io);
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (writable and !self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
+        if (writable and !self.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
 
         const bucket_indices = if (writable)
             self.record_mutex.lockMulti(keys, self.allocator) catch return Status.init(.SYSTEM_ERROR)
@@ -1193,11 +1667,12 @@ const HashDBMImpl = struct {
     }
 
     fn processFirst(self: *HashDBMImpl, io: std.Io, proc: anytype, writable: bool) Status {
-        if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
-        if (writable and !self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
-
         self.mutex.lockSharedUncancelable(io);
         defer self.mutex.unlockShared(io);
+
+        if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
+        if (writable and !self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
+        if (writable and !self.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
 
         // Mirrors official HashDBMImpl::ProcessFirst: buckets ascending;
         // within a bucket, the first live record in chain order.
@@ -1273,11 +1748,12 @@ const HashDBMImpl = struct {
     }
 
     fn processEach(self: *HashDBMImpl, io: std.Io, proc: anytype, writable: bool) Status {
-        if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
-        if (writable and !self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
-
         self.mutex.lockSharedUncancelable(io);
         defer self.mutex.unlockShared(io);
+
+        if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
+        if (writable and !self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
+        if (writable and !self.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
 
         // Official ProcessEach holds a ScopedHashLock over all record slots
         // for the entire scan (exclusive when writable), so concurrent
@@ -1312,13 +1788,14 @@ const HashDBMImpl = struct {
                     defer rec.deinit();
                     _ = proc.processFull(rec.key, rec.value);
                 }
-                const step: i64 = std.math.cast(i64, resolveRecordWholeSize(
+                const step: i64 = std.math.cast(i64, resolveRecordWholeSizeWithCRC(
                     self.file,
                     io,
                     offset,
                     end_offset,
                     self.offset_width,
                     self.align_pow,
+                    self.crc_width,
                     hdr,
                 )) orelse return Status.init(.BROKEN_DATA_ERROR);
                 if (step <= 0) return Status.init(.BROKEN_DATA_ERROR);
@@ -1402,6 +1879,7 @@ const HashDBMImpl = struct {
 
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (!self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
+        if (!self.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
 
         if (self.update_logger) |ul| {
             _ = ul.writeClear();
@@ -1411,12 +1889,8 @@ const HashDBMImpl = struct {
         for (self.iterators.items) |iter| iter.dbm = null;
         self.iterators.clearRetainingCapacity();
 
-        // Zero bucket array.
-        const bucket_bytes: usize = @intCast(self.num_buckets * @as(i64, self.offset_width));
-        const zero_buf = self.allocator.alloc(u8, bucket_bytes) catch return Status.init(.SYSTEM_ERROR);
-        defer self.allocator.free(zero_buf);
-        @memset(zero_buf, 0);
-        const st = self.file.write(io, BUCKET_BASE_OFFSET, zero_buf);
+        // Zero bucket array in fixed 64 KiB chunks.
+        const st = zeroFileRange(self.file, io, BUCKET_BASE_OFFSET, BUCKET_BASE_OFFSET + self.num_buckets * @as(i64, self.offset_width));
         if (!st.isOk()) return st;
 
         // Truncate file to record_base.
@@ -1436,6 +1910,9 @@ const HashDBMImpl = struct {
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
 
         var status = Status.init(.SUCCESS);
+        if (self.writable and !self.healthy) {
+            return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
+        }
         if (self.writable) {
             if (self.update_logger) |ul| status.mergeFrom(ul.synchronize(hard));
             self.file_size = self.file.getSizeSimple();
@@ -1465,87 +1942,476 @@ const HashDBMImpl = struct {
         return status;
     }
 
-    fn rebuildImpl(self: *HashDBMImpl, io: std.Io, skip_broken_records: bool) Status {
+    fn rebuildImpl(self: *HashDBMImpl, io: std.Io, params: HashDBM.TuningParameters, skip_broken_records: bool, sync_hard: bool) Status {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (!self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
+        if (!self.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
 
-        // Collect all live records.
-        const KVPair = struct { key: []u8, value: []u8 };
-        var records: std.ArrayListUnmanaged(KVPair) = .empty;
+        // Resolve target tuning parameters (matching upstream HashDBMImpl::RebuildImpl).
+        const old_in_place = (self.static_flags & STATIC_FLAG_UPDATE_IN_PLACE) != 0;
+        const old_is_zlib = self.isZlib();
+        const old_ow = self.offset_width;
+        const old_ap = self.align_pow;
+        const old_cw = self.crc_width;
+        const old_rb = self.record_base;
+        const end_offset = self.file.getSizeSimple();
+
+        var est_num_records = @max(@as(i64, 0), self.num_records.load(.acquire));
+        if (est_num_records < DEFAULT_NUM_BUCKETS) {
+            const record_section_size = @max(@as(i64, 0), end_offset - old_rb);
+            const est_avg_record_size: i64 = 512;
+            est_num_records = @max(est_num_records, @divTrunc(record_section_size, est_avg_record_size));
+            est_num_records = @min(est_num_records, DEFAULT_NUM_BUCKETS);
+        }
+        est_num_records = @min(est_num_records, @divTrunc(MAX_NUM_BUCKETS - 1, 2));
+
+        const new_ow: i32 = if (params.offset_width >= 0)
+            @min(@max(params.offset_width, MIN_OFFSET_WIDTH), MAX_OFFSET_WIDTH)
+        else
+            old_ow;
+        const new_ap: i32 = if (params.align_pow >= 0)
+            @min(params.align_pow, MAX_ALIGN_POW)
+        else
+            old_ap;
+        const new_nb: i64 = if (params.num_buckets >= 0)
+            hash_util.getHashBucketSize(@min(params.num_buckets, MAX_NUM_BUCKETS))
+        else
+            hash_util.getHashBucketSize(@min(est_num_records * 2 + 1, MAX_NUM_BUCKETS));
+
+        var new_sf: u8 = switch (params.update_mode) {
+            .in_place => STATIC_FLAG_UPDATE_IN_PLACE,
+            .appending => STATIC_FLAG_UPDATE_APPENDING,
+            .default => if (old_in_place) STATIC_FLAG_UPDATE_IN_PLACE else STATIC_FLAG_UPDATE_APPENDING,
+        };
+        new_sf |= switch (params.record_crc_mode) {
+            .default => self.static_flags & STATIC_FLAG_RECORD_CRC_32,
+            .none => 0,
+            .crc_8 => STATIC_FLAG_RECORD_CRC_8,
+            .crc_16 => STATIC_FLAG_RECORD_CRC_16,
+            .crc_32 => STATIC_FLAG_RECORD_CRC_32,
+        };
+        new_sf |= switch (params.record_comp_mode) {
+            .default => self.static_flags & STATIC_FLAG_RECORD_COMP_EXTRA,
+            .none => 0,
+            .zlib => STATIC_FLAG_RECORD_COMP_ZLIB,
+            .zstd => STATIC_FLAG_RECORD_COMP_ZSTD,
+            .lz4 => STATIC_FLAG_RECORD_COMP_LZ4,
+            .lzma => STATIC_FLAG_RECORD_COMP_LZMA,
+            .rc4 => STATIC_FLAG_RECORD_COMP_RC4,
+            .aes => STATIC_FLAG_RECORD_COMP_AES,
+        };
+        if (!isCompSupportedFromStaticFlags(new_sf)) {
+            return Status.initMsg(.NOT_IMPLEMENTED_ERROR, "unsupported compression");
+        }
+        const new_cw = crcWidthFromStaticFlags(new_sf);
+
+        // Scan the record section sequentially (O(records) reads instead of O(num_buckets)),
+        // keeping the latest live value for each key and honouring REMOVE tombstones
+        // and VOID slots (including legacy v0.1.0 bare 0xC0 voids).
+        var live_map: std.StringArrayHashMapUnmanaged([]u8) = .{};
         defer {
-            for (records.items) |rec| {
-                self.allocator.free(rec.key);
-                self.allocator.free(rec.value);
+            var it = live_map.iterator();
+            while (it.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                self.allocator.free(entry.value_ptr.*);
             }
-            records.deinit(self.allocator);
+            live_map.deinit(self.allocator);
         }
 
-        var bucket_index: i64 = 0;
-        while (bucket_index < self.num_buckets) : (bucket_index += 1) {
-            const first_raw = self.readBucket(io, bucket_index) catch {
-                if (skip_broken_records) continue;
-                return Status.init(.SYSTEM_ERROR);
+        const align_size: i64 = @as(i64, 1) << @intCast(@as(u6, @intCast(@max(0, old_ap))));
+        var offset: i64 = old_rb;
+        while (offset < end_offset) {
+            var hdr_buf: [64]u8 = undefined;
+            const avail: i64 = end_offset - offset;
+            const read_n: usize = @intCast(@min(64, avail));
+            const st_r = self.file.read(io, offset, hdr_buf[0..read_n]);
+            if (!st_r.isOk()) {
+                if (skip_broken_records) {
+                    offset += align_size;
+                    continue;
+                }
+                return st_r;
+            }
+            const hdr = readRecordHeaderAllowLegacyVoidWithCRC(hdr_buf[0..read_n], old_ow, old_cw) orelse {
+                if (skip_broken_records) {
+                    offset += align_size;
+                    continue;
+                }
+                return Status.initMsg(.BROKEN_DATA_ERROR, "bad record header in rebuild");
             };
-            if (first_raw == 0) continue;
-            var cur_offset: i64 = decodeChildOffset(first_raw, self.align_pow);
-            while (cur_offset != 0) {
-                var rec = self.readFullRecord(self.allocator, io, cur_offset) catch {
-                    if (skip_broken_records) break;
-                    return Status.init(.SYSTEM_ERROR);
-                };
-                defer rec.deinit();
-                const next_offset = rec.header.child_offset;
-                if (rec.header.op_type != RECORD_MAGIC_VOID) {
-                    const key_copy = self.allocator.dupe(u8, rec.key) catch return Status.init(.SYSTEM_ERROR);
-                    const val_copy = self.allocator.dupe(u8, rec.value) catch {
-                        self.allocator.free(key_copy);
+            const whole_size: i64 = std.math.cast(i64, resolveRecordWholeSizeWithCRC(
+                self.file,
+                io,
+                offset,
+                end_offset,
+                old_ow,
+                old_ap,
+                old_cw,
+                hdr,
+            )) orelse {
+                if (skip_broken_records) {
+                    offset += align_size;
+                    continue;
+                }
+                return Status.initMsg(.BROKEN_DATA_ERROR, "record size overflow in rebuild");
+            };
+            if (whole_size <= 0 or whole_size > end_offset - offset) {
+                if (skip_broken_records) {
+                    offset += align_size;
+                    continue;
+                }
+                return Status.initMsg(.BROKEN_DATA_ERROR, "invalid record size in rebuild");
+            }
+
+            if (hdr.op_type == RECORD_MAGIC_SET or hdr.op_type == RECORD_MAGIC_ADD) {
+                const key_size: usize = std.math.cast(usize, hdr.key_size) orelse return Status.init(.BROKEN_DATA_ERROR);
+                const val_size: usize = std.math.cast(usize, hdr.value_size) orelse return Status.init(.BROKEN_DATA_ERROR);
+                const kv_total = std.math.add(usize, key_size, val_size) catch return Status.init(.BROKEN_DATA_ERROR);
+                const kv_buf = self.allocator.alloc(u8, kv_total) catch return Status.init(.SYSTEM_ERROR);
+                defer self.allocator.free(kv_buf);
+                if (kv_total > 0) {
+                    const st_kv = self.file.read(io, offset + @as(i64, @intCast(hdr.header_size)), kv_buf);
+                    if (!st_kv.isOk()) {
+                        if (skip_broken_records) {
+                            offset += whole_size;
+                            continue;
+                        }
+                        return st_kv;
+                    }
+                }
+                const key_slice = kv_buf[0..key_size];
+                const raw_val = kv_buf[key_size..kv_total];
+                const chk_ok = ((hdr.magic & 0x3F) == computeMagicChecksum(key_slice, raw_val)) and
+                    (old_cw == 0 or hdr.crc_value == computeRecordCRC(old_cw, key_slice, raw_val));
+                if (!chk_ok) {
+                    if (skip_broken_records) {
+                        offset += whole_size;
+                        continue;
+                    }
+                    return Status.initMsg(.BROKEN_DATA_ERROR, "inconsistent record checksum in rebuild");
+                }
+                const plain_val: []u8 = if (old_is_zlib)
+                    decompressZlibRaw(self.allocator, raw_val) catch {
+                        if (skip_broken_records) {
+                            offset += whole_size;
+                            continue;
+                        }
+                        return Status.initMsg(.BROKEN_DATA_ERROR, "decompression failed in rebuild");
+                    }
+                else
+                    self.allocator.dupe(u8, raw_val) catch return Status.init(.SYSTEM_ERROR);
+
+                if (live_map.getEntry(key_slice)) |entry| {
+                    self.allocator.free(entry.value_ptr.*);
+                    entry.value_ptr.* = plain_val;
+                } else {
+                    const key_copy = self.allocator.dupe(u8, key_slice) catch {
+                        self.allocator.free(plain_val);
                         return Status.init(.SYSTEM_ERROR);
                     };
-                    records.append(self.allocator, KVPair{ .key = key_copy, .value = val_copy }) catch {
+                    live_map.put(self.allocator, key_copy, plain_val) catch {
                         self.allocator.free(key_copy);
-                        self.allocator.free(val_copy);
+                        self.allocator.free(plain_val);
                         return Status.init(.SYSTEM_ERROR);
                     };
                 }
-                cur_offset = next_offset;
+            } else if (hdr.op_type == RECORD_MAGIC_REMOVE) {
+                const key_size: usize = std.math.cast(usize, hdr.key_size) orelse return Status.init(.BROKEN_DATA_ERROR);
+                const key_buf = self.allocator.alloc(u8, key_size) catch return Status.init(.SYSTEM_ERROR);
+                defer self.allocator.free(key_buf);
+                if (key_size > 0) {
+                    const st_k = self.file.read(io, offset + @as(i64, @intCast(hdr.header_size)), key_buf);
+                    if (!st_k.isOk()) {
+                        if (skip_broken_records) {
+                            offset += whole_size;
+                            continue;
+                        }
+                        return st_k;
+                    }
+                }
+                const rem_chk_ok = ((hdr.magic & 0x3F) == computeMagicChecksum(key_buf, "")) and
+                    (old_cw == 0 or hdr.crc_value == computeRecordCRC(old_cw, key_buf, ""));
+                if (!rem_chk_ok) {
+                    if (skip_broken_records) {
+                        offset += whole_size;
+                        continue;
+                    }
+                    return Status.initMsg(.BROKEN_DATA_ERROR, "inconsistent remove checksum in rebuild");
+                }
+                if (live_map.fetchSwapRemove(key_buf)) |removed| {
+                    self.allocator.free(removed.key);
+                    self.allocator.free(removed.value);
+                }
             }
+            // OP_VOID: skip.
+            offset += whole_size;
         }
 
         // Orphan iterators.
         for (self.iterators.items) |iter| iter.dbm = null;
         self.iterators.clearRetainingCapacity();
 
-        // Zero bucket array.
-        const bucket_bytes: usize = @intCast(self.num_buckets * @as(i64, self.offset_width));
-        const zero_buf = self.allocator.alloc(u8, bucket_bytes) catch return Status.init(.SYSTEM_ERROR);
-        defer self.allocator.free(zero_buf);
-        @memset(zero_buf, 0);
-        const st_zero = self.file.write(io, BUCKET_BASE_OFFSET, zero_buf);
+        // Zero bucket array + reserved gap in fixed 64 KiB chunks (O(1) memory, never OOMs),
+        // then write FBP and TkrzwREC header before committing new in-memory geometry.
+        // Once the on-disk file is modified, any subsequent error marks self.healthy = false
+        // so close() never writes a clean-closure header onto a half-rebuilt file.
+        const new_rb = recordBaseOffset(new_nb, new_ow, new_ap);
+        var rebuild_ok = false;
+        defer if (!rebuild_ok) {
+            self.healthy = false;
+        };
+        const st_zero = zeroFileRange(self.file, io, BUCKET_BASE_OFFSET, new_rb);
         if (!st_zero.isOk()) return st_zero;
 
-        // Truncate to record_base and re-insert all records.
-        const st_trunc = self.file.truncate(io, self.record_base);
+        var fbp_buf: [FBP_SECTION_SIZE]u8 = @splat(0);
+        const st_fbp = self.file.write(io, new_rb - FBP_SECTION_SIZE - RECORD_HEADER_SECTION_SIZE, &fbp_buf);
+        if (!st_fbp.isOk()) return st_fbp;
+
+        var rec_hdr: [RECORD_HEADER_SECTION_SIZE]u8 = @splat(0);
+        @memcpy(rec_hdr[0..9], RECORD_HEADER_MAGIC);
+        rec_hdr[9] = new_sf;
+        rec_hdr[10] = @intCast(new_ow);
+        rec_hdr[11] = @intCast(new_ap);
+        const st_rhdr = self.file.write(io, new_rb - RECORD_HEADER_SECTION_SIZE, &rec_hdr);
+        if (!st_rhdr.isOk()) return st_rhdr;
+
+        // Truncate to new_rb and commit new tuning parameters.
+        const st_trunc = self.file.truncate(io, new_rb);
         if (!st_trunc.isOk()) return st_trunc;
+
+        self.static_flags = new_sf;
+        self.crc_width = new_cw;
+        self.offset_width = new_ow;
+        self.align_pow = new_ap;
+        self.num_buckets = new_nb;
+        self.record_base = new_rb;
+        self.record_mutex.rehash(new_nb);
 
         self.num_records.store(0, .release);
         self.eff_data_size.store(0, .release);
 
-        for (records.items) |kv| {
-            const bucket_idx2 = hash_util.primaryHash(kv.key, @intCast(self.num_buckets));
-            const first_raw2 = self.readBucket(io, @intCast(bucket_idx2)) catch return Status.init(.SYSTEM_ERROR);
-            const first_off2: i64 = if (first_raw2 == 0) 0 else decodeChildOffset(first_raw2, self.align_pow);
-            const new_off = self.appendRecord(io, RECORD_MAGIC_ADD, first_off2, kv.key, kv.value, 0) catch
+        var bucket_heads: std.AutoHashMapUnmanaged(i64, i64) = .{};
+        defer bucket_heads.deinit(self.allocator);
+
+        var it = live_map.iterator();
+        while (it.next()) |entry| {
+            const k = entry.key_ptr.*;
+            const v = entry.value_ptr.*;
+            var comp_buf: ?[]u8 = null;
+            defer if (comp_buf) |b| self.allocator.free(b);
+            const stored_v: []const u8 = if (self.isZlib()) blk: {
+                comp_buf = compressZlibRaw(self.allocator, v) catch return Status.init(.SYSTEM_ERROR);
+                break :blk comp_buf.?;
+            } else v;
+
+            const bucket_idx2: i64 = @intCast(hash_util.primaryHash(k, @intCast(new_nb)));
+            const first_off2: i64 = bucket_heads.get(bucket_idx2) orelse 0;
+            const new_off = self.appendRecord(io, RECORD_MAGIC_ADD, first_off2, k, stored_v, 0) catch
                 return Status.init(.SYSTEM_ERROR);
-            const raw_new = encodeOffset(new_off, self.align_pow);
-            self.writeBucket(io, @intCast(bucket_idx2), raw_new) catch return Status.init(.SYSTEM_ERROR);
+            bucket_heads.put(self.allocator, bucket_idx2, new_off) catch return Status.init(.SYSTEM_ERROR);
+            const raw_new = encodeOffset(new_off, new_ap);
+            self.writeBucket(io, bucket_idx2, raw_new) catch return Status.init(.SYSTEM_ERROR);
             _ = self.num_records.fetchAdd(1, .monotonic);
-            _ = self.eff_data_size.fetchAdd(@as(i64, @intCast(kv.key.len + kv.value.len)), .monotonic);
+            _ = self.eff_data_size.fetchAdd(@as(i64, @intCast(k.len + stored_v.len)), .monotonic);
         }
 
         self.file_size = self.file.getSizeSimple();
+        var cm = self.cyclic_magic;
+        const st_meta = saveMetadata(
+            io,
+            self.file,
+            &cm,
+            self.static_flags,
+            self.offset_width,
+            self.align_pow,
+            self.num_buckets,
+            self.num_records.load(.acquire),
+            self.eff_data_size.load(.acquire),
+            self.file_size,
+            self.timestamp,
+            self.db_type,
+            &self.opaque_metadata,
+            false,
+        );
+        self.cyclic_magic = cm;
+        if (!st_meta.isOk()) return st_meta;
+        if (sync_hard) {
+            const st_sync = self.file.synchronize(io, true);
+            if (!st_sync.isOk()) return st_sync;
+        }
+        rebuild_ok = true;
+        return Status.init(.SUCCESS);
+    }
+
+    fn checkZeroRegion(self: *HashDBMImpl, io: std.Io, start_off: i64, end_off: i64) Status {
+        if (start_off >= end_off) return Status.initMsg(.BROKEN_DATA_ERROR, "empty zero region");
+        var buf: [4096]u8 = undefined;
+        var off = start_off;
+        while (off < end_off) {
+            const chunk: usize = @intCast(@min(end_off - off, @as(i64, buf.len)));
+            const st = self.file.read(io, off, buf[0..chunk]);
+            if (!st.isOk()) return st;
+            for (buf[0..chunk]) |b| {
+                if (b != 0) return Status.initMsg(.BROKEN_DATA_ERROR, "non-zero region");
+            }
+            off += @intCast(chunk);
+        }
+        return Status.init(.SUCCESS);
+    }
+
+    fn checkHashChain(self: *HashDBMImpl, io: std.Io, offset: i64, key: []const u8, bucket_index: i64) Status {
+        if (!self.record_mutex.lockOneSharedByIndex(bucket_index)) return Status.init(.SYSTEM_ERROR);
+        defer self.record_mutex.unlockOneShared(bucket_index);
+
+        const appending = (self.static_flags & STATIC_FLAG_UPDATE_APPENDING) != 0;
+        const file_sz = self.file.getSizeSimple();
+        const first_raw = self.readBucket(io, bucket_index) catch return Status.init(.SYSTEM_ERROR);
+        var chain_offset: i64 = if (first_raw == 0) 0 else decodeChildOffset(first_raw, self.align_pow);
+        // Floyd's tortoise-and-hare cycle detection: O(1) memory, works on arbitrarily
+        // long appending-mode chains without false-positive step caps.
+        var slow_offset: i64 = chain_offset;
+        var step_toggle = false;
+        while (chain_offset != 0) {
+            if (chain_offset < self.record_base or chain_offset >= file_sz) {
+                return Status.initMsg(.BROKEN_DATA_ERROR, "out-of-bounds hash chain offset");
+            }
+            if (chain_offset == offset) return Status.init(.SUCCESS);
+            const hdr = self.readRecordHeaderFromFile(io, chain_offset) catch
+                return Status.initMsg(.BROKEN_DATA_ERROR, "bad chain record header");
+            const chain_key = self.readRecordKey(self.allocator, io, chain_offset) catch
+                return Status.init(.SYSTEM_ERROR);
+            defer self.allocator.free(chain_key);
+            const chain_bidx: i64 = @intCast(hash_util.primaryHash(chain_key, @intCast(self.num_buckets)));
+            if (chain_bidx != bucket_index) {
+                return Status.initMsg(.BROKEN_DATA_ERROR, "inconsistent bucket index");
+            }
+            if (appending and chain_offset > offset and std.mem.eql(u8, chain_key, key)) {
+                return Status.init(.SUCCESS);
+            }
+            chain_offset = decodeChildOffset(hdr.child_offset, self.align_pow);
+            if (step_toggle and slow_offset != 0) {
+                const slow_hdr = self.readRecordHeaderFromFile(io, slow_offset) catch
+                    return Status.initMsg(.BROKEN_DATA_ERROR, "bad chain record header");
+                slow_offset = decodeChildOffset(slow_hdr.child_offset, self.align_pow);
+            }
+            step_toggle = !step_toggle;
+            if (chain_offset != 0 and chain_offset == slow_offset) {
+                return Status.initMsg(.BROKEN_DATA_ERROR, "hash chain cycle detected");
+            }
+        }
+        return Status.initMsg(.BROKEN_DATA_ERROR, "record missing from hash chain");
+    }
+
+    fn validateRecordsRange(
+        self: *HashDBMImpl,
+        io: std.Io,
+        base: i64,
+        end: i64,
+        null_end_offset: *i64,
+        act_count: *i64,
+        act_eff_data_size: *i64,
+    ) Status {
+        const in_place = (self.static_flags & STATIC_FLAG_UPDATE_IN_PLACE) != 0;
+        null_end_offset.* = -1;
+        act_count.* = 0;
+        act_eff_data_size.* = 0;
+        var offset: i64 = base;
+
+        while (offset < end) {
+            const hdr = self.readRecordHeaderFromFile(io, offset) catch {
+                if (self.checkZeroRegion(io, offset, end).isOk()) {
+                    null_end_offset.* = offset;
+                    return Status.init(.SUCCESS);
+                }
+                return Status.initMsg(.BROKEN_DATA_ERROR, "record header parse error");
+            };
+            const whole_size: i64 = std.math.cast(i64, resolveRecordWholeSizeWithCRC(
+                self.file,
+                io,
+                offset,
+                end,
+                self.offset_width,
+                self.align_pow,
+                self.crc_width,
+                hdr,
+            )) orelse return Status.initMsg(.BROKEN_DATA_ERROR, "record size overflow");
+            if (whole_size <= 0 or whole_size > end - offset)
+                return Status.initMsg(.BROKEN_DATA_ERROR, "invalid record size");
+
+            const key_size: usize = std.math.cast(usize, hdr.key_size) orelse
+                return Status.initMsg(.BROKEN_DATA_ERROR, "key size overflow");
+            const val_size: usize = std.math.cast(usize, hdr.value_size) orelse
+                return Status.initMsg(.BROKEN_DATA_ERROR, "value size overflow");
+            const kv_total = std.math.add(usize, key_size, val_size) catch
+                return Status.initMsg(.BROKEN_DATA_ERROR, "payload size overflow");
+            const kv_buf = self.allocator.alloc(u8, kv_total) catch return Status.init(.SYSTEM_ERROR);
+            defer self.allocator.free(kv_buf);
+            if (kv_total > 0) {
+                const st_kv = self.file.read(io, offset + @as(i64, @intCast(hdr.header_size)), kv_buf);
+                if (!st_kv.isOk()) return st_kv;
+            }
+            const key = kv_buf[0..key_size];
+            const raw_val = kv_buf[key_size..kv_total];
+
+            const expected_magic_chk = computeMagicChecksum(key, raw_val);
+            const crc_ok = ((hdr.magic & 0x3F) == expected_magic_chk) and
+                (self.crc_width == 0 or hdr.crc_value == computeRecordCRC(self.crc_width, key, raw_val));
+            if (!crc_ok) {
+                if (!in_place and offset + whole_size < end and self.checkZeroRegion(io, offset + whole_size, end).isOk()) {
+                    null_end_offset.* = offset;
+                    return Status.init(.SUCCESS);
+                }
+                return Status.initMsg(.BROKEN_DATA_ERROR, "inconsistent record checksum");
+            }
+
+            if (hdr.op_type != RECORD_MAGIC_VOID) {
+                const bucket_index: i64 = @intCast(hash_util.primaryHash(key, @intCast(self.num_buckets)));
+                const st_chain = self.checkHashChain(io, offset, key, bucket_index);
+                if (!st_chain.isOk()) return st_chain;
+
+                if (hdr.child_offset != 0) {
+                    const child_offset = decodeChildOffset(hdr.child_offset, self.align_pow);
+                    const act_file_sz = self.file.getSizeSimple();
+                    if (child_offset < self.record_base or child_offset >= act_file_sz) {
+                        return Status.initMsg(.BROKEN_DATA_ERROR, "out-of-bounds child offset");
+                    }
+                    const child_key = self.readRecordKey(self.allocator, io, child_offset) catch
+                        return Status.initMsg(.BROKEN_DATA_ERROR, "invalid child record");
+                    defer self.allocator.free(child_key);
+                    const child_bidx: i64 = @intCast(hash_util.primaryHash(child_key, @intCast(self.num_buckets)));
+                    if (child_bidx != bucket_index) {
+                        return Status.initMsg(.BROKEN_DATA_ERROR, "inconsistent bucket index");
+                    }
+                }
+
+                switch (hdr.op_type) {
+                    RECORD_MAGIC_SET => {
+                        if (in_place) {
+                            act_count.* += 1;
+                            act_eff_data_size.* += @intCast(key_size + val_size);
+                        }
+                    },
+                    RECORD_MAGIC_ADD => {
+                        act_count.* += 1;
+                        act_eff_data_size.* += @intCast(key_size + val_size);
+                    },
+                    RECORD_MAGIC_REMOVE => {
+                        act_count.* -= 1;
+                        act_eff_data_size.* -= @intCast(key_size + val_size);
+                    },
+                    else => {},
+                }
+            }
+
+            offset += whole_size;
+        }
+
+        if (offset != end) {
+            return Status.initMsg(.BROKEN_DATA_ERROR, "inconsistent end offset");
+        }
         return Status.init(.SUCCESS);
     }
 
@@ -1556,10 +2422,18 @@ const HashDBMImpl = struct {
     // Read just the key bytes of the record at `offset` (no value body).
     fn readRecordKey(self: *HashDBMImpl, allocator: std.mem.Allocator, io: std.Io, offset: i64) ![]u8 {
         const hdr = try self.readRecordHeaderFromFile(io, offset);
-        const key = try allocator.alloc(u8, @intCast(hdr.key_size));
+        const file_sz = self.file.getSizeSimple();
+        const key_size: usize = std.math.cast(usize, hdr.key_size) orelse return error.BrokenData;
+        const data_start: i64 = offset + @as(i64, @intCast(hdr.header_size));
+        if (data_start < 0 or data_start > file_sz or key_size > @as(usize, @intCast(file_sz - data_start))) {
+            return error.BrokenData;
+        }
+        const key = try allocator.alloc(u8, key_size);
         errdefer allocator.free(key);
-        const st = self.file.read(io, offset + @as(i64, @intCast(hdr.header_size)), key);
-        if (!st.isOk()) return error.IOError;
+        if (key_size > 0) {
+            const st = self.file.read(io, data_start, key);
+            if (!st.isOk()) return error.IOError;
+        }
         return key;
     }
 
@@ -1709,6 +2583,7 @@ const HashDBMImpl = struct {
         atIteratorEntry(self);
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (writable and !self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
+        if (writable and !self.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
 
         const st = self.readKeys(io, iter);
         if (!st.isOk()) return st;
@@ -2021,9 +2896,9 @@ pub const HashDBM = struct {
         update_mode:      UpdateMode             = .default,
         record_crc_mode:  RecordCRCMode          = .default,
         record_comp_mode: RecordCompressionMode  = .default,
-        offset_width:     i32                    = DEFAULT_OFFSET_WIDTH,
-        align_pow:        i32                    = DEFAULT_ALIGN_POW,
-        num_buckets:      i64                    = DEFAULT_NUM_BUCKETS,
+        offset_width:     i32                    = -1,
+        align_pow:        i32                    = -1,
+        num_buckets:      i64                    = -1,
         restore_mode:     i32                    = 0,
         fbp_capacity:     i32                    = -1,
         min_read_size:    i32                    = -1,
@@ -2032,17 +2907,7 @@ pub const HashDBM = struct {
     };
 
     pub fn openAdvanced(self: *HashDBM, io: std.Io, path: []const u8, writable: bool, options: file_mod.OpenOptions, params: TuningParameters) Status {
-        if (params.num_buckets > 0) self.impl.num_buckets = params.num_buckets;
-        if (params.align_pow >= 0) self.impl.align_pow = params.align_pow;
-        if (params.offset_width > 0) self.impl.offset_width = params.offset_width;
-        // The update mode only shapes NEW files; opening an existing file
-        // reloads static_flags from its header. Official tkrzw defaults to
-        // in-place and rejects static_flags == 0 on open.
-        self.impl.static_flags = switch (params.update_mode) {
-            .appending => STATIC_FLAG_UPDATE_APPENDING,
-            .in_place, .default => STATIC_FLAG_UPDATE_IN_PLACE,
-        };
-        return self.impl.openImpl(io, path, writable, options);
+        return self.impl.openImpl(io, path, writable, options, params);
     }
 
     pub fn deinit(self: *HashDBM, io: std.Io) void {
@@ -2050,7 +2915,7 @@ pub const HashDBM = struct {
     }
 
     pub fn open(self: *HashDBM, io: std.Io, path: []const u8, writable: bool, options: file_mod.OpenOptions) Status {
-        return self.impl.openImpl(io, path, writable, options);
+        return self.impl.openImpl(io, path, writable, options, null);
     }
 
     pub fn close(self: *HashDBM, io: std.Io) Status {
@@ -2278,6 +3143,7 @@ pub const HashDBM = struct {
         defer self.impl.mutex.unlock(io);
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (!self.impl.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
+        if (!self.impl.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
         self.impl.static_flags &= ~@as(u8, STATIC_FLAG_UPDATE_IN_PLACE);
         self.impl.static_flags |= STATIC_FLAG_UPDATE_APPENDING;
         return saveMetadata(
@@ -2329,44 +3195,48 @@ pub const HashDBM = struct {
         return Status.init(.SUCCESS);
     }
 
-    /// Scans all records between record_base and end_offset, verifying each record's
-    /// magic byte and size fields. Pass end_offset=0 to scan to end of file.
+    /// Scans all records between record_base and end_offset, verifying magic checksum,
+    /// extra CRC, bucket chain reachability, child bucket consistency, end offset,
+    /// record count, and effective data size. Pass (-1, -1) to validate the whole file.
     /// Matches C++ HashDBM::ValidateRecords().
     pub fn validateRecords(self: *HashDBM, io: std.Io, record_base_arg: i64, end_offset_arg: i64) Status {
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         self.impl.mutex.lockSharedUncancelable(io);
         defer self.impl.mutex.unlockShared(io);
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
-        const file_sz = self.impl.file.getSizeSimple();
-        const base: i64 = if (record_base_arg > 0) record_base_arg else self.impl.record_base;
-        const end: i64 = if (end_offset_arg > 0) @min(end_offset_arg, file_sz) else file_sz;
-        var offset: i64 = base;
-        while (offset < end) {
-            var hdr_buf: [1]u8 = undefined;
-            const st_peek = self.impl.file.read(io, offset, &hdr_buf);
-            if (!st_peek.isOk()) break;
-            const magic = hdr_buf[0];
-            // Official HashRecord::ReadMetadataKey rejects magic checksums < 3.
-            // Padding (0xDD) only ever appears INSIDE record slots, so a slot
-            // boundary byte is always a record to parse — including a VOID
-            // whose checksum is 29 (0xC0 | 29 == 0xDD == PADDING_TOP_MAGIC).
-            if ((magic & 0x3F) < 3) {
-                return Status.initMsg(.BROKEN_DATA_ERROR, "invalid record magic checksum");
+
+        const act_file_size = self.impl.file.getSizeSimple();
+        const base: i64 = if (record_base_arg < 0)
+            self.impl.record_base
+        else if (record_base_arg == 0)
+            self.impl.file_size
+        else
+            record_base_arg;
+        const raw_end: i64 = if (end_offset_arg < 0)
+            std.math.maxInt(i64)
+        else if (end_offset_arg == 0)
+            self.impl.file_size
+        else
+            end_offset_arg;
+        const end: i64 = @min(raw_end, act_file_size);
+
+        var null_end_offset: i64 = -1;
+        var act_count: i64 = 0;
+        var act_eff_data_size: i64 = 0;
+        const st = self.impl.validateRecordsRange(io, base, end, &null_end_offset, &act_count, &act_eff_data_size);
+        if (!st.isOk()) return st;
+        if (null_end_offset >= 0) {
+            return Status.initMsg(.BROKEN_DATA_ERROR, "trailing zero or truncated record region");
+        }
+
+        const in_place = (self.impl.static_flags & STATIC_FLAG_UPDATE_IN_PLACE) != 0;
+        if (base == self.impl.record_base and end == act_file_size) {
+            if (act_count != self.impl.num_records.load(.acquire)) {
+                return Status.initMsg(.BROKEN_DATA_ERROR, "inconsistent number of records");
             }
-            const hdr = self.impl.readRecordHeaderFromFile(io, offset) catch
-                return Status.initMsg(.BROKEN_DATA_ERROR, "record header parse error");
-            const whole_size: i64 = std.math.cast(i64, resolveRecordWholeSize(
-                self.impl.file,
-                io,
-                offset,
-                self.impl.file_size,
-                self.impl.offset_width,
-                self.impl.align_pow,
-                hdr,
-            )) orelse return Status.initMsg(.BROKEN_DATA_ERROR, "record size overflow");
-            if (whole_size <= 0 or whole_size > end - offset)
-                return Status.initMsg(.BROKEN_DATA_ERROR, "invalid record size");
-            offset += whole_size;
+            if (in_place and act_eff_data_size != self.impl.eff_data_size.load(.acquire)) {
+                return Status.initMsg(.BROKEN_DATA_ERROR, "inconsistent effective data size");
+            }
         }
         return Status.init(.SUCCESS);
     }
@@ -2477,17 +3347,11 @@ pub const HashDBM = struct {
     }
 
     pub fn rebuild(self: *HashDBM, io: std.Io) Status {
-        return self.impl.rebuildImpl(io, false);
+        return self.impl.rebuildImpl(io, .{}, false, false);
     }
 
     pub fn rebuildAdvanced(self: *HashDBM, io: std.Io, params: TuningParameters, skip_broken_records: bool, sync_hard: bool) Status {
-        if (params.num_buckets > 0) self.impl.num_buckets = params.num_buckets;
-        if (params.align_pow >= 0) self.impl.align_pow = params.align_pow;
-        if (params.offset_width > 0) self.impl.offset_width = params.offset_width;
-        const st = self.impl.rebuildImpl(io, skip_broken_records);
-        if (!st.isOk()) return st;
-        if (sync_hard) return self.synchronize(io, true);
-        return st;
+        return self.impl.rebuildImpl(io, params, skip_broken_records, sync_hard);
     }
 
     pub const Entry = struct {
@@ -2899,8 +3763,11 @@ pub const HashDBM = struct {
             const dbt = try std.fmt.allocPrint(allocator, "{d}", .{self.impl.db_type});
             defer allocator.free(dbt);
             try add(&list, allocator, "db_type", dbt);
-            const shift: u6 = @intCast(@as(i32, self.impl.offset_width) * 8 + @as(i32, self.impl.align_pow));
-            const max_fsz: i64 = @as(i64, 1) << shift;
+            const shift_bits: i32 = self.impl.offset_width * 8 + self.impl.align_pow;
+            const max_fsz: i64 = if (shift_bits >= 63)
+                std.math.maxInt(i64)
+            else
+                @as(i64, 1) << @intCast(shift_bits);
             const mfs = try std.fmt.allocPrint(allocator, "{d}", .{max_fsz});
             defer allocator.free(mfs);
             try add(&list, allocator, "max_file_size", mfs);
@@ -2914,8 +3781,23 @@ pub const HashDBM = struct {
             else
                 "unknown";
             try add(&list, allocator, "update_mode", update_mode);
-            try add(&list, allocator, "record_crc_mode", "none");
-            try add(&list, allocator, "record_comp_mode", "none");
+            const crc_mode = switch (self.impl.static_flags & STATIC_FLAG_RECORD_CRC_32) {
+                STATIC_FLAG_RECORD_CRC_8 => "crc-8",
+                STATIC_FLAG_RECORD_CRC_16 => "crc-16",
+                STATIC_FLAG_RECORD_CRC_32 => "crc-32",
+                else => "none",
+            };
+            try add(&list, allocator, "record_crc_mode", crc_mode);
+            const comp_mode = switch (self.impl.static_flags & STATIC_FLAG_RECORD_COMP_EXTRA) {
+                STATIC_FLAG_RECORD_COMP_ZLIB => "zlib",
+                STATIC_FLAG_RECORD_COMP_ZSTD => "zstd",
+                STATIC_FLAG_RECORD_COMP_LZ4 => "lz4",
+                STATIC_FLAG_RECORD_COMP_LZMA => "lzma",
+                STATIC_FLAG_RECORD_COMP_RC4 => "rc4",
+                STATIC_FLAG_RECORD_COMP_AES => "aes",
+                else => "none",
+            };
+            try add(&list, allocator, "record_comp_mode", comp_mode);
         }
         return list;
     }
@@ -2948,14 +3830,7 @@ pub const HashDBM = struct {
     /// 0=none, 1=crc8, 2=crc16, 4=crc32.
     /// Matches C++ HashDBM::GetCRCWidthFromStaticFlags().
     pub fn getCRCWidthFromStaticFlags(static_flags: i32) i32 {
-        const sf: u8 = @intCast(static_flags & 0xFF);
-        const crc_mask: u8 = 0x38; // bits 3-5 encode CRC type
-        return switch (sf & crc_mask) {
-            0x08 => 1,
-            0x18 => 2,
-            0x38 => 4,
-            else => 0,
-        };
+        return crcWidthFromStaticFlags(@intCast(static_flags & 0xFF));
     }
 
     /// Reads the 128-byte metadata header from a file.
@@ -3028,10 +3903,15 @@ pub const HashDBM = struct {
         const ap: i32 = buf[14];
         const nb = std.mem.readInt(i64, buf[16..24], .big);
         const fsz = std.mem.readInt(i64, buf[40..48], .big);
+        if (ow < MIN_OFFSET_WIDTH or ow > MAX_OFFSET_WIDTH) return Status.initMsg(.BROKEN_DATA_ERROR, "invalid offset width");
+        if (ap < 0 or ap > MAX_ALIGN_POW) return Status.initMsg(.BROKEN_DATA_ERROR, "invalid alignment power");
+        if (nb < 1 or nb > MAX_NUM_BUCKETS) return Status.initMsg(.BROKEN_DATA_ERROR, "invalid number of buckets");
+        const rb = recordBaseOffset(nb, ow, ap);
+        if (rb > file_sz) return Status.initMsg(.BROKEN_DATA_ERROR, "file smaller than record_base");
         static_flags_out.* = sf;
         offset_width_out.* = ow;
         align_pow_out.* = ap;
-        record_base_out.* = recordBaseOffset(nb, ow, ap);
+        record_base_out.* = rb;
         const cm_front = buf[9];
         const cm_back = buf[127];
         last_sync_size_out.* = if (cm_front == cm_back) fsz else 0;
@@ -3054,6 +3934,8 @@ pub const HashDBM = struct {
     ) Status {
         if (!self.impl.open or !self.impl.writable)
             return Status.initMsg(.PRECONDITION_ERROR, "not open or not writable");
+        if (!self.impl.healthy)
+            return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
 
         var src_rb: i64 = 0;
         var src_sf: i32 = 0;
@@ -3072,6 +3954,13 @@ pub const HashDBM = struct {
             else file_sz;
         if (eff_end > file_sz) eff_end = file_sz;
 
+        const src_sf_u8: u8 = @intCast(src_sf & 0xFF);
+        if (!isCompSupportedFromStaticFlags(src_sf_u8)) {
+            return Status.initMsg(.NOT_IMPLEMENTED_ERROR, "unsupported compression");
+        }
+        const src_cw = crcWidthFromStaticFlags(src_sf_u8);
+        const src_is_zlib = (src_sf_u8 & STATIC_FLAG_RECORD_COMP_EXTRA) == STATIC_FLAG_RECORD_COMP_ZLIB;
+
         const align_size: i64 = @as(i64, 1) << @intCast(@as(u6, @intCast(@max(0, src_ap))));
         var offset: i64 = eff_rb;
 
@@ -3088,12 +3977,12 @@ pub const HashDBM = struct {
             const magic = hdr_buf[0];
             const op = magic & 0xC0;
 
-            const hdr = readRecordHeaderAllowLegacyVoid(hdr_buf[0..read_n], src_ow) orelse {
+            const hdr = readRecordHeaderAllowLegacyVoidWithCRC(hdr_buf[0..read_n], src_ow, src_cw) orelse {
                 if (skip_broken_records) { offset += align_size; continue; }
                 return Status.initMsg(.BROKEN_DATA_ERROR, "bad record header in import");
             };
 
-            const whole_size: i64 = std.math.cast(i64, resolveRecordWholeSize(file, io, offset, eff_end, src_ow, src_ap, hdr)) orelse {
+            const whole_size: i64 = std.math.cast(i64, resolveRecordWholeSizeWithCRC(file, io, offset, eff_end, src_ow, src_ap, src_cw, hdr)) orelse {
                 if (skip_broken_records) { offset += align_size; continue; }
                 return Status.initMsg(.BROKEN_DATA_ERROR, "record size overflow in import");
             };
@@ -3113,24 +4002,45 @@ pub const HashDBM = struct {
                     return st_kv;
                 }
                 const key = kv_buf[0..hdr.key_size];
-                const value = kv_buf[hdr.key_size..kv_size];
+                const raw_value = kv_buf[hdr.key_size..kv_size];
+                const chk_ok = ((hdr.magic & 0x3F) == computeMagicChecksum(key, raw_value)) and
+                    (src_cw == 0 or hdr.crc_value == computeRecordCRC(src_cw, key, raw_value));
+                if (!chk_ok) {
+                    if (skip_broken_records) { offset += whole_size; continue; }
+                    return Status.initMsg(.BROKEN_DATA_ERROR, "inconsistent record checksum in import");
+                }
+                var decomp_buf: ?[]u8 = null;
+                defer if (decomp_buf) |b| self.allocator.free(b);
+                const value: []const u8 = if (src_is_zlib) blk: {
+                    decomp_buf = decompressZlibRaw(self.allocator, raw_value) catch {
+                        if (skip_broken_records) { offset += whole_size; continue; }
+                        return Status.initMsg(.BROKEN_DATA_ERROR, "decompression failed in import");
+                    };
+                    break :blk decomp_buf.?;
+                } else raw_value;
                 const st_set = self.set(io, key, value, true, null);
                 if (!st_set.isOk()) {
                     if (skip_broken_records) { offset += whole_size; continue; }
                     return st_set;
                 }
             } else if (op == RECORD_MAGIC_REMOVE) {
+                const key_buf = self.allocator.alloc(u8, hdr.key_size) catch return Status.init(.SYSTEM_ERROR);
+                defer self.allocator.free(key_buf);
                 if (hdr.key_size > 0) {
-                    const key_buf = self.allocator.alloc(u8, hdr.key_size) catch return Status.init(.SYSTEM_ERROR);
-                    defer self.allocator.free(key_buf);
                     const key_off = offset + @as(i64, @intCast(hdr.header_size));
                     const st_k = file.read(io, key_off, key_buf);
                     if (!st_k.isOk()) {
                         if (skip_broken_records) { offset += whole_size; continue; }
                         return st_k;
                     }
-                    _ = self.remove(io, key_buf);
                 }
+                const chk_ok = ((hdr.magic & 0x3F) == computeMagicChecksum(key_buf, "")) and
+                    (src_cw == 0 or hdr.crc_value == computeRecordCRC(src_cw, key_buf, ""));
+                if (!chk_ok) {
+                    if (skip_broken_records) { offset += whole_size; continue; }
+                    return Status.initMsg(.BROKEN_DATA_ERROR, "inconsistent remove checksum in import");
+                }
+                _ = self.remove(io, key_buf);
             }
             // VOID records: skip
 
@@ -3174,6 +4084,8 @@ pub const HashDBM = struct {
     ) Status {
         if (!self.impl.open or !self.impl.writable)
             return Status.initMsg(.PRECONDITION_ERROR, "not open or not writable");
+        if (!self.impl.healthy)
+            return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
 
         var src_rb: i64 = 0;
         var src_sf: i32 = 0;
@@ -3191,6 +4103,13 @@ pub const HashDBM = struct {
             else if (end_offset == 0) (if (last_sync > eff_rb) last_sync else file_sz)
             else file_sz;
         if (eff_end > file_sz) eff_end = file_sz;
+
+        const src_sf_u8: u8 = @intCast(src_sf & 0xFF);
+        if (!isCompSupportedFromStaticFlags(src_sf_u8)) {
+            return Status.initMsg(.NOT_IMPLEMENTED_ERROR, "unsupported compression");
+        }
+        const src_cw = crcWidthFromStaticFlags(src_sf_u8);
+        const src_is_zlib = (src_sf_u8 & STATIC_FLAG_RECORD_COMP_EXTRA) == STATIC_FLAG_RECORD_COMP_ZLIB;
 
         const align_size: i64 = @as(i64, 1) << @intCast(@as(u6, @intCast(@max(0, src_ap))));
 
@@ -3210,11 +4129,11 @@ pub const HashDBM = struct {
                     return st_r;
                 }
                 const magic = hdr_buf[0];
-                const hdr = readRecordHeaderAllowLegacyVoid(hdr_buf[0..read_n], src_ow) orelse {
+                const hdr = readRecordHeaderAllowLegacyVoidWithCRC(hdr_buf[0..read_n], src_ow, src_cw) orelse {
                     if (skip_broken_records) { offset += align_size; continue; }
                     return Status.initMsg(.BROKEN_DATA_ERROR, "bad record header");
                 };
-                const whole_size: i64 = std.math.cast(i64, resolveRecordWholeSize(file, io, offset, eff_end, src_ow, src_ap, hdr)) orelse {
+                const whole_size: i64 = std.math.cast(i64, resolveRecordWholeSizeWithCRC(file, io, offset, eff_end, src_ow, src_ap, src_cw, hdr)) orelse {
                     if (skip_broken_records) { offset += align_size; continue; }
                     return Status.initMsg(.BROKEN_DATA_ERROR, "record size overflow");
                 };
@@ -3249,12 +4168,16 @@ pub const HashDBM = struct {
             var hdr_buf: [64]u8 = undefined;
             const avail: i64 = eff_end - offset;
             const read_n: usize = @intCast(@min(64, avail));
-            _ = file.read(io, offset, hdr_buf[0..read_n]);
+            const st_r2 = file.read(io, offset, hdr_buf[0..read_n]);
+            if (!st_r2.isOk()) {
+                if (skip_broken_records) continue;
+                return st_r2;
+            }
 
             const magic = hdr_buf[0];
             const op = magic & 0xC0;
 
-            const hdr = readRecordHeader(hdr_buf[0..read_n], src_ow) orelse continue;
+            const hdr = readRecordHeaderWithCRC(hdr_buf[0..read_n], src_ow, src_cw) orelse continue;
 
             // Read the key.
             const key_buf = self.allocator.alloc(u8, hdr.key_size) catch return Status.init(.SYSTEM_ERROR);
@@ -3284,9 +4207,24 @@ pub const HashDBM = struct {
                         return st_v;
                     }
                 }
+                const chk_ok = ((hdr.magic & 0x3F) == computeMagicChecksum(key, val_buf)) and
+                    (src_cw == 0 or hdr.crc_value == computeRecordCRC(src_cw, key, val_buf));
+                if (!chk_ok) {
+                    if (skip_broken_records) continue;
+                    return Status.initMsg(.BROKEN_DATA_ERROR, "inconsistent record checksum in import");
+                }
+                var decomp_buf: ?[]u8 = null;
+                defer if (decomp_buf) |b| self.allocator.free(b);
+                const final_val: []const u8 = if (src_is_zlib) blk: {
+                    decomp_buf = decompressZlibRaw(self.allocator, val_buf) catch {
+                        if (skip_broken_records) continue;
+                        return Status.initMsg(.BROKEN_DATA_ERROR, "decompression failed in import");
+                    };
+                    break :blk decomp_buf.?;
+                } else val_buf;
 
                 // overwrite=false so later (already imported) records win over earlier ones.
-                const st_set = self.set(io, key, val_buf, false, null);
+                const st_set = self.set(io, key, final_val, false, null);
                 if (!st_set.isOk() and st_set.code != .DUPLICATION_ERROR) {
                     if (skip_broken_records) continue;
                     return st_set;
@@ -3298,6 +4236,12 @@ pub const HashDBM = struct {
                     return Status.init(.SYSTEM_ERROR);
                 };
             } else if (op == RECORD_MAGIC_REMOVE) {
+                const rem_chk_ok = ((hdr.magic & 0x3F) == computeMagicChecksum(key, "")) and
+                    (src_cw == 0 or hdr.crc_value == computeRecordCRC(src_cw, key, ""));
+                if (!rem_chk_ok) {
+                    if (skip_broken_records) continue;
+                    return Status.initMsg(.BROKEN_DATA_ERROR, "inconsistent remove checksum in import");
+                }
                 // REMOVE record — if no later SET imported this key, mark dead so earlier ADDs are skipped.
                 if (!dead_set.contains(key)) {
                     const key_copy = self.allocator.dupe(u8, key) catch return Status.init(.SYSTEM_ERROR);
@@ -3360,7 +4304,8 @@ pub const HashDBM = struct {
         var src_ow: i32 = DEFAULT_OFFSET_WIDTH;
         var src_ap: i32 = DEFAULT_ALIGN_POW;
         var last_sync: i64 = 0;
-        _ = HashDBM.findRecordBase(io, old_file, &src_rb, &src_sf_flags, &src_ow, &src_ap, &last_sync);
+        const st_rb = HashDBM.findRecordBase(io, old_file, &src_rb, &src_sf_flags, &src_ow, &src_ap, &last_sync);
+        if (!st_rb.isOk()) return st_rb;
 
         // Read full metadata for num_buckets, db_type, opaque, etc.
         var cm: i32 = 0;
@@ -3374,8 +4319,13 @@ pub const HashDBM = struct {
         var ts: i64 = 0;
         var db_type: i32 = 0;
         var opaque_buf: [OPAQUE_METADATA_SIZE]u8 = @splat(0);
-        _ = HashDBM.readMetadata(io, old_file, &cm, &pmaj, &pmin, &src_sf_flags, &src_ow, &src_ap,
-            &cf, &nb, &nr, &eds, &fsz, &ts, &db_type, &opaque_buf);
+        if (HashDBM.readMetadata(io, old_file, &cm, &pmaj, &pmin, &src_sf_flags, &src_ow, &src_ap,
+            &cf, &nb, &nr, &eds, &fsz, &ts, &db_type, &opaque_buf).isOk())
+        {
+            if (src_ow < MIN_OFFSET_WIDTH or src_ow > MAX_OFFSET_WIDTH) src_ow = DEFAULT_OFFSET_WIDTH;
+            if (src_ap < 0 or src_ap > MAX_ALIGN_POW) src_ap = DEFAULT_ALIGN_POW;
+            if (nb < 1 or nb > MAX_NUM_BUCKETS) nb = DEFAULT_NUM_BUCKETS;
+        }
 
         const file_sz = old_file.getSizeSimple();
         const eff_end: i64 = if (end_offset < 0) file_sz
@@ -3388,6 +4338,22 @@ pub const HashDBM = struct {
         } else if (src_sf_flags & @as(i32, STATIC_FLAG_UPDATE_APPENDING) != 0) {
             update_mode = .appending;
         }
+        const sf_u8: u8 = @intCast(src_sf_flags & 0xFF);
+        const record_crc_mode: RecordCRCMode = switch (sf_u8 & STATIC_FLAG_RECORD_CRC_32) {
+            STATIC_FLAG_RECORD_CRC_8 => .crc_8,
+            STATIC_FLAG_RECORD_CRC_16 => .crc_16,
+            STATIC_FLAG_RECORD_CRC_32 => .crc_32,
+            else => .none,
+        };
+        const record_comp_mode: RecordCompressionMode = switch (sf_u8 & STATIC_FLAG_RECORD_COMP_EXTRA) {
+            STATIC_FLAG_RECORD_COMP_ZLIB => .zlib,
+            STATIC_FLAG_RECORD_COMP_ZSTD => .zstd,
+            STATIC_FLAG_RECORD_COMP_LZ4 => .lz4,
+            STATIC_FLAG_RECORD_COMP_LZMA => .lzma,
+            STATIC_FLAG_RECORD_COMP_RC4 => .rc4,
+            STATIC_FLAG_RECORD_COMP_AES => .aes,
+            else => .none,
+        };
 
         // Create new database.
         const new_sf = file_mod.StdFile.create(allocator) catch return Status.init(.SYSTEM_ERROR);
@@ -3402,6 +4368,8 @@ pub const HashDBM = struct {
                 .offset_width = src_ow,
                 .align_pow = src_ap,
                 .update_mode = update_mode,
+                .record_crc_mode = record_crc_mode,
+                .record_comp_mode = record_comp_mode,
             };
             const st = new_db.openAdvanced(io, new_path, true, .{ .truncate = true }, params);
             if (!st.isOk()) return st;
@@ -5116,7 +6084,7 @@ test "HashDBM repairs legacy v0.1.0 bare 0xC0 void records via rebuild and impor
 
     // Strict validateRecords must reject the un-repaired bare 0xC0 file.
     try std.testing.expect(db.open(io, src_path, true, .{}).isOk());
-    try std.testing.expect(!db.validateRecords(io, 0, 0).isOk());
+    try std.testing.expect(!db.validateRecords(io, -1, -1).isOk());
 
     // importFromFileForward must accept bare 0xC0 legacy void and recover all live keys.
     const imp_file = try file_mod.StdFile.create(alloc);
@@ -5124,8 +6092,7 @@ test "HashDBM repairs legacy v0.1.0 bare 0xC0 void records via rebuild and impor
     defer imp_db.deinit(io);
     try std.testing.expect(imp_db.openAdvanced(io, dst_path, true, .{ .truncate = true }, .{ .align_pow = 4, .num_buckets = 128 }).isOk());
     try std.testing.expect(imp_db.importFromFileForward(io, src_path, false, -1, -1).isOk());
-    // validateRecords checks much less than upstream's (#25); check directly.
-    try std.testing.expect(imp_db.validateRecords(io, 0, 0).isOk());
+    try std.testing.expect(imp_db.validateRecords(io, -1, -1).isOk());
     try std.testing.expectEqual(@as(i64, 2), imp_db.countSimple());
     var got = std.ArrayList(u8).empty;
     defer got.deinit(alloc);
@@ -5140,7 +6107,7 @@ test "HashDBM repairs legacy v0.1.0 bare 0xC0 void records via rebuild and impor
     // Zig rebuild() repairs src_path in-place so validateRecords now passes;
     // the records are checked directly too (#25).
     try std.testing.expect(db.rebuild(io).isOk());
-    try std.testing.expect(db.validateRecords(io, 0, 0).isOk());
+    try std.testing.expect(db.validateRecords(io, -1, -1).isOk());
     try std.testing.expectEqual(@as(i64, 2), db.countSimple());
     got.clearRetainingCapacity();
     try std.testing.expect(db.get(io, "keep1", &got).isOk());
@@ -5201,10 +6168,9 @@ test "HashDBM scanners advance past 0xDD void slots by whole_size, not align_siz
     try std.testing.expectEqual(@as(u8, 0xDD), magic_buf[0]);
 
     // Reopen and verify the scanners advance past the 0xDD void by whole_size:
-    // validateRecords (weaker than upstream's, #25) and the read-only file
-    // scan, which must see exactly the survivor.
+    // validateRecords and the read-only file scan must see exactly the survivor.
     try std.testing.expect(db.open(io, src_path, false, .{}).isOk());
-    try std.testing.expect(db.validateRecords(io, 0, 0).isOk());
+    try std.testing.expect(db.validateRecords(io, -1, -1).isOk());
     {
         var seq = SeqCollector{};
         defer seq.deinit();
@@ -5230,7 +6196,7 @@ test "HashDBM scanners advance past 0xDD void slots by whole_size, not align_siz
 
     // In-place rebuild over the 0xDD void must also succeed.
     try std.testing.expect(db.rebuild(io).isOk());
-    try std.testing.expect(db.validateRecords(io, 0, 0).isOk());
+    try std.testing.expect(db.validateRecords(io, -1, -1).isOk());
     try std.testing.expectEqual(@as(i64, 1), db.countSimple());
     got.clearRetainingCapacity();
     try std.testing.expect(db.get(io, "survivor", &got).isOk());
@@ -5325,4 +6291,442 @@ test "HashDBM.Cursor: moves and reads take the database lock shared" {
     const none: [5]usize = @splat(0);
     try std.testing.expectEqualSlices(usize, &none, &unlocked);
     try std.testing.expectEqualSlices(usize, &none, &exclusive);
+}
+
+test "HashDBM: appending mode write, get after remove, and rebuild (#28, #35)" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf)];
+    var full_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const full_path = try std.fmt.bufPrint(&full_buf, "{s}/append.tkh", .{dir_path});
+
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try HashDBM.init(sf.asFile(), 16, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.openAdvanced(io, full_path, true, .{ .truncate = true }, .{
+        .num_buckets = 16,
+        .update_mode = .appending,
+    }).isOk());
+
+    var i: usize = 0;
+    while (i < 10) : (i += 1) {
+        var kb: [16]u8 = undefined;
+        var vb: [16]u8 = undefined;
+        try std.testing.expect(db.set(io, try std.fmt.bufPrint(&kb, "key{d}", .{i}), try std.fmt.bufPrint(&vb, "val{d}", .{i}), true, null).isOk());
+    }
+    try std.testing.expect(db.set(io, "key0", "VAL0-updated", true, null).isOk());
+    i = 1;
+    while (i < 10) : (i += 2) {
+        var kb: [16]u8 = undefined;
+        try std.testing.expect(db.remove(io, try std.fmt.bufPrint(&kb, "key{d}", .{i})).isOk());
+    }
+    // Upstream appending mode produces 4360 bytes (4280 in-place + 5 * 16B REMOVE records).
+    try std.testing.expectEqual(@as(i64, 4360), db.getFileSizeSimple());
+    try std.testing.expectEqual(@as(i64, 5), db.countSimple());
+    try std.testing.expect(db.validateRecords(io, -1, -1).isOk());
+
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "key1", &val).code);
+    try std.testing.expect(db.get(io, "key0", &val).isOk());
+    try std.testing.expectEqualStrings("VAL0-updated", val.items);
+
+    // Rebuild must drop removed and superseded records, keeping only the 5 live ones.
+    try std.testing.expect(db.rebuild(io).isOk());
+    try std.testing.expectEqual(@as(i64, 5), db.countSimple());
+    try std.testing.expectEqual(@as(i64, 11), db.countBuckets());
+    try std.testing.expect(db.validateRecords(io, -1, -1).isOk());
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "key1", &val).code);
+    val.clearRetainingCapacity();
+    try std.testing.expect(db.get(io, "key0", &val).isOk());
+    try std.testing.expectEqualStrings("VAL0-updated", val.items);
+    try std.testing.expect(db.close(io).isOk());
+}
+
+test "HashDBM: rebuildAdvanced bucket resize, prime rounding, and O(records) reads (#17, #36)" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf)];
+    var full_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const full_path = try std.fmt.bufPrint(&full_buf, "{s}/resize.tkh", .{dir_path});
+
+    // Prime rounding: 1024 -> 1031.
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try HashDBM.init(sf.asFile(), 16, alloc);
+        defer db.deinit(io);
+        try std.testing.expect(db.openAdvanced(io, full_path, true, .{ .truncate = true }, .{ .num_buckets = 16 }).isOk());
+        try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+        try std.testing.expect(db.set(io, "k2", "v2", true, null).isOk());
+        try std.testing.expect(db.set(io, "k3", "v3", true, null).isOk());
+
+        // Resize 16 -> 64 -> 4096 (rounds to 4099) -> 1024 (rounds to 1031).
+        for ([_][2]i64{ .{ 64, 64 }, .{ 4096, 4099 }, .{ 1024, 1031 } }) |pair| {
+            try std.testing.expect(db.rebuildAdvanced(io, .{ .num_buckets = pair[0] }, false, false).isOk());
+            try std.testing.expectEqual(pair[1], db.countBuckets());
+            try std.testing.expect(db.validateRecords(io, -1, -1).isOk());
+            var val: std.ArrayList(u8) = .empty;
+            defer val.deinit(alloc);
+            for ([_][2][]const u8{ .{ "k1", "v1" }, .{ "k2", "v2" }, .{ "k3", "v3" } }) |kv| {
+                val.clearRetainingCapacity();
+                try std.testing.expect(db.get(io, kv[0], &val).isOk());
+                try std.testing.expectEqualStrings(kv[1], val.items);
+            }
+        }
+        try std.testing.expect(db.close(io).isOk());
+    }
+    // Reopen and verify all records persisted after bucket resizes.
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try HashDBM.init(sf.asFile(), 16, alloc);
+        defer db.deinit(io);
+        try std.testing.expect(db.open(io, full_path, false, .{}).isOk());
+        try std.testing.expectEqual(@as(i64, 1031), db.countBuckets());
+        try std.testing.expect(db.validateRecords(io, -1, -1).isOk());
+        var val: std.ArrayList(u8) = .empty;
+        defer val.deinit(alloc);
+        try std.testing.expect(db.get(io, "k2", &val).isOk());
+        try std.testing.expectEqualStrings("v2", val.items);
+        try std.testing.expect(db.close(io).isOk());
+    }
+
+    // #17: rebuilding a default-bucket (1,048,583) store with 3 records must not scan all buckets.
+    const ReadCounter = struct {
+        inner: file_mod.File,
+        reads: usize = 0,
+        fn cast(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn open(ctx: *anyopaque, io2: std.Io, p: []const u8, w: bool, o: file_mod.OpenOptions) Status {
+            return cast(ctx).inner.open(io2, p, w, o);
+        }
+        fn close(ctx: *anyopaque, io2: std.Io) Status {
+            return cast(ctx).inner.close(io2);
+        }
+        fn read(ctx: *anyopaque, io2: std.Io, off: i64, buf: []u8) Status {
+            cast(ctx).reads += 1;
+            return cast(ctx).inner.read(io2, off, buf);
+        }
+        fn write(ctx: *anyopaque, io2: std.Io, off: i64, buf: []const u8) Status {
+            return cast(ctx).inner.write(io2, off, buf);
+        }
+        fn append(ctx: *anyopaque, io2: std.Io, buf: []const u8, off: ?*i64) Status {
+            return cast(ctx).inner.append(io2, buf, off);
+        }
+        fn truncate(ctx: *anyopaque, io2: std.Io, sz: i64) Status {
+            return cast(ctx).inner.truncate(io2, sz);
+        }
+        fn synchronize(ctx: *anyopaque, io2: std.Io, hard: bool) Status {
+            return cast(ctx).inner.synchronize(io2, hard);
+        }
+        fn getSize(ctx: *anyopaque, out: *i64) Status {
+            return cast(ctx).inner.getSize(out);
+        }
+        fn makeFile(ctx: *anyopaque, a: std.mem.Allocator) std.mem.Allocator.Error!*file_mod.File {
+            return cast(ctx).inner.makeFile(a);
+        }
+        fn deinit(ctx: *anyopaque, a: std.mem.Allocator) void {
+            const self = cast(ctx);
+            self.inner.deinit(a);
+            a.destroy(self);
+        }
+        const vtable = file_mod.File.VTable{
+            .open = open,
+            .close = close,
+            .read = read,
+            .write = write,
+            .append = append,
+            .truncate = truncate,
+            .synchronize = synchronize,
+            .getSize = getSize,
+            .makeFile = makeFile,
+            .deinit = deinit,
+        };
+    };
+    const big_path = try std.fmt.bufPrint(&full_buf, "{s}/default-buckets.tkh", .{dir_path});
+    const rc = try alloc.create(ReadCounter);
+    const inner_sf = try file_mod.StdFile.create(alloc);
+    rc.* = .{ .inner = inner_sf.asFile() };
+    var big_db = try HashDBM.init(file_mod.File{ .ctx = rc, .vtable = &ReadCounter.vtable }, 0, alloc);
+    defer big_db.deinit(io);
+    try std.testing.expect(big_db.open(io, big_path, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(big_db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(big_db.set(io, "b", "2", true, null).isOk());
+    try std.testing.expect(big_db.set(io, "c", "3", true, null).isOk());
+    rc.reads = 0;
+    try std.testing.expect(big_db.rebuild(io).isOk());
+    try std.testing.expect(rc.reads < 32);
+    try std.testing.expectEqual(@as(i64, 3), big_db.countSimple());
+    try std.testing.expect(big_db.close(io).isOk());
+}
+
+test "HashDBM: CRC-8/16/32, Zlib, unsupported compression rejection, and strict validateRecords (#25, #26)" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf)];
+    var full_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+
+    // Unsupported compressors must return NOT_IMPLEMENTED_ERROR.
+    for ([_]HashDBM.RecordCompressionMode{ .zstd, .lz4, .lzma, .rc4, .aes }) |cm| {
+        const p = try std.fmt.bufPrint(&full_buf, "{s}/unsup-{s}.tkh", .{ dir_path, @tagName(cm) });
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try HashDBM.init(sf.asFile(), 16, alloc);
+        defer db.deinit(io);
+        try std.testing.expectEqual(
+            Code.NOT_IMPLEMENTED_ERROR,
+            db.openAdvanced(io, p, true, .{ .truncate = true }, .{ .num_buckets = 16, .record_comp_mode = cm }).code,
+        );
+    }
+
+    // CRC-32 + Zlib round-trip, validation, and corruption detection.
+    const crc_path = try std.fmt.bufPrint(&full_buf, "{s}/crc-zlib.tkh", .{dir_path});
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try HashDBM.init(sf.asFile(), 16, alloc);
+        defer db.deinit(io);
+        try std.testing.expect(db.openAdvanced(io, crc_path, true, .{ .truncate = true }, .{
+            .num_buckets = 16,
+            .record_crc_mode = .crc_32,
+            .record_comp_mode = .zlib,
+        }).isOk());
+        try std.testing.expect(db.set(io, "alpha", "repeated repeated repeated payload", true, null).isOk());
+        try std.testing.expect(db.set(io, "beta", "short", true, null).isOk());
+        try std.testing.expect(db.validateRecords(io, -1, -1).isOk());
+        // (0, 0) validates empty range [file_size, file_size) per upstream.
+        try std.testing.expect(db.validateRecords(io, 0, 0).isOk());
+        var val: std.ArrayList(u8) = .empty;
+        defer val.deinit(alloc);
+        try std.testing.expect(db.get(io, "alpha", &val).isOk());
+        try std.testing.expectEqualStrings("repeated repeated repeated payload", val.items);
+        try std.testing.expect(db.close(io).isOk());
+    }
+
+    // Corrupt one byte of record payload; validateRecords(-1, -1) must catch it.
+    {
+        const rf = try file_mod.StdFile.create(alloc);
+        var f = rf.asFile();
+        defer f.deinit(alloc);
+        try std.testing.expect(f.open(io, crc_path, true, .{}).isOk());
+        var b: [1]u8 = undefined;
+        try std.testing.expect(f.read(io, 4096 + 14, &b).isOk());
+        b[0] ^= 0xFF;
+        try std.testing.expect(f.write(io, 4096 + 14, &b).isOk());
+        try std.testing.expect(f.close(io).isOk());
+    }
+    {
+        const sf = try file_mod.StdFile.create(alloc);
+        var db = try HashDBM.init(sf.asFile(), 16, alloc);
+        defer db.deinit(io);
+        try std.testing.expect(db.open(io, crc_path, false, .{}).isOk());
+        try std.testing.expectEqual(Code.BROKEN_DATA_ERROR, db.validateRecords(io, -1, -1).code);
+        try std.testing.expect(db.close(io).isOk());
+    }
+
+    // #25: validateRecords(-1, -1) must also catch (b) unlinked record and (c) tampered num_records.
+    {
+        const val_path = try std.fmt.bufPrint(&full_buf, "{s}/val-checks.tkh", .{dir_path});
+        {
+            const sf = try file_mod.StdFile.create(alloc);
+            var db = try HashDBM.init(sf.asFile(), 16, alloc);
+            defer db.deinit(io);
+            try std.testing.expect(db.openAdvanced(io, val_path, true, .{ .truncate = true }, .{ .num_buckets = 16 }).isOk());
+            try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+            try std.testing.expect(db.set(io, "k2", "v2", true, null).isOk());
+            try std.testing.expect(db.close(io).isOk());
+        }
+        // (b) Unlink k1 by zeroing its bucket slot.
+        const bidx = hash_util.primaryHash("k1", 16);
+        const b_off = bucketFileOffset(@intCast(bidx), 4);
+        var saved_bucket: [4]u8 = undefined;
+        {
+            const rf = try file_mod.StdFile.create(alloc);
+            var f = rf.asFile();
+            defer f.deinit(alloc);
+            try std.testing.expect(f.open(io, val_path, true, .{}).isOk());
+            try std.testing.expect(f.read(io, b_off, &saved_bucket).isOk());
+            try std.testing.expect(f.write(io, b_off, &[_]u8{ 0, 0, 0, 0 }).isOk());
+            try std.testing.expect(f.close(io).isOk());
+        }
+        {
+            const sf = try file_mod.StdFile.create(alloc);
+            var db = try HashDBM.init(sf.asFile(), 16, alloc);
+            defer db.deinit(io);
+            try std.testing.expect(db.open(io, val_path, false, .{}).isOk());
+            try std.testing.expect(!db.validateRecords(io, -1, -1).isOk());
+            try std.testing.expect(db.close(io).isOk());
+        }
+        // Restore bucket, then (c) tamper num_records at header offset 24 (2 -> 99).
+        {
+            const rf = try file_mod.StdFile.create(alloc);
+            var f = rf.asFile();
+            defer f.deinit(alloc);
+            try std.testing.expect(f.open(io, val_path, true, .{}).isOk());
+            try std.testing.expect(f.write(io, b_off, &saved_bucket).isOk());
+            var nr_buf: [8]u8 = undefined;
+            std.mem.writeInt(i64, &nr_buf, 99, .big);
+            try std.testing.expect(f.write(io, 24, &nr_buf).isOk());
+            try std.testing.expect(f.close(io).isOk());
+        }
+        {
+            const sf = try file_mod.StdFile.create(alloc);
+            var db = try HashDBM.init(sf.asFile(), 16, alloc);
+            defer db.deinit(io);
+            try std.testing.expect(db.open(io, val_path, false, .{}).isOk());
+            try std.testing.expectEqual(Code.BROKEN_DATA_ERROR, db.validateRecords(io, -1, -1).code);
+            try std.testing.expect(db.close(io).isOk());
+        }
+        // #26: on-disk header with unsupported compression flag (ZSTD) must return NOT_IMPLEMENTED_ERROR.
+        {
+            const rf = try file_mod.StdFile.create(alloc);
+            var f = rf.asFile();
+            defer f.deinit(alloc);
+            try std.testing.expect(f.open(io, val_path, true, .{}).isOk());
+            try std.testing.expect(f.write(io, 12, &[_]u8{STATIC_FLAG_UPDATE_IN_PLACE | STATIC_FLAG_RECORD_COMP_ZSTD}).isOk());
+            try std.testing.expect(f.close(io).isOk());
+        }
+        {
+            const sf = try file_mod.StdFile.create(alloc);
+            var db = try HashDBM.init(sf.asFile(), 16, alloc);
+            defer db.deinit(io);
+            try std.testing.expectEqual(Code.NOT_IMPLEMENTED_ERROR, db.open(io, val_path, false, .{}).code);
+        }
+    }
+
+    // #29: unclosed file with trailing garbage — read-only reports unhealthy/not auto-restored,
+    // writable open actually auto-restores and recovers all live records.
+    {
+        const unc_path = try std.fmt.bufPrint(&full_buf, "{s}/unclosed-tail.tkh", .{dir_path});
+        {
+            const sf = try file_mod.StdFile.create(alloc);
+            var db = try HashDBM.init(sf.asFile(), 16, alloc);
+            defer db.deinit(io);
+            try std.testing.expect(db.openAdvanced(io, unc_path, true, .{ .truncate = true }, .{ .num_buckets = 16 }).isOk());
+            try std.testing.expect(db.set(io, "alive1", "one", true, null).isOk());
+            try std.testing.expect(db.set(io, "alive2", "two", true, null).isOk());
+            try std.testing.expect(db.close(io).isOk());
+        }
+        // Clear CLOSURE_FLAG_CLOSE (offset 15) and append trailing garbage bytes.
+        {
+            const rf = try file_mod.StdFile.create(alloc);
+            var f = rf.asFile();
+            defer f.deinit(alloc);
+            try std.testing.expect(f.open(io, unc_path, true, .{}).isOk());
+            try std.testing.expect(f.write(io, 15, &[_]u8{0}).isOk());
+            var off: i64 = 0;
+            try std.testing.expect(f.append(io, &[_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 }, &off).isOk());
+            try std.testing.expect(f.close(io).isOk());
+        }
+        // Read-only open: healthy=false, auto_restored=false.
+        {
+            const sf = try file_mod.StdFile.create(alloc);
+            var db = try HashDBM.init(sf.asFile(), 16, alloc);
+            defer db.deinit(io);
+            try std.testing.expect(db.open(io, unc_path, false, .{}).isOk());
+            try std.testing.expect(!db.isHealthy());
+            try std.testing.expect(!db.isAutoRestored());
+            try std.testing.expect(db.close(io).isOk());
+        }
+        // Writable open: triggers full auto-restore, repairs file, recovers both live records.
+        {
+            const sf = try file_mod.StdFile.create(alloc);
+            var db = try HashDBM.init(sf.asFile(), 16, alloc);
+            defer db.deinit(io);
+            try std.testing.expect(db.open(io, unc_path, true, .{}).isOk());
+            try std.testing.expect(db.isHealthy());
+            try std.testing.expect(db.isAutoRestored());
+            try std.testing.expect(db.validateRecords(io, -1, -1).isOk());
+            try std.testing.expectEqual(@as(i64, 2), db.countSimple());
+            var val: std.ArrayList(u8) = .empty;
+            defer val.deinit(alloc);
+            try std.testing.expect(db.get(io, "alive1", &val).isOk());
+            try std.testing.expectEqualStrings("one", val.items);
+            val.clearRetainingCapacity();
+            try std.testing.expect(db.get(io, "alive2", &val).isOk());
+            try std.testing.expectEqualStrings("two", val.items);
+            try std.testing.expect(db.close(io).isOk());
+        }
+    }
+
+    // Code-review regression checks:
+    // (a) corrupt last record in appending mode must fail validateRecords(-1, -1);
+    // (b) restore_read_only on an unhealthy DB must reject writes with PRECONDITION_ERROR;
+    // (c) invalid on-disk offset_width (> MAX_OFFSET_WIDTH) must be rejected on open.
+    {
+        const ap_path = try std.fmt.bufPrint(&full_buf, "{s}/app-corrupt-last.tkh", .{dir_path});
+        {
+            const sf = try file_mod.StdFile.create(alloc);
+            var db = try HashDBM.init(sf.asFile(), 16, alloc);
+            defer db.deinit(io);
+            try std.testing.expect(db.openAdvanced(io, ap_path, true, .{ .truncate = true }, .{
+                .num_buckets = 16,
+                .update_mode = .appending,
+            }).isOk());
+            try std.testing.expect(db.set(io, "k1", "val1", true, null).isOk());
+            try std.testing.expect(db.close(io).isOk());
+        }
+        // Corrupt last byte of payload in the only (last) record.
+        {
+            const rf = try file_mod.StdFile.create(alloc);
+            var f = rf.asFile();
+            defer f.deinit(alloc);
+            try std.testing.expect(f.open(io, ap_path, true, .{}).isOk());
+            var b: [1]u8 = undefined;
+            try std.testing.expect(f.read(io, 4096 + 10, &b).isOk());
+            b[0] ^= 0xFF;
+            try std.testing.expect(f.write(io, 4096 + 10, &b).isOk());
+            try std.testing.expect(f.close(io).isOk());
+        }
+        {
+            const sf = try file_mod.StdFile.create(alloc);
+            var db = try HashDBM.init(sf.asFile(), 16, alloc);
+            defer db.deinit(io);
+            try std.testing.expect(db.open(io, ap_path, false, .{}).isOk());
+            try std.testing.expectEqual(Code.BROKEN_DATA_ERROR, db.validateRecords(io, -1, -1).code);
+            try std.testing.expect(db.close(io).isOk());
+        }
+        // Clear CLOSURE_FLAG_CLOSE and open with restore_read_only: writes must return PRECONDITION_ERROR.
+        {
+            const rf = try file_mod.StdFile.create(alloc);
+            var f = rf.asFile();
+            defer f.deinit(alloc);
+            try std.testing.expect(f.open(io, ap_path, true, .{}).isOk());
+            try std.testing.expect(f.write(io, 15, &[_]u8{0}).isOk());
+            try std.testing.expect(f.close(io).isOk());
+        }
+        {
+            const sf = try file_mod.StdFile.create(alloc);
+            var db = try HashDBM.init(sf.asFile(), 16, alloc);
+            defer db.deinit(io);
+            try std.testing.expect(db.openAdvanced(io, ap_path, true, .{}, .{
+                .restore_mode = @intFromEnum(HashDBM.RestoreMode.restore_read_only),
+            }).isOk());
+            try std.testing.expect(!db.isHealthy());
+            try std.testing.expectEqual(Code.PRECONDITION_ERROR, db.set(io, "k2", "v2", true, null).code);
+            try std.testing.expect(db.close(io).isOk());
+        }
+        // Corrupt offset_width (offset 13) to 9 (> MAX_OFFSET_WIDTH): open must reject with BROKEN_DATA_ERROR.
+        {
+            const rf = try file_mod.StdFile.create(alloc);
+            var f = rf.asFile();
+            defer f.deinit(alloc);
+            try std.testing.expect(f.open(io, ap_path, true, .{}).isOk());
+            try std.testing.expect(f.write(io, 13, &[_]u8{9}).isOk());
+            try std.testing.expect(f.close(io).isOk());
+        }
+        {
+            const sf = try file_mod.StdFile.create(alloc);
+            var db = try HashDBM.init(sf.asFile(), 16, alloc);
+            defer db.deinit(io);
+            try std.testing.expectEqual(Code.BROKEN_DATA_ERROR, db.open(io, ap_path, false, .{}).code);
+        }
+    }
 }

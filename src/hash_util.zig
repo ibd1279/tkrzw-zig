@@ -422,6 +422,77 @@ pub fn primaryHash(data: []const u8, num_buckets: u64) u64 {
     return hash % num_buckets;
 }
 
+const crc8_table: [256]u8 = blk: {
+    @setEvalBranchQuota(10_000);
+    var t: [256]u8 = undefined;
+    for (0..256) |i| {
+        var c: u8 = @intCast(i);
+        for (0..8) |_| {
+            c = (c << 1) ^ (if ((c & 0x80) != 0) @as(u8, 0x07) else 0);
+        }
+        t[i] = c;
+    }
+    break :blk t;
+};
+
+const crc16_table: [256]u16 = blk: {
+    @setEvalBranchQuota(10_000);
+    var t: [256]u16 = undefined;
+    for (0..256) |i| {
+        var c: u16 = @as(u16, @intCast(i)) << 8;
+        for (0..8) |_| {
+            c = if ((c & 0x8000) != 0) (0x1021 ^ (c << 1)) else (c << 1);
+        }
+        t[i] = c;
+    }
+    break :blk t;
+};
+
+const crc32_table: [256]u32 = blk: {
+    @setEvalBranchQuota(10_000);
+    var t: [256]u32 = undefined;
+    for (0..256) |i| {
+        var c: u32 = @intCast(i);
+        for (0..8) |_| {
+            c = if ((c & 1) != 0) (0xEDB88320 ^ (c >> 1)) else (c >> 1);
+        }
+        t[i] = c;
+    }
+    break :blk t;
+};
+
+/// Continuous CRC-8 matching tkrzw::HashCRC8Continuous (poly 0x07, default seed 0).
+pub fn hashCRC8Continuous(data: []const u8, finish: bool, seed: u32) u32 {
+    _ = finish;
+    var crc: u8 = @intCast(seed & 0xFF);
+    for (data) |b| {
+        crc = crc8_table[crc ^ b];
+    }
+    return crc;
+}
+
+/// Continuous CRC-16 matching tkrzw::HashCRC16Continuous (CCITT poly 0x1021, default seed 0).
+pub fn hashCRC16Continuous(data: []const u8, finish: bool, seed: u32) u32 {
+    var crc: u16 = @intCast(seed & 0xFFFF);
+    _ = finish;
+    for (data) |b| {
+        crc = crc16_table[((crc >> 8) ^ b) & 0xFF] ^ (crc << 8);
+    }
+    return crc;
+}
+
+/// Continuous CRC-32 matching tkrzw::HashCRC32Continuous (IEEE 802.3, default seed 0xFFFFFFFF).
+pub fn hashCRC32Continuous(data: []const u8, finish: bool, seed: u32) u32 {
+    var crc: u32 = seed;
+    for (data) |b| {
+        crc = (crc >> 8) ^ crc32_table[(crc & 0xFF) ^ b];
+    }
+    if (finish) {
+        crc ^= 0xFFFFFFFF;
+    }
+    return crc;
+}
+
 // Expected values in the hashMurmur, hashFNV, primaryHash and secondaryHash
 // tests come from upstream libtkrzw.a (HashMurmur, HashFNV, PrimaryHash,
 // SecondaryHash); oracle program:
