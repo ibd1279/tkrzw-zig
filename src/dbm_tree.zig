@@ -152,21 +152,21 @@ pub const TuningParameters = struct {
     update_mode: HashDBM.UpdateMode = .default,
     record_crc_mode: HashDBM.RecordCRCMode = .default,
     record_comp_mode: HashDBM.RecordCompressionMode = .default,
-    offset_width: i32 = DEFAULT_OFFSET_WIDTH,
-    align_pow: i32 = DEFAULT_ALIGN_POW,
-    num_buckets: i64 = DEFAULT_NUM_BUCKETS,
+    offset_width: i32 = -1,
+    align_pow: i32 = -1,
+    num_buckets: i64 = -1,
     restore_mode: i32 = 0,
     fbp_capacity: i32 = -1,
     min_read_size: i32 = -1,
     cache_buckets: i32 = -1,
     cipher_key: []const u8 = "",
     // --- TreeDBM-specific fields ---
-    /// Maximum serialized byte size of a leaf node's records section.
-    max_page_size: i32 = DEFAULT_MAX_PAGE_SIZE,
-    /// Maximum number of child links in an inner node.
-    max_branches: i32 = DEFAULT_MAX_BRANCHES,
-    /// Maximum total number of pages cached in memory.
-    max_cached_pages: i32 = DEFAULT_MAX_CACHED_PAGES,
+    /// Maximum serialized byte size of a leaf node's records section (-1 = default/unchanged).
+    max_page_size: i32 = -1,
+    /// Maximum number of child links in an inner node (-1 = default/unchanged).
+    max_branches: i32 = -1,
+    /// Maximum total number of pages cached in memory (-1 = default/unchanged).
+    max_cached_pages: i32 = -1,
     /// Page update strategy.
     page_update_mode: PageUpdateMode = .default,
     /// Key comparator function (null = use existing/default lexicographic).
@@ -183,7 +183,9 @@ const TreeRecord = struct {
 
     fn create(key: []const u8, value: []const u8, alloc: Allocator) !*TreeRecord {
         const self = try alloc.create(TreeRecord);
+        errdefer alloc.destroy(self);
         self.key = try alloc.dupe(u8, key);
+        errdefer alloc.free(self.key);
         self.value = try alloc.dupe(u8, value);
         return self;
     }
@@ -195,8 +197,11 @@ const TreeRecord = struct {
     }
 
     fn modifyValue(self: *TreeRecord, new_value: []const u8, alloc: Allocator) !void {
+        // Allocate the replacement BEFORE freeing self.value so OOM or an aliasing
+        // new_value slice never leaves self.value dangling.
+        const duped = try alloc.dupe(u8, new_value);
         alloc.free(self.value);
-        self.value = try alloc.dupe(u8, new_value);
+        self.value = duped;
     }
 
     fn getSerializedSize(self: *const TreeRecord) usize {
@@ -215,6 +220,7 @@ const TreeLink = struct {
 
     fn create(key: []const u8, child: i64, alloc: Allocator) !*TreeLink {
         const self = try alloc.create(TreeLink);
+        errdefer alloc.destroy(self);
         self.key = try alloc.dupe(u8, key);
         self.child = child;
         return self;
@@ -473,14 +479,19 @@ const ReorgQueue = struct {
         try self.map.put(allocator, leaf_id, key_copy);
     }
 
-    /// Removes and returns a queued leaf. The caller owns entry.key.
+    /// Removes and returns the queued leaf with the lowest ID, matching
+    /// upstream AtomicSet<std::pair<int64_t, std::string>> ascending order (#34).
+    /// The caller owns entry.key.
     fn popFirst(self: *ReorgQueue) ?Entry {
         self.lock();
         defer self.unlock();
         var it = self.map.iterator();
-        const entry = it.next() orelse return null;
-        const id = entry.key_ptr.*;
-        return .{ .id = id, .key = self.map.fetchRemove(id).?.value };
+        const first = it.next() orelse return null;
+        var min_id = first.key_ptr.*;
+        while (it.next()) |entry| {
+            if (entry.key_ptr.* < min_id) min_id = entry.key_ptr.*;
+        }
+        return .{ .id = min_id, .key = self.map.fetchRemove(min_id).?.value };
     }
 
     fn clear(self: *ReorgQueue, allocator: Allocator) void {
@@ -768,10 +779,8 @@ const TreeDBMImpl = struct {
         self.last_id = readFixNum(meta[META_OFFSET_LAST_ID..], 6);
         self.num_leaf_nodes = readFixNum(meta[META_OFFSET_NUM_LEAF_NODES..], 6);
         self.num_inner_nodes = readFixNum(meta[META_OFFSET_NUM_INNER_NODES..], 6);
-        if (self.max_page_size == 0)
-            self.max_page_size = @intCast(readFixNum(meta[META_OFFSET_MAX_PAGE_SIZE..], 3));
-        if (self.max_branches == 0)
-            self.max_branches = @intCast(readFixNum(meta[META_OFFSET_MAX_BRANCHES..], 3));
+        self.max_page_size = @intCast(readFixNum(meta[META_OFFSET_MAX_PAGE_SIZE..], 3));
+        self.max_branches = @intCast(readFixNum(meta[META_OFFSET_MAX_BRANCHES..], 3));
         // Inverse of the +1 translation in saveMetadata: the on-disk level
         // includes the leaf level, the internal one does not.
         const on_disk_level = meta[META_OFFSET_TREE_LEVEL];
@@ -780,16 +789,16 @@ const TreeDBMImpl = struct {
         if (kc_code != KC_CUSTOM) {
             if (keyComparatorFromCode(kc_code)) |kc| self.key_comparator = kc;
         }
-        var opaque_len = @min(meta.len - META_OFFSET_OPAQUE, OPAQUE_METADATA_SIZE);
-        // Trim trailing null bytes so callers see exactly what they stored.
-        while (opaque_len > 0 and meta[META_OFFSET_OPAQUE + opaque_len - 1] == 0) opaque_len -= 1;
+        const opaque_len = @min(meta.len - META_OFFSET_OPAQUE, OPAQUE_METADATA_SIZE);
         self.mini_opaque.clearRetainingCapacity();
         self.mini_opaque.appendSlice(self.allocator, meta[META_OFFSET_OPAQUE .. META_OFFSET_OPAQUE + opaque_len]) catch {
             return Status.init(.SYSTEM_ERROR);
         };
         if (self.root_id < LEAF_NODE_ID_BASE or
             self.first_id < LEAF_NODE_ID_BASE or
-            self.last_id < LEAF_NODE_ID_BASE)
+            self.last_id < LEAF_NODE_ID_BASE or
+            self.max_page_size < 1 or
+            self.max_branches < 2)
         {
             return Status.init(.BROKEN_DATA_ERROR);
         }
@@ -1626,12 +1635,13 @@ const TreeDBMImpl = struct {
         afterInnerReleaseInReorg(self);
 
         while (true) {
-            const inner = self.loadInnerNode( io,inner_id, false) catch |err| {
+            const cur_inner_id = inner_id;
+            const inner = self.loadInnerNode(io, cur_inner_id, false) catch |err| {
                 st.mergeFrom(pageLoadErrorToStatus(err));
                 return st;
             };
+            defer self.releaseInnerNode(io, cur_inner_id);
             if (inner.links.items.len >= half) {
-                self.releaseInnerNode( io,inner_id);
                 break;
             }
             if (inner_level == 0) {
@@ -1639,19 +1649,17 @@ const TreeDBMImpl = struct {
                 if (inner.links.items.len == 0) {
                     self.root_id = inner.heir_id;
                     self.tree_level -= 1;
-                    st.mergeFrom(self.removeInnerNode( io,inner));
+                    st.mergeFrom(self.removeInnerNode(io, inner));
                     // Do not decrement num_inner_nodes — it is a monotonic ID counter.
                 }
-                self.releaseInnerNode( io,inner_id);
                 break;
             }
             const parent_id = hist[inner_level - 1];
-            const parent = self.loadInnerNode( io,parent_id, false) catch |err| {
-                self.releaseInnerNode( io,inner_id);
+            const parent = self.loadInnerNode(io, parent_id, false) catch |err| {
                 st.mergeFrom(pageLoadErrorToStatus(err));
                 return st;
             };
-            defer self.releaseInnerNode( io,parent_id);
+            defer self.releaseInnerNode(io, parent_id);
 
             var iprev_id: i64 = 0;
             var inext_id: i64 = 0;
@@ -1676,68 +1684,64 @@ const TreeDBMImpl = struct {
             }
             if (iprev_id == 0 and inext_id == 0) {
                 // An only child: nothing to merge with, so go up one level.
-                self.releaseInnerNode( io,inner_id);
                 inner_level -= 1;
                 inner_id = parent_id;
                 continue;
             }
             var prev_inner: ?*TreeInnerNode = null;
             if (iprev_id != 0) {
-                prev_inner = self.loadInnerNode( io,iprev_id, false) catch |err| {
-                    self.releaseInnerNode( io,inner_id);
+                prev_inner = self.loadInnerNode(io, iprev_id, false) catch |err| {
                     st.mergeFrom(pageLoadErrorToStatus(err));
                     return st;
                 };
             }
+            defer if (prev_inner != null) self.releaseInnerNode(io, iprev_id);
+
             var next_inner: ?*TreeInnerNode = null;
             if (inext_id != 0) {
-                next_inner = self.loadInnerNode( io,inext_id, false) catch |err| {
-                    if (prev_inner) |prev| self.releaseInnerNode( io,prev.id);
-                    self.releaseInnerNode( io,inner_id);
+                next_inner = self.loadInnerNode(io, inext_id, false) catch |err| {
                     st.mergeFrom(pageLoadErrorToStatus(err));
                     return st;
                 };
             }
+            defer if (next_inner != null) self.releaseInnerNode(io, inext_id);
 
             const merge_inner_with_prev = prev_inner != null and
                 (next_inner == null or prev_inner.?.links.items.len <= next_inner.?.links.items.len);
             if (merge_inner_with_prev) {
                 const prev = prev_inner.?;
-                if (inner.heir_id > 0) {
-                    const lnk = TreeLink.create(inner_key, inner.heir_id, self.allocator) catch return Status.init(.SYSTEM_ERROR);
-                    prev.links.append(self.allocator, lnk) catch {
-                        lnk.deinit(self.allocator);
-                        return Status.init(.SYSTEM_ERROR);
-                    };
-                }
-                prev.links.appendSlice(self.allocator, inner.links.items) catch return Status.init(.SYSTEM_ERROR);
+                const extra: usize = inner.links.items.len + @as(usize, if (inner.heir_id > 0) 1 else 0);
+                prev.links.ensureUnusedCapacity(self.allocator, extra) catch return Status.init(.SYSTEM_ERROR);
+                const heir_lnk: ?*TreeLink = if (inner.heir_id > 0)
+                    TreeLink.create(inner_key, inner.heir_id, self.allocator) catch return Status.init(.SYSTEM_ERROR)
+                else
+                    null;
+                // All allocations succeeded — perform the merge atomically.
+                if (heir_lnk) |lnk| prev.links.appendAssumeCapacity(lnk);
+                prev.links.appendSliceAssumeCapacity(inner.links.items);
                 inner.links.items.len = 0;
                 prev.dirty = true;
                 self.joinPrevLinkInInnerNode(parent, inner_id);
-                st.mergeFrom(self.removeInnerNode( io,inner));
+                st.mergeFrom(self.removeInnerNode(io, inner));
                 afterInnerMerge(false);
             } else {
                 const nxt = next_inner.?;
-                if (nxt.heir_id > 0) {
-                    const lnk = TreeLink.create(next_key, nxt.heir_id, self.allocator) catch return Status.init(.SYSTEM_ERROR);
-                    inner.links.append(self.allocator, lnk) catch {
-                        lnk.deinit(self.allocator);
-                        return Status.init(.SYSTEM_ERROR);
-                    };
-                }
-                inner.links.appendSlice(self.allocator, nxt.links.items) catch return Status.init(.SYSTEM_ERROR);
+                const extra: usize = nxt.links.items.len + @as(usize, if (nxt.heir_id > 0) 1 else 0);
+                inner.links.ensureUnusedCapacity(self.allocator, extra) catch return Status.init(.SYSTEM_ERROR);
+                const heir_lnk: ?*TreeLink = if (nxt.heir_id > 0)
+                    TreeLink.create(next_key, nxt.heir_id, self.allocator) catch return Status.init(.SYSTEM_ERROR)
+                else
+                    null;
+                // All allocations succeeded — perform the merge atomically.
+                if (heir_lnk) |lnk| inner.links.appendAssumeCapacity(lnk);
+                inner.links.appendSliceAssumeCapacity(nxt.links.items);
                 nxt.links.items.len = 0;
                 inner.dirty = true;
                 self.joinPrevLinkInInnerNode(parent, nxt.id);
-                st.mergeFrom(self.removeInnerNode( io,nxt));
+                st.mergeFrom(self.removeInnerNode(io, nxt));
                 afterInnerMerge(true);
             }
-            // By id: the merged-away page has been freed, so its fields
-            // cannot be read. Releasing a removed page's id is a no-op.
-            if (prev_inner != null) self.releaseInnerNode( io,iprev_id);
-            if (next_inner != null) self.releaseInnerNode( io,inext_id);
-            self.releaseInnerNode( io,inner_id);
-            // defer releases the parent at the end of this iteration.
+            // defers release inext_id, iprev_id, parent_id, and inner_id by id.
             inner_level -= 1;
             inner_id = parent_id;
         }
@@ -1977,6 +1981,9 @@ const TreeDBMImpl = struct {
                     switch (action) {
                         .noop => { i += 1; },
                         .remove => {
+                            if (self.update_logger) |ul| {
+                                _ = ul.writeRemove(rec_key);
+                            }
                             leaf.page_size -= @intCast(rec.getSerializedSize());
                             _ = self.num_records.fetchSub(1, .acq_rel);
                             _ = self.eff_data_size.fetchSub(@intCast(rec.key.len + rec.value.len), .acq_rel);
@@ -1992,7 +1999,14 @@ const TreeDBMImpl = struct {
                         .set => |new_val| {
                             const old_sz: i32 = @intCast(rec.getSerializedSize());
                             const old_val_len: i64 = @intCast(rec.value.len);
-                            rec.modifyValue(new_val, self.allocator) catch {};
+                            rec.modifyValue(new_val, self.allocator) catch {
+                                leaf.mutex.unlock(io);
+                                self.releaseLeafNode(io, node_id);
+                                return Status.init(.SYSTEM_ERROR);
+                            };
+                            if (self.update_logger) |ul| {
+                                _ = ul.writeSet(rec_key, rec.value);
+                            }
                             leaf.page_size += @as(i32, @intCast(rec.getSerializedSize())) - old_sz;
                             _ = self.eff_data_size.fetchAdd(@as(i64, @intCast(rec.value.len)) - old_val_len, .acq_rel);
                             leaf.dirty = true;
@@ -2096,7 +2110,7 @@ const TreeDBMImpl = struct {
 
     /// C++ TreeDBMImpl::Rebuild, without its rebuild_mutex_: the tree is
     /// written out under the lock, then the hash file is rebuilt.
-    fn rebuildImpl(self: *TreeDBMImpl, io: std.Io) Status {
+    fn rebuildImpl(self: *TreeDBMImpl, io: std.Io, params: TuningParameters, skip_broken_records: bool, sync_hard: bool) Status {
         {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
@@ -2110,12 +2124,29 @@ const TreeDBMImpl = struct {
         {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
+            if (params.max_page_size > 0) self.max_page_size = params.max_page_size;
+            if (params.max_branches > 1) self.max_branches = params.max_branches;
+            if (params.max_cached_pages > 0) self.max_cached_pages = params.max_cached_pages;
+            if (params.page_update_mode != .default) self.page_update_mode = params.page_update_mode;
             var st = self.flushLeafCacheAll(io, false);
             st.mergeFrom(self.flushInnerCacheAll(io, false));
             st.mergeFrom(self.saveMetadata());
             if (!st.isOk()) return st;
         }
-        return self.hash_dbm.rebuild(io);
+        const hash_params = HashDBM.TuningParameters{
+            .update_mode = params.update_mode,
+            .record_crc_mode = params.record_crc_mode,
+            .record_comp_mode = params.record_comp_mode,
+            .offset_width = params.offset_width,
+            .align_pow = params.align_pow,
+            .num_buckets = params.num_buckets,
+            .restore_mode = params.restore_mode,
+            .fbp_capacity = params.fbp_capacity,
+            .min_read_size = params.min_read_size,
+            .cache_buckets = params.cache_buckets,
+            .cipher_key = params.cipher_key,
+        };
+        return self.hash_dbm.rebuildAdvanced(io, hash_params, skip_broken_records, sync_hard);
     }
 
     /// C++ TreeDBMImpl::Synchronize. On SUCCESS every page dirty when the
@@ -2337,7 +2368,7 @@ fn iterNext( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
             if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
-    return Status.init(.NOT_FOUND_ERROR);
+    return Status.init(.SUCCESS);
 }
 
 fn iterPrevious( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
@@ -2365,7 +2396,7 @@ fn iterPrevious( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
             if (!adjust_st.isOk()) return adjust_st;
     }
     it.clearPosition();
-    return Status.init(.NOT_FOUND_ERROR);
+    return Status.init(.SUCCESS);
 }
 
 fn iterJump( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8) !Status {
@@ -2736,16 +2767,11 @@ pub const TreeDBM = struct {
     }
 
     pub fn rebuild(self: *TreeDBM, io: std.Io) Status {
-        return self.impl.rebuildImpl(io);
+        return self.impl.rebuildImpl(io, .{}, false, false);
     }
 
     pub fn rebuildAdvanced(self: *TreeDBM, io: std.Io, params: TuningParameters, skip_broken_records: bool, sync_hard: bool) Status {
-        _ = skip_broken_records;
-        _ = sync_hard;
-        if (params.max_page_size > 0) self.impl.max_page_size = params.max_page_size;
-        if (params.max_branches > 0) self.impl.max_branches = params.max_branches;
-        if (params.max_cached_pages > 0) self.impl.max_cached_pages = params.max_cached_pages;
-        return self.impl.rebuildImpl(io);
+        return self.impl.rebuildImpl(io, params, skip_broken_records, sync_hard);
     }
 
     pub fn clear(self: *TreeDBM, io: std.Io) Status {
@@ -2852,15 +2878,15 @@ pub const TreeDBM = struct {
 
     /// Validates every hash-bucket chain in the underlying HashDBM storage.
     /// Matches C++ TreeDBM::ValidateHashBuckets().
-    pub fn validateHashBuckets(self: *TreeDBM) Status {
-        return self.impl.hash_dbm.validateHashBuckets();
+    pub fn validateHashBuckets(self: *TreeDBM, io: std.Io) Status {
+        return self.impl.hash_dbm.validateHashBuckets(io);
     }
 
     /// Scans all underlying HashDBM records for structural integrity.
-    /// Pass record_base=0 and end_offset=0 to scan the entire record area.
+    /// Pass record_base=-1 and end_offset=-1 to scan the entire record area.
     /// Matches C++ TreeDBM::ValidateRecords().
-    pub fn validateRecords(self: *TreeDBM, record_base: i64, end_offset: i64) Status {
-        return self.impl.hash_dbm.validateRecords(record_base, end_offset);
+    pub fn validateRecords(self: *TreeDBM, io: std.Io, record_base: i64, end_offset: i64) Status {
+        return self.impl.hash_dbm.validateRecords(io, record_base, end_offset);
     }
 
     pub fn append(self: *TreeDBM, io: std.Io, key: []const u8, value: []const u8, delim: []const u8) Status {
@@ -3206,7 +3232,7 @@ pub const TreeDBM = struct {
             const ni = try std.fmt.allocPrint(allocator, "{d}", .{self.impl.num_inner_nodes});
             defer allocator.free(ni);
             try add(&list, allocator, "num_inner_nodes", ni);
-            const tl = try std.fmt.allocPrint(allocator, "{d}", .{self.impl.tree_level});
+            const tl = try std.fmt.allocPrint(allocator, "{d}", .{@max(@as(i32, 1), self.impl.tree_level + 1)});
             defer allocator.free(tl);
             try add(&list, allocator, "tree_level", tl);
             const mps = try std.fmt.allocPrint(allocator, "{d}", .{self.impl.max_page_size});
@@ -3251,7 +3277,7 @@ pub const TreeDBM = struct {
             try add(&list, allocator, "key_comparator", kc_name);
 
             // Append renamed entries from the underlying HashDBM inspect output.
-            var hash_list = try self.impl.hash_dbm.inspect(allocator);
+            var hash_list = try self.impl.hash_dbm.inspect(allocator, io);
             defer {
                 for (hash_list.items) |pair| {
                     allocator.free(pair[0]);
@@ -4229,9 +4255,24 @@ test "TreeDBM: opaque metadata" {
         const sf2 = try file_mod.StdFile.create(testing.allocator);
         var db = try TreeDBM.init(sf2.asFile(), testing.allocator);
         defer db.deinit(std.testing.io);
-        try testing.expect(db.open( std.testing.io,tmp, false, .{}).isOk());
-        // Upstream differs; see #23.
-        try testing.expect(std.mem.startsWith(u8, db.getOpaqueMetadata(), "hello"));
+        try testing.expect(db.open(std.testing.io, tmp, false, .{}).isOk());
+        try testing.expectEqualStrings("hello\x00\x00\x00\x00\x00", db.getOpaqueMetadata());
+    }
+    {
+        const sf3 = try file_mod.StdFile.create(testing.allocator);
+        var db = try TreeDBM.init(sf3.asFile(), testing.allocator);
+        defer db.deinit(std.testing.io);
+        try testing.expect(db.open(std.testing.io, tmp, true, .{}).isOk());
+        const ten_with_nuls = "a\x00b\x00c\x00\x00\x00\x00\x00";
+        try testing.expect(db.setOpaqueMetadata(ten_with_nuls).isOk());
+        try testing.expect(db.close(std.testing.io).isOk());
+    }
+    {
+        const sf4 = try file_mod.StdFile.create(testing.allocator);
+        var db = try TreeDBM.init(sf4.asFile(), testing.allocator);
+        defer db.deinit(std.testing.io);
+        try testing.expect(db.open(std.testing.io, tmp, false, .{}).isOk());
+        try testing.expectEqualStrings("a\x00b\x00c\x00\x00\x00\x00\x00", db.getOpaqueMetadata());
     }
 }
 
@@ -5687,4 +5728,228 @@ test "TreeDBM: writing processFirst and processEach are refused on a read-only d
     try testing.expectEqual(@as(i64, 501), count_after_pop);
     try testing.expectEqual(@as(@TypeOf(each_st.code), .PRECONDITION_ERROR), each_st.code);
     try testing.expectEqual(@as(i64, 501), count_after_each);
+}
+
+test "TreeDBM: explicit num_buckets works across synchronize, rebuild, and reopen (#33)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for ([_]i64{ 1000, 1024, 4096, 65536 }) |nb| {
+        const name = try std.fmt.allocPrint(testing.allocator, "nb-{d}.tkt", .{nb});
+        defer testing.allocator.free(name);
+        const path = try tmpDbPath(&tmp, &pb, name);
+        {
+            var db = try openTestDB(path, .{
+                .num_buckets = nb,
+                .max_page_size = 512,
+                .max_branches = 8,
+            });
+            defer db.deinit(io);
+            try fillSmallPages(&db, 80);
+            try testing.expect(db.synchronize(io, false).isOk());
+            try testing.expect(db.rebuild(io).isOk());
+            try testing.expect(db.validateRecords(io, -1, -1).isOk());
+            try testing.expect(db.close(io).isOk());
+        }
+        {
+            const sf = try file_mod.StdFile.create(testing.allocator);
+            var db = try TreeDBM.init(sf.asFile(), testing.allocator);
+            defer db.deinit(io);
+            try testing.expect(db.open(io, path, false, .{}).isOk());
+            try testing.expectEqual(@as(i64, 80), db.countSimple());
+            var val = ArrayList(u8).empty;
+            defer val.deinit(testing.allocator);
+            var kb: [16]u8 = undefined;
+            for (0..80) |i| {
+                val.clearRetainingCapacity();
+                const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+                try testing.expect(db.get(io, k, &val).isOk());
+                try testing.expectEqualStrings("v", val.items);
+            }
+            var props = try db.inspect(testing.allocator, io);
+            defer {
+                for (props.items) |kv| {
+                    testing.allocator.free(kv[0]);
+                    testing.allocator.free(kv[1]);
+                }
+                props.deinit(testing.allocator);
+            }
+            try testing.expect(props.items.len > 10);
+            try testing.expect(db.close(io).isOk());
+        }
+    }
+}
+
+test "TreeDBM: #34 parity (processEach UpdateLogger + cursor next/previous past end)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "parity34.tkt");
+
+    const LogState = struct {
+        sets: usize = 0,
+        removes: usize = 0,
+        fn onSet(ctx: *anyopaque, _: []const u8, _: []const u8) Status {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sets += 1;
+            return Status.init(.SUCCESS);
+        }
+        fn onRemove(ctx: *anyopaque, _: []const u8) Status {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.removes += 1;
+            return Status.init(.SUCCESS);
+        }
+        fn onClear(_: *anyopaque) Status {
+            return Status.init(.SUCCESS);
+        }
+    };
+    var log_state: LogState = .{};
+    var logger: UpdateLogger = .{
+        .ctx = @ptrCast(@alignCast(&log_state)),
+        .vtable = &.{
+            .writeSet = LogState.onSet,
+            .writeRemove = LogState.onRemove,
+            .writeClear = LogState.onClear,
+        },
+    };
+
+    var db = try openTestDB(path, .{});
+    defer db.deinit(io);
+    try testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try testing.expect(db.set(io, "b", "2", true, null).isOk());
+
+    // Cursor next/previous past the end returns SUCCESS, and the following get returns NOT_FOUND.
+    {
+        var cur = try db.makeCursor(io);
+        defer cur.deinit(io);
+        try testing.expect(cur.last(io).isOk());
+        try testing.expect(cur.next(io).isOk());
+        try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+        try testing.expect(cur.first(io).isOk());
+        try testing.expect(cur.previous(io).isOk());
+        try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    }
+
+    // Writing processEach calls UpdateLogger for both set and remove.
+    db.setUpdateLogger(&logger);
+    const EachMut = struct {
+        pub fn processFull(_: *@This(), k: []const u8, _: []const u8) RecordAction {
+            if (std.mem.eql(u8, k, "a")) return .{ .set = "updated" };
+            return .remove;
+        }
+        pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+    };
+    var mut = EachMut{};
+    try testing.expect(db.processEach(io, &mut, true).isOk());
+    try testing.expectEqual(@as(usize, 1), log_state.sets);
+    try testing.expectEqual(@as(usize, 1), log_state.removes);
+    try testing.expect(db.close(io).isOk());
+}
+
+test "TreeDBM: CRC-32 and Zlib compression round-trip through underlying HashDBM (#26)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "tree-crc-zlib.tkt");
+    {
+        var db = try openTestDB(path, .{
+            .record_crc_mode = .crc_32,
+            .record_comp_mode = .zlib,
+            .max_page_size = 512,
+            .max_branches = 8,
+        });
+        defer db.deinit(io);
+        try fillSmallPages(&db, 60);
+        try testing.expect(db.synchronize(io, false).isOk());
+        try testing.expect(db.validateRecords(io, -1, -1).isOk());
+        try testing.expect(db.close(io).isOk());
+    }
+    {
+        const sf = try file_mod.StdFile.create(testing.allocator);
+        var db = try TreeDBM.init(sf.asFile(), testing.allocator);
+        defer db.deinit(io);
+        try testing.expect(db.open(io, path, false, .{}).isOk());
+        try testing.expectEqual(@as(i64, 60), db.countSimple());
+        try testing.expect(db.validateRecords(io, -1, -1).isOk());
+        var val = ArrayList(u8).empty;
+        defer val.deinit(testing.allocator);
+        try testing.expect(db.get(io, "k000030", &val).isOk());
+        try testing.expectEqualStrings("v", val.items);
+        try testing.expect(db.close(io).isOk());
+    }
+}
+
+test "TreeDBM: allocation failure inside inner-page merge leaves no leaked page refs or duplicate links (#15)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const base_path = try tmpDbPath(&tmp, &pb, "oom-base.tkt");
+
+    // Prepare a tree_level >= 3 store on disk once.
+    {
+        var db = try openTestDB(base_path, .{ .max_page_size = 256, .max_branches = 4 });
+        defer db.deinit(io);
+        try fillSmallPages(&db, 400);
+        try testing.expect(db.impl.tree_level >= 2);
+        try testing.expect(db.close(io).isOk());
+    }
+
+    // Fail at each of the first 25 allocations during the heavy removal pass that
+    // triggers inner-page merges. After each run, close must succeed with no page
+    // left referenced, auditTree must stay consistent, and every surviving key must reopen.
+    for (0..25) |fail_idx| {
+        var cp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const name = try std.fmt.allocPrint(testing.allocator, "oom-{d}.tkt", .{fail_idx});
+        defer testing.allocator.free(name);
+        const run_path = try tmpDbPath(&tmp, &cp_buf, name);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, base_path, testing.allocator, .unlimited);
+        defer testing.allocator.free(bytes);
+        {
+            const f = try std.Io.Dir.cwd().createFile(io, run_path, .{});
+            defer f.close(io);
+            try f.writeStreamingAll(io, bytes);
+        }
+
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+        const fa = failing.allocator();
+        const sf = try file_mod.StdFile.create(fa);
+        var db = try TreeDBM.init(sf.asFile(), fa);
+        defer db.deinit(io);
+        try testing.expect(db.openAdvanced(io, run_path, true, .{}, .{ .max_page_size = 256, .max_branches = 4 }).isOk());
+
+        // Remove keys 100..250 with failing armed right before the merge-triggering removals.
+        var kb: [16]u8 = undefined;
+        var expected_surviving: i64 = 400;
+        for (100..250) |i| {
+            const k = try std.fmt.bufPrint(&kb, "k{d:0>6}", .{i});
+            if (i == 160) {
+                failing.alloc_index = 0;
+                failing.has_induced_failure = false;
+                failing.fail_index = fail_idx;
+            }
+            const st = db.remove(io, k);
+            if (st.isOk()) expected_surviving -= 1 else break;
+        }
+        // Disarm FailingAllocator so audit and close can allocate cleanly and prove
+        // no page reference was leaked and no child is linked twice.
+        failing.fail_index = std.math.maxInt(usize);
+        try testing.expect(failing.has_induced_failure);
+        const audit = try auditTree(&db);
+        try testing.expect(audit.isConsistent());
+        try testing.expect(db.close(io).isOk());
+
+        // Reopen and verify exact record count matches what succeeded.
+        const sf2 = try file_mod.StdFile.create(testing.allocator);
+        var db2 = try TreeDBM.init(sf2.asFile(), testing.allocator);
+        defer db2.deinit(io);
+        try testing.expect(db2.open(io, run_path, false, .{}).isOk());
+        try testing.expectEqual(expected_surviving, db2.countSimple());
+        try testing.expect(db2.close(io).isOk());
+    }
 }
