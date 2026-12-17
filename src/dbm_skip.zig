@@ -5235,6 +5235,88 @@ test "SkipDBM.pushLast: pop-after-push round-trips value" {
     }
 }
 
+test "SkipDBM: the default write mode runs updates and removals through the sorter" {
+    // The other CRUD tests open with insert_in_order; here the default mode
+    // queues every update in the record sorter. Upstream C++ on the same
+    // sessions (scratch/tq-skip/oracle_crud2.cc, "default write mode"):
+    // 1) compareExchange absent -> v1, increment ctr +5 from 10 gives 15,
+    //    append "x", pushLast "hello" at 1000.0 s gives key
+    //    000000174876e800; 2) compareExchange v1 -> v2 finds v1, increment +2
+    //    gives 17, append "y"; 3) compareExchange rm "gone" -> remove. The
+    //    file then holds exactly 000000174876e800=hello, ap=x,y,
+    //    ctr=00..11, cx=v2, and rm is NOT_FOUND. Session 2 ends with
+    //    ReduceToLast (without it upstream keeps every record of a key, the
+    //    port only the last).
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/default-mode.tks", .{tmp_path});
+    defer alloc.free(path);
+    const Db = struct {
+        fn open(p: []const u8, writable: bool, truncate: bool) !SkipDBM {
+            const sf = try file_mod.StdFile.create(std.testing.allocator);
+            var db = try SkipDBM.init(sf.asFile(), std.testing.allocator, .{});
+            errdefer db.deinit(std.testing.io);
+            try std.testing.expect(db.openAdvanced(std.testing.io, p, writable, .{ .truncate = truncate }, .{}).isOk());
+            return db;
+        }
+    };
+    var current: i64 = 0;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    var found = false;
+    {
+        var db = try Db.open(path, true, true);
+        defer db.deinit(io);
+        try std.testing.expect(db.compareExchange(io, "cx", .absent, .{ .set = "v1" }, null, null).isOk());
+        try std.testing.expect(db.increment(io, "ctr", 5, &current, 10).isOk());
+        try std.testing.expectEqual(@as(i64, 15), current);
+        try std.testing.expect(db.append(io, "ap", "x", ",").isOk());
+        try std.testing.expect(db.pushLast(io, "hello", 1000.0, &buf).isOk());
+        try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x00, 0x17, 0x48, 0x76, 0xe8, 0x00 }, buf.items);
+        try std.testing.expect(db.set(io, "rm", "gone", true, null).isOk());
+        try std.testing.expect(db.close(io).isOk());
+    }
+    {
+        var db = try Db.open(path, true, false);
+        defer db.deinit(io);
+        try std.testing.expect(db.compareExchange(io, "cx", .{ .exact = "v1" }, .{ .set = "v2" }, &buf, &found).isOk());
+        try std.testing.expect(found);
+        try std.testing.expectEqualStrings("v1", buf.items);
+        try std.testing.expect(db.increment(io, "ctr", 2, &current, 0).isOk());
+        try std.testing.expectEqual(@as(i64, 17), current);
+        try std.testing.expect(db.append(io, "ap", "y", ",").isOk());
+        try std.testing.expect(db.synchronizeAdvanced(io, false, reduceToLast).isOk());
+        try std.testing.expect(db.close(io).isOk());
+    }
+    {
+        var db = try Db.open(path, true, false);
+        defer db.deinit(io);
+        try std.testing.expect(db.compareExchange(io, "rm", .{ .exact = "gone" }, .remove, null, null).isOk());
+        try std.testing.expect(db.close(io).isOk());
+    }
+    var db = try Db.open(path, false, false);
+    defer db.deinit(io);
+    var seen: std.ArrayList(u8) = .empty;
+    defer seen.deinit(alloc);
+    var iter = try db.iterate(alloc, io);
+    defer iter.deinit(io);
+    while (try iter.next(io)) |entry| {
+        try seen.print(alloc, "{x}={x};", .{ entry.key, entry.value });
+        if (seen.items.len > 256) break;
+    }
+    try std.testing.expectEqualStrings(
+        "000000174876e800=68656c6c6f;6170=782c79;637472=0000000000000011;6378=7632;",
+        seen.items,
+    );
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "rm", null).code);
+    try std.testing.expectEqual(@as(i64, 4), db.countSimple());
+    try std.testing.expect(db.close(io).isOk());
+}
+
 // ---------------------------------------------------------------------------
 // SkipDBM lifecycle, CRUD, iterator, and UpdateLogger tests
 // ---------------------------------------------------------------------------
