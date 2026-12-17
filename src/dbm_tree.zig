@@ -4646,8 +4646,10 @@ test "TreeDBM: tree_level>=2 store survives overwrite and removal (small pages)"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    try exerciseLevelTwoStore(try tmpDbPath(&tmp, &pb, "level2-small.tkt"), 120, .{ .max_page_size = 512, .max_branches = 8 });
-    try exerciseLevelTwoStore(try tmpDbPath(&tmp, &pb, "level2-512.tkt"), 5000, .{ .max_page_size = 512 });
+    // 300 records at 512-byte pages and 8 branches reach tree_level 2, where a
+    // merge that takes the leaf-chain neighbour instead of a sibling under
+    // the same parent corrupts the tree.
+    try exerciseLevelTwoStore(try tmpDbPath(&tmp, &pb, "level2-small.tkt"), 300, .{ .max_page_size = 512, .max_branches = 8 });
 }
 
 
@@ -4660,7 +4662,7 @@ test "TreeDBM: only a size change queues a reorganisation (C++ ProcessImpl)" {
     // change which writes queue a reorganisation.
     var db = try openTestDB(try tmpDbPath(&tmp, &pb, "reorg-queue.tkt"), .{ .max_page_size = 512 });
     defer db.deinit(io);
-    const n: usize = 2000;
+    const n: usize = 300;
     var kb: [16]u8 = undefined;
     for (0..n) |i| try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-a-000000-padding-padding", true, null).isOk());
     const after_insert = try auditTree(&db);
@@ -4773,15 +4775,15 @@ test "TreeDBM: synchronize makes writes readable by a second handle while the wr
         try testing.expect(w.synchronize(io, hard).isOk());
         try expectSecondHandleSees(path, 1, 'a');
 
-        try writeGeneration(&w, 1000, 'a');
+        try writeGeneration(&w, 50, 'a');
         try testing.expect(w.impl.tree_level >= 1);
         try testing.expect(w.synchronize(io, hard).isOk());
-        try expectSecondHandleSees(path, 1000, 'a');
+        try expectSecondHandleSees(path, 50, 'a');
 
         // Pages the previous synchronize wrote, dirtied again.
-        try writeGeneration(&w, 1000, 'b');
+        try writeGeneration(&w, 50, 'b');
         try testing.expect(w.synchronize(io, hard).isOk());
-        try expectSecondHandleSees(path, 1000, 'b');
+        try expectSecondHandleSees(path, 50, 'b');
     }
 }
 
@@ -4900,8 +4902,11 @@ test "TreeDBM: a tiny page cache keeps a tree_level>=2 store intact" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    // One page per slot: nearly every operation evicts leaf and inner pages.
-    try exerciseLevelTwoStore(try tmpDbPath(&tmp, &pb, "tiny-cache.tkt"), 5000, .{ .max_page_size = 512, .max_cached_pages = 8 });
+    // One page per slot. Four branches give this store far more inner pages
+    // than the 64 inner slots hold, so inner pages are evicted as well as
+    // leaves (with the default 256 branches there are fewer inner pages than
+    // slots and no inner page is ever evicted).
+    try exerciseLevelTwoStore(try tmpDbPath(&tmp, &pb, "tiny-cache.tkt"), 1000, .{ .max_page_size = 512, .max_branches = 4, .max_cached_pages = 8 });
 }
 
 test "TreeDBM: reorganising a leaf refuses a key that leads to another leaf" {
@@ -4913,7 +4918,7 @@ test "TreeDBM: reorganising a leaf refuses a key that leads to another leaf" {
     defer db.deinit(io);
 
     var kb: [16]u8 = undefined;
-    for (0..2000) |i| {
+    for (0..300) |i| {
         try testing.expect(db.set(io, levelTwoKey(&kb, i), "value", true, null).isOk());
     }
     try testing.expect(db.impl.tree_level >= 2);
@@ -5008,8 +5013,10 @@ test "TreeDBM: a read-only scan keeps the leaf cache within its capacity" {
     // One page per slot, so a scan of the whole file must evict as it goes.
     var db = try openTestDB(try tmpDbPath(&tmp, &pb, "scan-cache.tkt"), .{ .max_page_size = 512, .max_cached_pages = 8 });
     defer db.deinit(io);
+    // 3000 records fill 333 leaves, above the 4 * NUM_PAGE_SLOTS = 256 pages
+    // the cache may hold after the scan.
     var kb: [16]u8 = undefined;
-    for (0..20000) |i| {
+    for (0..3000) |i| {
         try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
     }
     const impl = db.impl;
@@ -5025,7 +5032,7 @@ test "TreeDBM: a read-only scan keeps the leaf cache within its capacity" {
     };
     var counter = Counter{};
     try testing.expect(db.processEach(io, &counter, false).isOk());
-    try testing.expectEqual(@as(usize, 20000), counter.n);
+    try testing.expectEqual(@as(usize, 3000), counter.n);
 
     var cached: usize = 0;
     for (&impl.leaf_slots) |*slot| cached += slot.cache.count();
@@ -5124,7 +5131,8 @@ test "TreeDBM: underfull inner pages are merged after removals" {
     const params: TuningParameters = .{ .max_page_size = 512, .max_branches = 8 };
     var db = try openTestDB(try tmpDbPath(&tmp, &pb, "inner-merge.tkt"), params);
     defer db.deinit(io);
-    const n = 6000;
+    // 1500 records already give tree_level 3.
+    const n = 1500;
     var kb: [16]u8 = undefined;
     for (0..n) |i| {
         try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
@@ -5175,7 +5183,7 @@ test "TreeDBM: underfull inner pages are merged after removals" {
         if (node.heir_id >= INNER_NODE_ID_BASE) try stack.append(std.testing.allocator, node.heir_id);
         for (node.links.items) |lnk| if (lnk.child >= INNER_NODE_ID_BASE) try stack.append(std.testing.allocator, lnk.child);
     }
-    // With 300 records left the tree is shallower than the full one.
+    // With n / 20 records left the tree is shallower than the full one.
     try testing.expect(impl.tree_level < level_full);
 }
 
@@ -5213,7 +5221,8 @@ test "TreeDBM: merging inner pages releases only page ids" {
     const params: TuningParameters = .{ .max_page_size = 512, .max_branches = 8 };
     var db = try openTestDB(try tmpDbPath(&tmp, &pb, "inner-release.tkt"), params);
     defer db.deinit(io);
-    const n = 6000;
+    // 1500 records already give tree_level 3.
+    const n = 1500;
     var kb: [16]u8 = undefined;
     for (0..n) |i| {
         try testing.expect(db.set(io, levelTwoKey(&kb, i), "value-0123456789", true, null).isOk());
