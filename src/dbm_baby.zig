@@ -122,6 +122,12 @@ const ReorgQueue = struct {
         if (self.nodes.items.len == 0) return null;
         return self.nodes.orderedRemove(0);
     }
+    fn clear(self: *ReorgQueue, allocator: std.mem.Allocator) void {
+        self.lock();
+        defer self.unlock();
+        for (self.nodes.items) |entry| allocator.free(entry.key);
+        self.nodes.clearRetainingCapacity();
+    }
     fn deinit(self: *ReorgQueue, allocator: std.mem.Allocator) void {
         for (self.nodes.items) |entry| allocator.free(entry.key);
         self.nodes.deinit(allocator);
@@ -1409,15 +1415,17 @@ const BabyDBMImpl = struct {
             _ = ul.writeClear();
         }
 
-        self.releaseAllNodes();
-
-        // Recreate root as a single empty leaf.
+        // Allocate the fresh root leaf BEFORE releasing existing nodes so OOM cannot
+        // leave the tree with a dangling root pointer.
         const new_root_leaf = self.allocator.create(BabyLeafNode) catch
             return Status.init(.SYSTEM_ERROR);
         new_root_leaf.* = BabyLeafNode{
             .prev = null,
             .next = null,
         };
+
+        self.reorg_nodes.clear(self.allocator);
+        self.releaseAllNodes();
 
         self.root = .{ .leaf = new_root_leaf };
         self.first_node = new_root_leaf;
@@ -3473,14 +3481,14 @@ pub const BabyDBM = struct {
             const get_st = self.get(io, cond.key, &val_list);
             switch (cond.value) {
                 .absent => {
-                    if (get_st.isOk()) return Status.init(.DUPLICATION_ERROR);
+                    if (get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
                 },
                 .any => {
-                    if (!get_st.isOk()) return Status.init(.NOT_FOUND_ERROR);
+                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
                 },
                 .exact => |exp_val| {
-                    if (!get_st.isOk()) return Status.init(.NOT_FOUND_ERROR);
-                    if (!std.mem.eql(u8, val_list.items, exp_val)) return Status.init(.DUPLICATION_ERROR);
+                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (!std.mem.eql(u8, val_list.items, exp_val)) return Status.init(.INFEASIBLE_ERROR);
                 },
             }
         }

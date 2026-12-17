@@ -133,4 +133,14 @@ pub fn build(b: *std.Build) void {
     const file_lock_tests = b.addTest(.{ .root_module = file_lock_test_mod });
     file_lock_tests.step.dependOn(&lock_holder.step);
     test_step.dependOn(&b.addRunArtifact(file_lock_tests).step);
+
+    // Generic comptime common DBM contract suite across all backends (#38, #41).
+    const common_dbm_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/dbm_test_common.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    common_dbm_test_mod.addImport("tkrzw_zig", mod);
+    const common_dbm_tests = b.addTest(.{ .root_module = common_dbm_test_mod });
+    test_step.dependOn(&b.addRunArtifact(common_dbm_tests).step);
 }

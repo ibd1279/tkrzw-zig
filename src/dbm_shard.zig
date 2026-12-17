@@ -445,7 +445,10 @@ pub const ShardDBM = struct {
                     }
                 },
                 .any => {
-                    // Always ok
+                    if (current_value == null) {
+                        overall_status.mergeFrom(Status.init(.INFEASIBLE_ERROR));
+                        return overall_status;
+                    }
                 },
                 .exact => |expected_val| {
                     if (current_value == null) {

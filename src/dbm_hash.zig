@@ -1454,13 +1454,16 @@ const HashDBMImpl = struct {
             const old_is_set = (rec.header.op_type == RECORD_MAGIC_SET or rec.header.op_type == RECORD_MAGIC_ADD);
             if (!old_is_set) {
                 // Removal tombstone (appending mode): key is absent.
+                // Upstream HashDBMImpl::ProcessImpl always returns SUCCESS after
+                // invoking proc.processEmpty; the processor records NOT_FOUND_ERROR
+                // when appropriate (e.g. ProcessorGet/ProcessorRemove).
                 if (!writable) {
                     _ = proc.processEmpty(key);
-                    return Status.init(.NOT_FOUND_ERROR);
+                    return Status.init(.SUCCESS);
                 }
                 const action = proc.processEmpty(key);
                 switch (action) {
-                    .noop, .remove => return Status.init(.NOT_FOUND_ERROR),
+                    .noop, .remove => return Status.init(.SUCCESS),
                     .set => |new_v| {
                         var comp_buf: ?[]u8 = null;
                         defer if (comp_buf) |b| self.allocator.free(b);
@@ -1586,15 +1589,17 @@ const HashDBMImpl = struct {
         }
 
         // Key not found — call processEmpty.
+        // Upstream HashDBMImpl::ProcessImpl returns SUCCESS after calling processEmpty;
+        // processors that require a hit (ProcessorGet, ProcessorRemove) set status themselves.
         if (!writable) {
             const action = proc.processEmpty(key);
             _ = action;
-            return Status.init(.NOT_FOUND_ERROR);
+            return Status.init(.SUCCESS);
         }
 
         const action = proc.processEmpty(key);
         switch (action) {
-            .noop, .remove => return Status.init(.NOT_FOUND_ERROR),
+            .noop, .remove => return Status.init(.SUCCESS),
             .set => |new_v| {
                 var comp_buf: ?[]u8 = null;
                 defer if (comp_buf) |b| self.allocator.free(b);
@@ -4298,14 +4303,14 @@ pub const HashDBM = struct {
             const get_st = self.get(io, cond.key, &val_list);
             switch (cond.value) {
                 .absent => {
-                    if (get_st.isOk()) return Status.init(.DUPLICATION_ERROR);
+                    if (get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
                 },
                 .any => {
-                    if (!get_st.isOk()) return Status.init(.NOT_FOUND_ERROR);
+                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
                 },
                 .exact => |exp_val| {
-                    if (!get_st.isOk()) return Status.init(.NOT_FOUND_ERROR);
-                    if (!std.mem.eql(u8, val_list.items, exp_val)) return Status.init(.DUPLICATION_ERROR);
+                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (!std.mem.eql(u8, val_list.items, exp_val)) return Status.init(.INFEASIBLE_ERROR);
                 },
             }
         }

@@ -4056,14 +4056,14 @@ pub const SkipDBM = struct {
             const get_st = self.get( io,cond.key, &val_list);
             switch (cond.value) {
                 .absent => {
-                    if (get_st.isOk()) return Status.init(.DUPLICATION_ERROR);
+                    if (get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
                 },
                 .any => {
-                    if (!get_st.isOk()) return Status.init(.NOT_FOUND_ERROR);
+                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
                 },
                 .exact => |exp_val| {
-                    if (!get_st.isOk()) return Status.init(.NOT_FOUND_ERROR);
-                    if (!std.mem.eql(u8, val_list.items, exp_val)) return Status.init(.DUPLICATION_ERROR);
+                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (!std.mem.eql(u8, val_list.items, exp_val)) return Status.init(.INFEASIBLE_ERROR);
                 },
             }
         }

@@ -2652,78 +2652,37 @@ pub const TreeDBM = struct {
     }
 
     pub fn get(self: *TreeDBM, io: std.Io, key: []const u8, value_out: ?*std.ArrayList(u8)) Status {
-        const GetProc = struct {
-            value: ?*std.ArrayList(u8),
-            alloc: Allocator,
-            found: bool = false,
-            pub fn processFull(p: *@This(), _: []const u8, val: []const u8) RecordAction {
-                p.found = true;
-                if (p.value) |v| {
-                    v.clearRetainingCapacity();
-                    v.appendSlice(p.alloc, val) catch {};
-                }
-                return .noop;
-            }
-            pub fn processEmpty(p: *@This(), _: []const u8) RecordAction {
-                _ = p;
-                return .noop;
-            }
+        var status = Status.init(.SUCCESS);
+        var proc = dbm.ProcessorGet{
+            .status = &status,
+            .value = value_out,
+            .allocator = self.impl.allocator,
         };
-        var proc = GetProc{ .value = value_out, .alloc = self.impl.allocator };
-        const st = self.impl.processImpl( io,key, &proc, false);
+        const st = self.impl.processImpl(io, key, &proc, false);
         if (!st.isOk()) return st;
-        if (!proc.found) return Status.init(.NOT_FOUND_ERROR);
-        return Status.init(.SUCCESS);
+        return status;
     }
 
     pub fn set(self: *TreeDBM, io: std.Io, key: []const u8, value: []const u8, overwrite: bool, old_value: ?*ArrayList(u8)) Status {
-        const SetProc = struct {
-            value: []const u8,
-            overwrite: bool,
-            conflict: bool = false,
-            old_value: ?*ArrayList(u8),
-            allocator: Allocator,
-            pub fn processFull(p: *@This(), _: []const u8, v: []const u8) RecordAction {
-                if (!p.overwrite) { p.conflict = true; return .noop; }
-                if (p.old_value) |ov| {
-                    ov.clearRetainingCapacity();
-                    ov.appendSlice(p.allocator, v) catch {};
-                }
-                return .{ .set = p.value };
-            }
-            pub fn processEmpty(p: *@This(), _: []const u8) RecordAction {
-                return .{ .set = p.value };
-            }
-        };
-        var proc = SetProc{
+        var status = Status.init(.SUCCESS);
+        var proc = dbm.ProcessorSet{
+            .status = &status,
             .value = value,
             .overwrite = overwrite,
             .old_value = old_value,
             .allocator = self.impl.allocator,
         };
-        const st = self.impl.processImpl( io,key, &proc, true);
+        const st = self.impl.processImpl(io, key, &proc, true);
         if (!st.isOk()) return st;
-        if (proc.conflict) return Status.init(.DUPLICATION_ERROR);
-        return Status.init(.SUCCESS);
+        return status;
     }
 
     pub fn remove(self: *TreeDBM, io: std.Io, key: []const u8) Status {
-        const RemoveProc = struct {
-            found: bool = false,
-            pub fn processFull(p: *@This(), _: []const u8, _: []const u8) RecordAction {
-                p.found = true;
-                return .remove;
-            }
-            pub fn processEmpty(p: *@This(), _: []const u8) RecordAction {
-                _ = p;
-                return .noop;
-            }
-        };
-        var proc = RemoveProc{};
-        const st = self.impl.processImpl( io,key, &proc, true);
+        var status = Status.init(.SUCCESS);
+        var proc = dbm.ProcessorRemove{ .status = &status };
+        const st = self.impl.processImpl(io, key, &proc, true);
         if (!st.isOk()) return st;
-        if (!proc.found) return Status.init(.NOT_FOUND_ERROR);
-        return Status.init(.SUCCESS);
+        return status;
     }
 
     pub fn process(self: *TreeDBM, io: std.Io, key: []const u8, proc: anytype, writable: bool) Status {
@@ -3487,14 +3446,14 @@ pub const TreeDBM = struct {
             const get_st = self.get( io,cond.key, &val_list);
             switch (cond.value) {
                 .absent => {
-                    if (get_st.isOk()) return Status.init(.DUPLICATION_ERROR);
+                    if (get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
                 },
                 .any => {
-                    if (!get_st.isOk()) return Status.init(.NOT_FOUND_ERROR);
+                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
                 },
                 .exact => |exp_val| {
-                    if (!get_st.isOk()) return Status.init(.NOT_FOUND_ERROR);
-                    if (!std.mem.eql(u8, val_list.items, exp_val)) return Status.init(.DUPLICATION_ERROR);
+                    if (!get_st.isOk()) return Status.init(.INFEASIBLE_ERROR);
+                    if (!std.mem.eql(u8, val_list.items, exp_val)) return Status.init(.INFEASIBLE_ERROR);
                 },
             }
         }
