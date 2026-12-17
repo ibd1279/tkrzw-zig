@@ -4337,6 +4337,87 @@ test "BabyDBM.Iterator: iterateFrom starts at the key and ends with null" {
     try std.testing.expect(fourth == null);
 }
 
+/// Update logger for tests: records every call as one line of text.
+const RecordingLogger = struct {
+    alloc: std.mem.Allocator,
+    log: std.ArrayList(u8) = .empty,
+
+    const vtable: UpdateLogger.VTable = .{
+        .writeSet = writeSet,
+        .writeRemove = writeRemove,
+        .writeClear = writeClear,
+        .synchronize = synchronize,
+    };
+
+    fn logger(self: *RecordingLogger) UpdateLogger {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    fn deinit(self: *RecordingLogger) void {
+        self.log.deinit(self.alloc);
+    }
+
+    fn add(ctx: *anyopaque, comptime fmt: []const u8, args: anytype) Status {
+        const self: *RecordingLogger = @ptrCast(@alignCast(ctx));
+        self.log.print(self.alloc, fmt ++ "\n", args) catch return Status.init(.SYSTEM_ERROR);
+        return Status.init(.SUCCESS);
+    }
+
+    fn writeSet(ctx: *anyopaque, key: []const u8, value: []const u8) Status {
+        return add(ctx, "set {s} {s}", .{ key, value });
+    }
+
+    fn writeRemove(ctx: *anyopaque, key: []const u8) Status {
+        return add(ctx, "remove {s}", .{key});
+    }
+
+    fn writeClear(ctx: *anyopaque) Status {
+        return add(ctx, "clear", .{});
+    }
+
+    fn synchronize(ctx: *anyopaque, hard: bool) Status {
+        return add(ctx, "synchronize {s}", .{if (hard) "hard" else "soft"});
+    }
+};
+
+test "BabyDBM: the update logger sees every update, as upstream logs it" {
+    // Upstream C++ logs exactly these calls for the same operations
+    // (scratch/tq-baby-cache/oracle.cc): nothing for the refused set and the
+    // missing remove, the whole new value for an append.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const std_file = try file_mod.StdFile.create(alloc);
+    var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
+    defer db.deinit(io);
+    var rec = RecordingLogger{ .alloc = alloc };
+    defer rec.deinit();
+    var ul = rec.logger();
+    db.setUpdateLogger(&ul);
+    try std.testing.expect(db.getUpdateLogger() == &ul);
+
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.set(io, "b", "2", true, null).isOk());
+    try std.testing.expect(db.set(io, "a", "3", true, null).isOk());
+    try std.testing.expectEqual(Code.DUPLICATION_ERROR, db.set(io, "a", "4", false, null).code);
+    try std.testing.expect(db.remove(io, "b").isOk());
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.remove(io, "b").code);
+    try std.testing.expect(db.append(io, "a", "x", ":").isOk());
+    try std.testing.expect(db.append(io, "c", "y", ":").isOk());
+    {
+        var cur = try db.makeCursor(io);
+        defer cur.deinit(io);
+        try std.testing.expect(cur.jump(io, "c").isOk());
+        try std.testing.expect(cur.set(io, "z", null, null).isOk());
+        try std.testing.expect(cur.remove(io, null, null).isOk());
+    }
+    try std.testing.expect(db.clear(io).isOk());
+    try std.testing.expectEqual(@as(i64, 0), db.countSimple());
+    try std.testing.expectEqualStrings(
+        "set a 1\nset b 2\nset a 3\nremove b\nset a 3:x\nset c y\nset c z\nremove c\nclear\n",
+        rec.log.items,
+    );
+}
+
 /// The value an increment processor hands back is stored by the database
 /// after the processor call has returned, so it must point into the
 /// processor itself, never into the call's own stack frame.
