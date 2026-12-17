@@ -3888,7 +3888,10 @@ fn openTestDB(tmp_path: []const u8, params: TuningParameters) !TreeDBM {
 }
 
 test "TreeDBM: overwrite and duplication" {
-    const tmp = "/tmp/tkrzw_tree_overwrite.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "overwrite.tkt");
     var db = try openTestDB(tmp, .{});
     defer db.deinit(std.testing.io);
 
@@ -3906,7 +3909,10 @@ test "TreeDBM: overwrite and duplication" {
 }
 
 test "TreeDBM: sequential insertion and forward scan" {
-    const tmp = "/tmp/tkrzw_tree_seq.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "seq.tkt");
     var db = try openTestDB(tmp, .{ .max_page_size = 512, .max_branches = 4 });
     defer db.deinit(std.testing.io);
 
@@ -3939,7 +3945,10 @@ test "TreeDBM: sequential insertion and forward scan" {
 }
 
 test "TreeDBM: reverse scan" {
-    const tmp = "/tmp/tkrzw_tree_rev.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "rev.tkt");
     var db = try openTestDB(tmp, .{ .max_page_size = 512, .max_branches = 4 });
     defer db.deinit(std.testing.io);
 
@@ -3973,7 +3982,10 @@ test "TreeDBM: reverse scan" {
 }
 
 test "TreeDBM: jump iterator" {
-    const tmp = "/tmp/tkrzw_tree_jump.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "jump.tkt");
     var db = try openTestDB(tmp, .{});
     defer db.deinit(std.testing.io);
 
@@ -3998,7 +4010,10 @@ test "TreeDBM: jump iterator" {
 }
 
 test "TreeDBM: jumpLower / jumpUpper" {
-    const tmp = "/tmp/tkrzw_tree_bound.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "bound.tkt");
     var db = try openTestDB(tmp, .{});
     defer db.deinit(std.testing.io);
 
@@ -4037,7 +4052,10 @@ test "TreeDBM: jumpLower / jumpUpper" {
 }
 
 test "TreeDBM: processFirst and processEach" {
-    const tmp = "/tmp/tkrzw_tree_process.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "process.tkt");
     var db = try openTestDB(tmp, .{});
     defer db.deinit(std.testing.io);
 
@@ -4073,7 +4091,10 @@ test "TreeDBM: processFirst and processEach" {
 }
 
 test "TreeDBM: clear" {
-    const tmp = "/tmp/tkrzw_tree_clear.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "clear.tkt");
     var db = try openTestDB(tmp, .{});
     defer db.deinit(std.testing.io);
 
@@ -4084,7 +4105,10 @@ test "TreeDBM: clear" {
 }
 
 test "TreeDBM: synchronize and reopen" {
-    const tmp = "/tmp/tkrzw_tree_sync.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "sync.tkt");
     {
         var db = try openTestDB(tmp, .{});
         defer db.deinit(std.testing.io);
@@ -4104,7 +4128,10 @@ test "TreeDBM: synchronize and reopen" {
 }
 
 test "TreeDBM: rebuild" {
-    const tmp = "/tmp/tkrzw_tree_rebuild.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "rebuild.tkt");
     // Upstream C++ on this scenario (tq-tree/oracle.cc): Rebuild succeeds and
     // all 50 records read back, before and after reopening.
     const Check = struct {
@@ -4140,7 +4167,10 @@ test "TreeDBM: rebuild" {
 }
 
 test "TreeDBM: large values trigger splits" {
-    const tmp = "/tmp/tkrzw_tree_split.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "split.tkt");
     var db = try openTestDB(tmp, .{ .max_page_size = 256, .max_branches = 4 });
     defer db.deinit(std.testing.io);
 
@@ -4162,7 +4192,10 @@ test "TreeDBM: large values trigger splits" {
 }
 
 test "TreeDBM: getDatabaseType and setDatabaseType" {
-    const tmp = "/tmp/tkrzw_tree_dbtype.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "dbtype.tkt");
     {
         var db = try openTestDB(tmp, .{});
         defer db.deinit(std.testing.io);
@@ -4181,7 +4214,10 @@ test "TreeDBM: getDatabaseType and setDatabaseType" {
 }
 
 test "TreeDBM: opaque metadata" {
-    const tmp = "/tmp/tkrzw_tree_opaque.tkt";
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try tmpDbPath(&tmp_dir, &path_buf, "opaque.tkt");
     {
         var db = try openTestDB(tmp, .{});
         defer db.deinit(std.testing.io);
