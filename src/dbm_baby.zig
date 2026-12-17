@@ -4462,14 +4462,16 @@ test "BabyDBM: collapsing the root frees the old root's link buffer" {
     var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
     defer db.deinit(std.testing.io);
 
+    // 300 records split the root leaf (above 256 records), so the tree has
+    // two levels.
     var key_buf: [8]u8 = undefined;
-    for (0..2000) |i| {
+    for (0..300) |i| {
         const key = try std.fmt.bufPrint(&key_buf, "{d:0>4}", .{i});
         _ = db.set(std.testing.io, key, "v", true, null);
     }
     try std.testing.expectEqual(@as(i32, 2), db.impl.tree_level);
 
-    for (0..2000) |i| {
+    for (0..300) |i| {
         const key = try std.fmt.bufPrint(&key_buf, "{d:0>4}", .{i});
         _ = db.remove(std.testing.io, key);
     }
@@ -4556,14 +4558,15 @@ test "BabyDBM: Cursor.get reads the iterator's leaf only once it holds the lock"
     const std_file = try file_mod.StdFile.create(alloc);
     var db = try BabyDBM.init(std_file.asFile(), lexicalKeyComparator, alloc);
     defer db.deinit(io);
+    // 300 records make two leaves; "0200" is in the second.
     var key_buf: [8]u8 = undefined;
-    for (0..2000) |i| {
+    for (0..300) |i| {
         const key = try std.fmt.bufPrint(&key_buf, "{d:0>4}", .{i});
         _ = db.set(io, key, "v", true, null);
     }
     var cur = try db.makeCursor(io);
     defer cur.deinit(io);
-    try std.testing.expect(cur.jump(io, "1000").isOk());
+    try std.testing.expect(cur.jump(io, "0200").isOk());
     // Precondition: the record has a previous leaf to move to.
     try std.testing.expect(cur.impl.leaf_node.?.prev != null);
     try cur.impl.leaf_node.?.prev.?.records.ensureUnusedCapacity(db.impl.allocator, 1);
@@ -4575,9 +4578,9 @@ test "BabyDBM: Cursor.get reads the iterator's leaf only once it holds the lock"
             const dbm = it.dbm.?;
             const old_leaf = it.leaf_node.?;
             const new_leaf = old_leaf.prev.?;
-            // "1000" sorts above every key of the previous leaf, so appending
+            // "0200" sorts above every key of the previous leaf, so appending
             // keeps that leaf ordered.
-            const idx = dbm.lowerBoundInLeaf(old_leaf.records.items, "1000");
+            const idx = dbm.lowerBoundInLeaf(old_leaf.records.items, "0200");
             new_leaf.records.appendAssumeCapacity(old_leaf.records.orderedRemove(idx));
             it.leaf_node = new_leaf;
         }
@@ -4589,5 +4592,5 @@ test "BabyDBM: Cursor.get reads the iterator's leaf only once it holds the lock"
     get_locked_hook = null;
     try std.testing.expectEqual(@as(usize, 1), Merge.calls);
     try std.testing.expect(st.isOk());
-    try std.testing.expectEqualStrings("1000", key_out.items);
+    try std.testing.expectEqualStrings("0200", key_out.items);
 }
