@@ -39,22 +39,21 @@ test "KNN backend matrix: 6 backends x 3 metrics x {k=1, k=5, k=N} matches scala
 
     const k_values = [_]usize{ 1, 5, dataset.len };
 
-    for (util.all_metrics) |metric| {
-        for (k_values) |k| {
-            const expected = try util.oracleRank(alloc, dataset, &query, metric, k);
-            defer alloc.free(expected);
+    // One database per backend, loaded once and searched for every metric
+    // and k: the searches are read-only, so a search that changed the
+    // records would also show up in the later ones.
+    for (util.all_backends) |backend| {
+        const name = try std.fmt.allocPrint(alloc, "mat_{s}", .{@tagName(backend)});
+        defer alloc.free(name);
 
-            for (util.all_backends) |backend| {
-                const name = try std.fmt.allocPrint(alloc, "mat_{s}_{s}_{d}", .{
-                    @tagName(backend),
-                    @tagName(metric),
-                    k,
-                });
-                defer alloc.free(name);
+        var db = try util.openBackend(backend, tmp_path, name, true, io, alloc);
+        defer db.deinit(io);
+        try util.loadInto(&db, io, alloc, dataset);
 
-                var db = try util.openBackend(backend, tmp_path, name, true, io, alloc);
-                defer db.deinit(io);
-                try util.loadInto(&db, io, alloc, dataset);
+        for (util.all_metrics) |metric| {
+            for (k_values) |k| {
+                const expected = try util.oracleRank(alloc, dataset, &query, metric, k);
+                defer alloc.free(expected);
 
                 var res = try tkrzw.searchSimilar(&db, io, alloc, &query, k, metric, .{});
                 defer res.deinit(alloc);
