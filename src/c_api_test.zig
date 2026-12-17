@@ -302,118 +302,40 @@ test "tkrzw_cursor_free(null) is a no-op" {
     // Reaching here without a crash is the pass condition.
 }
 
-test "tkrzw_cursor_free on a valid cursor before deinit" {
-    // Exercises the requireIo()-succeeds path of the post-fix tkrzw_cursor_free,
-    // ensuring the cursor is properly deregistered from the parent DBM's
-    // iterator registry before memory is freed.
-    _ = c_api.tkrzw_init();
-    defer c_api.tkrzw_deinit();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
-    const dir_path = path_buf[0..dir_len];
-
-    var db_path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    const db_path = try bufPrintZ(&db_path_buf, "{s}/cur_free.tkmt", .{dir_path});
-
-    const opts = c_api.TkrzwOpenOptions{};
-    const db = c_api.tkrzw_open(db_path.ptr, &opts);
-    try std.testing.expect(db != null);
-    defer _ = c_api.tkrzw_close(db);
-
-    const cur = c_api.tkrzw_cursor_make(db);
-    try std.testing.expect(cur != null);
-
-    // Free before deinit — deregistration path must complete without crash.
-    c_api.tkrzw_cursor_free(cur);
-    // Reaching here without a crash is the pass condition.
-    // (post-tkrzw_deinit free is safe by contract but not tested in-process;
-    // see tkrzw_cursor_free doc comment in include/tkrzw.h for the guarantee.)
-}
-
 test "cursor iteration round-trip" {
-    _ = c_api.tkrzw_init();
-    defer c_api.tkrzw_deinit();
+    // BabyDBM is ordered, so the cursor's exact sequence is known. The
+    // cursor is freed before close, which also covers tkrzw_cursor_free on
+    // a live cursor (deregistration from the database).
+    var db = try TestDb.open("cursor.tkmb");
+    defer db.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    // Inserted out of order.
+    try db.set("gamma", "3");
+    try db.set("alpha", "1");
+    try db.set("beta", "2");
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
-    const dir_path = path_buf[0..dir_len];
-
-    var db_path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    // Use .tkmt (TinyDBM) which supports cursors.
-    const db_path = try bufPrintZ(&db_path_buf, "{s}/cursor.tkmt", .{dir_path});
-
-    const opts = c_api.TkrzwOpenOptions{};
-    const db = c_api.tkrzw_open(db_path.ptr, &opts);
-    try std.testing.expect(db != null);
-    defer _ = c_api.tkrzw_close(db);
-
-    // Insert 3 records.  TinyDBM is a hash backend so iteration order is
-    // unspecified; we will collect all three key/value pairs and verify the
-    // set (not the order).
-    const pairs = [_][2][]const u8{
-        .{ "alpha", "1" },
-        .{ "beta", "2" },
-        .{ "gamma", "3" },
-    };
-    for (pairs) |p| {
-        try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_set(db, p[0].ptr, p[0].len, p[1].ptr, p[1].len, true));
-    }
-
-    const cur = c_api.tkrzw_cursor_make(db);
+    const cur = c_api.tkrzw_cursor_make(db.db);
     try std.testing.expect(cur != null);
     defer c_api.tkrzw_cursor_free(cur);
 
-    // Position at the first record.
-    var rc = c_api.tkrzw_cursor_first(cur);
-    try std.testing.expectEqual(@as(i32, 0), rc);
-
-    // Iterate and collect.  Track which keys we saw.
-    var seen_alpha = false;
-    var seen_beta = false;
-    var seen_gamma = false;
-    var iters: usize = 0;
-
-    while (true) : (iters += 1) {
-        if (iters > 10) break; // safety guard against infinite loop
-
+    try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_cursor_first(cur));
+    const want = [_][2][]const u8{ .{ "alpha", "1" }, .{ "beta", "2" }, .{ "gamma", "3" } };
+    for (want) |w| {
         var key_out: [*c]u8 = null;
         var key_len: usize = 0;
         var val_out: [*c]u8 = null;
         var val_len: usize = 0;
-
-        rc = c_api.tkrzw_cursor_get(cur, &key_out, &key_len, &val_out, &val_len);
-        if (rc != 0) break; // NOT_FOUND_ERROR or end-of-iteration
-
-        const key_str = key_out[0..key_len];
-        const val_str = val_out[0..val_len];
-        if (std.mem.eql(u8, key_str, "alpha")) {
-            try std.testing.expectEqualStrings("1", val_str);
-            seen_alpha = true;
-        } else if (std.mem.eql(u8, key_str, "beta")) {
-            try std.testing.expectEqualStrings("2", val_str);
-            seen_beta = true;
-        } else if (std.mem.eql(u8, key_str, "gamma")) {
-            try std.testing.expectEqualStrings("3", val_str);
-            seen_gamma = true;
-        }
-
-        std.heap.c_allocator.free(key_out[0..key_len]);
-        std.heap.c_allocator.free(val_out[0..val_len]);
-
-        rc = c_api.tkrzw_cursor_next(cur);
-        if (rc != 0) break; // end of records
+        try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_cursor_get(cur, &key_out, &key_len, &val_out, &val_len));
+        defer std.heap.c_allocator.free(key_out[0..key_len]);
+        defer std.heap.c_allocator.free(val_out[0..val_len]);
+        try std.testing.expectEqualStrings(w[0], key_out[0..key_len]);
+        try std.testing.expectEqualStrings(w[1], val_out[0..val_len]);
+        try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_cursor_next(cur));
     }
-
-    try std.testing.expect(seen_alpha);
-    try std.testing.expect(seen_beta);
-    try std.testing.expect(seen_gamma);
+    // Past the last record there is nothing left to read.
+    var key_out: [*c]u8 = null;
+    var key_len: usize = 0;
+    try std.testing.expectEqual(@as(i32, 7), c_api.tkrzw_cursor_get(cur, &key_out, &key_len, null, null));
 }
 
 // ---------------------------------------------------------------------------
