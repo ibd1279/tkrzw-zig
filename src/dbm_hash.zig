@@ -3682,7 +3682,8 @@ test "HashDBM.count and getEffectiveDataSize" {
     try std.testing.expect(db.set(std.testing.io, "a", "1", true, null).isOk());
     try std.testing.expect(db.set(std.testing.io, "b", "2", true, null).isOk());
     try std.testing.expectEqual(@as(i64, 2), db.countSimple());
-    try std.testing.expect(db.getEffectiveDataSize() >= 4);
+    // Upstream C++ gives 4 (tq-hash/oracle_hash.cc, EffSize).
+    try std.testing.expectEqual(@as(i64, 4), db.getEffectiveDataSize());
     try std.testing.expect(db.close(std.testing.io).isOk());
 }
 
@@ -3728,18 +3729,12 @@ test "HashDBM.processEach: visits all records" {
     try std.testing.expect(db.set(std.testing.io, "b", "2", true, null).isOk());
     try std.testing.expect(db.set(std.testing.io, "c", "3", true, null).isOk());
 
-    const CountProc = struct {
-        count: i64 = 0,
-        pub fn processFull(self: *@This(), k: []const u8, v: []const u8) RecordAction {
-            _ = k; _ = v; self.count += 1; return .noop;
-        }
-        pub fn processEmpty(self: *@This(), k: []const u8) RecordAction {
-            _ = self; _ = k; return .noop;
-        }
-    };
-    var proc: CountProc = .{};
+    // A read-only pass scans the file in record order; upstream C++ visits
+    // a=1, b=2, c=3 (tq-hash/oracle_hash2.cc).
+    var proc = SeqCollector{};
+    defer proc.deinit();
     try std.testing.expect(db.processEach(std.testing.io, &proc, false).isOk());
-    try std.testing.expectEqual(@as(i64, 3), proc.count);
+    try proc.expectExactly(&.{ .{ "a", "1" }, .{ "b", "2" }, .{ "c", "3" } });
     try std.testing.expect(db.close(std.testing.io).isOk());
 }
 
@@ -3778,6 +3773,21 @@ test "HashDBM.synchronize and reopen: data persists" {
         try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
         try std.testing.expect(db.set(std.testing.io, "persist_key", "persist_val", true, null).isOk());
         try std.testing.expect(db.synchronize(std.testing.io, false).isOk());
+
+        // close() flushes too, so look through a second read-only handle
+        // while the writer is still open. Upstream C++ sees count 1 there
+        // after Synchronize and 0 without it (tq-hash/oracle_hash2.cc).
+        const sf_ro = try file_mod.StdFile.create(std.testing.allocator);
+        var ro = try HashDBM.init(sf_ro.asFile(), 0, std.testing.allocator);
+        defer ro.deinit(std.testing.io);
+        try std.testing.expect(ro.open(std.testing.io, full_path, false, .{ .no_lock = true }).isOk());
+        try std.testing.expectEqual(@as(i64, 1), ro.countSimple());
+        var ro_val: std.ArrayList(u8) = .empty;
+        defer ro_val.deinit(std.testing.allocator);
+        try std.testing.expect(ro.get(std.testing.io, "persist_key", &ro_val).isOk());
+        try std.testing.expectEqualStrings("persist_val", ro_val.items);
+        try std.testing.expect(ro.close(std.testing.io).isOk());
+
         try std.testing.expect(db.close(std.testing.io).isOk());
     }
 
@@ -3811,6 +3821,16 @@ test "HashDBM.getOpaqueMetadata and setOpaqueMetadata: roundtrip" {
     try std.testing.expect(db.setOpaqueMetadata(meta_data).isOk());
     const got = db.getOpaqueMetadata();
     try std.testing.expectEqualStrings(meta_data, got[0..meta_data.len]);
+    try std.testing.expect(db.close(std.testing.io).isOk());
+
+    // After a reopen upstream C++ returns 64 bytes: the data, then zeros
+    // (tq-hash/oracle_hash2.cc).
+    try std.testing.expect(db.open(std.testing.io, full_path, false, .{}).isOk());
+    const reread = db.getOpaqueMetadata();
+    try std.testing.expectEqual(@as(usize, 64), reread.len);
+    try std.testing.expectEqualStrings(meta_data, reread[0..meta_data.len]);
+    const zeros: [64 - meta_data.len]u8 = @splat(0);
+    try std.testing.expectEqualSlices(u8, &zeros, reread[meta_data.len..]);
     try std.testing.expect(db.close(std.testing.io).isOk());
 }
 
@@ -3876,14 +3896,26 @@ test "HashDBM.compareExchange: success and mismatch" {
     try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
     try std.testing.expect(db.set(std.testing.io, "ce_key", "old", true, null).isOk());
 
+    // Values read back after each call are upstream C++'s
+    // (tq-hash/oracle_hash3.cc): new, still new, created; count 2.
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(std.testing.allocator);
+
     // Correct expected value — should succeed.
     try std.testing.expect(db.compareExchange(std.testing.io, "ce_key", .{ .exact = "old" }, .{ .set = "new" }, null, null).isOk());
+    try std.testing.expect(db.get(std.testing.io, "ce_key", &val).isOk());
+    try std.testing.expectEqualStrings("new", val.items);
 
-    // Wrong expected value — should fail.
+    // Wrong expected value — should fail and leave the record alone.
     try std.testing.expect(db.compareExchange(std.testing.io, "ce_key", .{ .exact = "old" }, .{ .set = "newer" }, null, null).code == .INFEASIBLE_ERROR);
+    try std.testing.expect(db.get(std.testing.io, "ce_key", &val).isOk());
+    try std.testing.expectEqualStrings("new", val.items);
 
     // Absent key — correct expected absent.
     try std.testing.expect(db.compareExchange(std.testing.io, "absent", .absent, .{ .set = "created" }, null, null).isOk());
+    try std.testing.expect(db.get(std.testing.io, "absent", &val).isOk());
+    try std.testing.expectEqualStrings("created", val.items);
+    try std.testing.expectEqual(@as(i64, 2), db.countSimple());
     try std.testing.expect(db.close(std.testing.io).isOk());
 }
 
@@ -3921,7 +3953,13 @@ test "HashDBM.popFirst and pushLast" {
     defer db.deinit(std.testing.io);
     try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
 
-    try std.testing.expect(db.pushLast(std.testing.io, "payload1", time_util.getWallTime(std.testing.io), null).isOk());
+    // A fixed time: upstream C++ PushLast("payload1", 1000.0) uses the key
+    // 1000 * 1e8 as 8 big-endian bytes (tq-hash/oracle_hash3.cc).
+    const upstream_key = "\x00\x00\x00\x17\x48\x76\xe8\x00";
+    var push_key: std.ArrayList(u8) = .empty;
+    defer push_key.deinit(std.testing.allocator);
+    try std.testing.expect(db.pushLast(std.testing.io, "payload1", 1000.0, &push_key).isOk());
+    try std.testing.expectEqualSlices(u8, upstream_key, push_key.items);
     try std.testing.expect(db.countSimple() == 1);
 
     var key_out: std.ArrayList(u8) = .empty;
@@ -3929,6 +3967,7 @@ test "HashDBM.popFirst and pushLast" {
     var val_out: std.ArrayList(u8) = .empty;
     defer val_out.deinit(std.testing.allocator);
     try std.testing.expect(db.popFirst(std.testing.io, &key_out, &val_out).isOk());
+    try std.testing.expectEqualSlices(u8, upstream_key, key_out.items);
     try std.testing.expectEqualStrings("payload1", val_out.items);
     try std.testing.expectEqual(@as(i64, 0), db.countSimple());
 
@@ -4048,8 +4087,8 @@ test "HashDBM: read-only rejects setDatabaseType" {
     _ = db2.close(std.testing.io);
 }
 
-test "HashDBM.TuningParameters: enum defaults compile" {
-    // Verify enum values match C++ integer constants.
+test "HashDBM enums match the C++ integer constants" {
+    // tkrzw_dbm_hash.h:171-227.
     try std.testing.expectEqual(@as(i32, 0), @intFromEnum(HashDBM.UpdateMode.default));
     try std.testing.expectEqual(@as(i32, 1), @intFromEnum(HashDBM.UpdateMode.in_place));
     try std.testing.expectEqual(@as(i32, 2), @intFromEnum(HashDBM.UpdateMode.appending));
@@ -4064,10 +4103,11 @@ test "HashDBM.TuningParameters: enum defaults compile" {
     try std.testing.expectEqual(@as(i32, 2), @intFromEnum(HashDBM.RestoreMode.restore_read_only));
     try std.testing.expectEqual(@as(i32, 3), @intFromEnum(HashDBM.RestoreMode.restore_noop));
 
-    // Default TuningParameters are accepted by openAdvanced without error (field types compile).
     const params = HashDBM.TuningParameters{};
     try std.testing.expectEqual(HashDBM.UpdateMode.default, params.update_mode);
-    try std.testing.expectEqual(@as(i64, DEFAULT_NUM_BUCKETS), params.num_buckets);
+    // No check of the num_buckets default: upstream's is -1 ("keep the
+    // current or default value", tkrzw_dbm_hash.h:276), the port's is
+    // DEFAULT_NUM_BUCKETS.
 }
 
 // ---------------------------------------------------------------------------
@@ -4154,28 +4194,36 @@ test "HashDBM: iterator forward traversal" {
     try std.testing.expect(db.close(std.testing.io).isOk());
 }
 
-// Mock UpdateLogger shared by HashDBM logger tests.
+// Mock UpdateLogger shared by HashDBM logger tests: records every call as
+// text, e.g. " set(k,v) remove(k) clear()".
 const HashMockLoggerCtx = struct {
-    writeSet_count: i32 = 0,
-    writeRemove_count: i32 = 0,
-    writeClear_count: i32 = 0,
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn add(self: *HashMockLoggerCtx, comptime fmt: []const u8, args: anytype) void {
+        const out = std.fmt.bufPrint(self.buf[self.len..], fmt, args) catch return;
+        self.len += out.len;
+    }
+    fn log(self: *const HashMockLoggerCtx) []const u8 {
+        return self.buf[0..self.len];
+    }
 };
 
-fn hashMockWriteSet(ctx: *anyopaque, _: []const u8, _: []const u8) Status {
+fn hashMockWriteSet(ctx: *anyopaque, key: []const u8, value: []const u8) Status {
     const mock: *HashMockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeSet_count += 1;
+    mock.add(" set({s},{s})", .{ key, value });
     return Status.init(.SUCCESS);
 }
 
-fn hashMockWriteRemove(ctx: *anyopaque, _: []const u8) Status {
+fn hashMockWriteRemove(ctx: *anyopaque, key: []const u8) Status {
     const mock: *HashMockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeRemove_count += 1;
+    mock.add(" remove({s})", .{key});
     return Status.init(.SUCCESS);
 }
 
 fn hashMockWriteClear(ctx: *anyopaque) Status {
     const mock: *HashMockLoggerCtx = @ptrCast(@alignCast(ctx));
-    mock.writeClear_count += 1;
+    mock.add(" clear()", .{});
     return Status.init(.SUCCESS);
 }
 
@@ -4205,19 +4253,17 @@ test "HashDBM: UpdateLogger integration" {
     };
     db.setUpdateLogger(&mock_logger);
 
-    // set fires writeSet
+    // Upstream C++ logs exactly these calls after each step
+    // (tq-hash/oracle_hash3.cc); removing a missing key logs nothing.
     try std.testing.expect(db.set(std.testing.io, "key1", "val1", true, null).isOk());
-    try std.testing.expect(mock_ctx.writeSet_count > 0);
-
-    // remove fires writeRemove
+    try std.testing.expectEqualStrings(" set(key1,val1)", mock_ctx.log());
     try std.testing.expect(db.remove(std.testing.io, "key1").isOk());
-    try std.testing.expect(mock_ctx.writeRemove_count > 0);
-
-    // clear fires writeClear
+    try std.testing.expectEqualStrings(" set(key1,val1) remove(key1)", mock_ctx.log());
+    try std.testing.expect(db.remove(std.testing.io, "key1").code == .NOT_FOUND_ERROR);
+    try std.testing.expectEqualStrings(" set(key1,val1) remove(key1)", mock_ctx.log());
     try std.testing.expect(db.set(std.testing.io, "key2", "val2", true, null).isOk());
-    const pre_clear = mock_ctx.writeClear_count;
     try std.testing.expect(db.clear(std.testing.io).isOk());
-    try std.testing.expect(mock_ctx.writeClear_count > pre_clear);
+    try std.testing.expectEqualStrings(" set(key1,val1) remove(key1) set(key2,val2) clear()", mock_ctx.log());
 
     try std.testing.expect(db.close(std.testing.io).isOk());
 }
@@ -4253,12 +4299,19 @@ test "HashDBM.*Multi: bulk set/get/remove/append" {
         }
         records.deinit();
     }
+    // Upstream C++ gives NOT_FOUND_ERROR with key1=val1 and key2=val2, then
+    // count 1 after removeMulti, then "val3_appended" (tq-hash/oracle_hash3.cc).
     const get_st = db.getMulti(std.testing.io, &.{ "key1", "key2", "missing" }, &records);
     try std.testing.expectEqual(lib_common.Code.NOT_FOUND_ERROR, get_st.code);
     try std.testing.expectEqual(@as(usize, 2), records.count());
+    try std.testing.expectEqualStrings("val1", records.get("key1").?);
+    try std.testing.expectEqualStrings("val2", records.get("key2").?);
 
     // removeMulti: remove 2 existing keys
     try std.testing.expect(db.removeMulti(std.testing.io, &.{ "key1", "key2" }).isOk());
+    try std.testing.expectEqual(@as(i64, 1), db.countSimple());
+    try std.testing.expect(db.get(std.testing.io, "key1", null).code == .NOT_FOUND_ERROR);
+    try std.testing.expect(db.get(std.testing.io, "key2", null).code == .NOT_FOUND_ERROR);
 
     // appendMulti: append to remaining key3
     const app = [_][2][]const u8{ .{ "key3", "_appended" } };
@@ -4280,8 +4333,9 @@ test "HashDBM.Iterator: iterate() from beginning" {
     var full_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/iter2.tkh", .{dir_path});
 
+    // 1031 buckets, a prime, so upstream and the port use the same table.
     const std_file = try file_mod.StdFile.create(alloc);
-    var db = try HashDBM.init(std_file.asFile(), 1024, alloc);
+    var db = try HashDBM.init(std_file.asFile(), 1031, alloc);
     defer db.deinit(std.testing.io);
     try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
 
@@ -4292,18 +4346,18 @@ test "HashDBM.Iterator: iterate() from beginning" {
     var iter = try db.iterate(alloc, std.testing.io);
     defer iter.deinit(std.testing.io);
 
-    var count: usize = 0;
-    while (try iter.next(std.testing.io)) |entry| {
-        try std.testing.expect(entry.key.len > 0);
-        try std.testing.expect(entry.value.len > 0);
-        count += 1;
+    // Upstream C++ iterates a=1, b=2, c=3 (tq-hash/oracle_hash2.cc).
+    for ([_][2][]const u8{ .{ "a", "1" }, .{ "b", "2" }, .{ "c", "3" } }) |kv| {
+        const entry = (try iter.next(std.testing.io)).?;
+        try std.testing.expectEqualStrings(kv[0], entry.key);
+        try std.testing.expectEqualStrings(kv[1], entry.value);
     }
-    try std.testing.expectEqual(@as(usize, 3), count);
+    try std.testing.expect((try iter.next(std.testing.io)) == null);
 
     try std.testing.expect(db.close(std.testing.io).isOk());
 }
 
-test "HashDBM.Iterator: iterateFrom(std.testing.io) with lifetime contract" {
+test "HashDBM.Iterator: iterateFrom starts at the given key" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4313,8 +4367,9 @@ test "HashDBM.Iterator: iterateFrom(std.testing.io) with lifetime contract" {
     var full_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/iter3.tkh", .{dir_path});
 
+    // 1031 buckets, a prime, so upstream and the port use the same table.
     const std_file = try file_mod.StdFile.create(alloc);
-    var db = try HashDBM.init(std_file.asFile(), 1024, alloc);
+    var db = try HashDBM.init(std_file.asFile(), 1031, alloc);
     defer db.deinit(std.testing.io);
     try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
 
@@ -4322,30 +4377,37 @@ test "HashDBM.Iterator: iterateFrom(std.testing.io) with lifetime contract" {
     try std.testing.expect(db.set(std.testing.io, "beta", "two", true, null).isOk());
     try std.testing.expect(db.set(std.testing.io, "gamma", "three", true, null).isOk());
 
-    // iterateFrom() at "beta"
-    {
-        var iter = try db.iterateFrom(alloc, std.testing.io, "beta");
-        defer iter.deinit(std.testing.io);
-
-        const first = try iter.next(std.testing.io);
-        try std.testing.expect(first != null);
-        try std.testing.expect(std.mem.startsWith(u8, first.?.key, "b"));
-
-        // Copy before next() to demonstrate lifetime contract
-        const key_copy = try alloc.dupe(u8, first.?.key);
-        defer alloc.free(key_copy);
-        const val_copy = try alloc.dupe(u8, first.?.value);
-        defer alloc.free(val_copy);
-
-        // Second next() — first.?.key is now invalid, copies are safe
-        _ = try iter.next(std.testing.io);
-
-        // Verify copies are still valid
-        try std.testing.expectEqualStrings("beta", key_copy);
-        try std.testing.expectEqualStrings("two", val_copy);
+    // Upstream C++ iterates alpha, gamma, beta; from a jump to "gamma" it
+    // visits gamma, beta (tq-hash/oracle_hash2.cc).
+    var iter = try db.iterateFrom(alloc, std.testing.io, "gamma");
+    defer iter.deinit(std.testing.io);
+    for ([_][2][]const u8{ .{ "gamma", "three" }, .{ "beta", "two" } }) |kv| {
+        const entry = (try iter.next(std.testing.io)).?;
+        try std.testing.expectEqualStrings(kv[0], entry.key);
+        try std.testing.expectEqualStrings(kv[1], entry.value);
     }
-
+    try std.testing.expect((try iter.next(std.testing.io)) == null);
     try std.testing.expect(db.close(std.testing.io).isOk());
+
+    // With one bucket all three keys form one sorted batch, and the jump
+    // must drop the keys before "beta": upstream visits beta, gamma.
+    const one_path = try std.fmt.bufPrint(&full_path_buf, "{s}/iter3-one.tkh", .{dir_path});
+    const one_file = try file_mod.StdFile.create(alloc);
+    var one = try HashDBM.init(one_file.asFile(), 1, alloc);
+    defer one.deinit(std.testing.io);
+    try std.testing.expect(one.open(std.testing.io, one_path, true, .{}).isOk());
+    try std.testing.expect(one.set(std.testing.io, "alpha", "one", true, null).isOk());
+    try std.testing.expect(one.set(std.testing.io, "beta", "two", true, null).isOk());
+    try std.testing.expect(one.set(std.testing.io, "gamma", "three", true, null).isOk());
+    var it1 = try one.iterateFrom(alloc, std.testing.io, "beta");
+    defer it1.deinit(std.testing.io);
+    for ([_][2][]const u8{ .{ "beta", "two" }, .{ "gamma", "three" } }) |kv| {
+        const entry = (try it1.next(std.testing.io)).?;
+        try std.testing.expectEqualStrings(kv[0], entry.key);
+        try std.testing.expectEqualStrings(kv[1], entry.value);
+    }
+    try std.testing.expect((try it1.next(std.testing.io)) == null);
+    try std.testing.expect(one.close(std.testing.io).isOk());
 }
 
 test "HashDBM in-place shrink updates value_size and preserves adjacent records (multi-byte padding)" {
@@ -4404,19 +4466,10 @@ test "HashDBM in-place shrink updates value_size and preserves adjacent records 
     // Read-only processEach sequential scan must traverse multi-byte padded records accurately.
     try std.testing.expect(db.close(io).isOk());
     try std.testing.expect(db.open(io, full_path, false, .{}).isOk());
-    const Counter = struct {
-        seen: usize = 0,
-        pub fn processFull(self: *@This(), _: []const u8, _: []const u8) RecordAction {
-            self.seen += 1;
-            return .noop;
-        }
-        pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
-            return .noop;
-        }
-    };
-    var counter = Counter{};
-    try std.testing.expect(db.processEach(io, &counter, false).isOk());
-    try std.testing.expectEqual(@as(usize, 2), counter.seen);
+    var seq = SeqCollector{};
+    defer seq.deinit();
+    try std.testing.expect(db.processEach(io, &seq, false).isOk());
+    try seq.expectExactly(&.{ .{ "k1", tiny_v }, .{ "k2", neighbor_v } });
     try std.testing.expect(db.close(io).isOk());
 }
 
@@ -4491,20 +4544,12 @@ test "HashDBM reads, scans, updates, and rebuilds legacy 8db376c multi-byte padd
         try std.testing.expect(db.get(io, "k2", &got).isOk());
         try std.testing.expectEqualStrings("value_two", got.items);
 
-        // Sequential read-only scan.
-        const Counter = struct {
-            seen: usize = 0,
-            pub fn processFull(self: *@This(), _: []const u8, _: []const u8) RecordAction {
-                self.seen += 1;
-                return .noop;
-            }
-            pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
-                return .noop;
-            }
-        };
-        var c1 = Counter{};
+        // processEach(writable=false) on the in-place file scans it in
+        // record order.
+        var c1 = SeqCollector{};
+        defer c1.deinit();
         try std.testing.expect(db.processEach(io, &c1, false).isOk());
-        try std.testing.expectEqual(@as(usize, 2), c1.seen);
+        try c1.expectExactly(&.{ .{ "k1", "value_one" }, .{ "k2", "value_two" } });
 
         // Update k1 in place (migrates k1's slot to official format while k2 stays legacy).
         try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
@@ -4515,15 +4560,25 @@ test "HashDBM reads, scans, updates, and rebuilds legacy 8db376c multi-byte padd
         try std.testing.expect(db.get(io, "k2", &got).isOk());
         try std.testing.expectEqualStrings("value_two", got.items);
 
-        var c2 = Counter{};
+        var c2 = SeqCollector{};
+        defer c2.deinit();
         try std.testing.expect(db.processEach(io, &c2, false).isOk());
-        try std.testing.expectEqual(@as(usize, 2), c2.seen);
+        try c2.expectExactly(&.{ .{ "k1", "v1" }, .{ "k2", "value_two" } });
 
-        // Rebuild migrates entire file cleanly.
+        // Rebuild migrates entire file cleanly. The rebuilt record order
+        // follows the port's bucket walk, so check the records by key.
         try std.testing.expect(db.rebuild(io).isOk());
-        var c3 = Counter{};
+        var c3 = SeqCollector{};
+        defer c3.deinit();
         try std.testing.expect(db.processEach(io, &c3, false).isOk());
-        try std.testing.expectEqual(@as(usize, 2), c3.seen);
+        try std.testing.expectEqual(@as(usize, 2), c3.keys.items.len);
+        try std.testing.expectEqual(@as(i64, 2), db.countSimple());
+        got.clearRetainingCapacity();
+        try std.testing.expect(db.get(io, "k1", &got).isOk());
+        try std.testing.expectEqualStrings("v1", got.items);
+        got.clearRetainingCapacity();
+        try std.testing.expect(db.get(io, "k2", &got).isOk());
+        try std.testing.expectEqualStrings("value_two", got.items);
         try std.testing.expect(db.close(io).isOk());
     }
 }
