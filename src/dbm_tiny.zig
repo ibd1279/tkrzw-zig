@@ -2526,6 +2526,70 @@ fn makeInMemoryDB(allocator: std.mem.Allocator) !TinyDBM {
     return TinyDBM.init(std_file.asFile(), 0, allocator);
 }
 
+/// The records of makeScanFixture, sorted: k0=v0 .. k9=v9.
+const scan_fixture_records = [_][]const u8{ "k0=v0", "k1=v1", "k2=v2", "k3=v3", "k4=v4", "k5=v5", "k6=v6", "k7=v7", "k8=v8", "k9=v9" };
+
+/// Ten records in 7 buckets, laid out so a bucket scan has to get every case
+/// right. Upstream PrimaryHash(key, 7) (scratch/tq-tiny-shard-poly/buckets.cc):
+/// k3 -> 0 (first bucket), k1 k5 k6 -> 1, k2 -> 2, k9 -> 3, bucket 4 empty,
+/// k0 -> 5, k4 k7 k8 -> 6 (last bucket, three-record chain).
+fn makeScanFixture(allocator: std.mem.Allocator) !TinyDBM {
+    const std_file = try file_mod.StdFile.create(allocator);
+    var db = try TinyDBM.init(std_file.asFile(), 7, allocator);
+    errdefer db.deinit(std.testing.io);
+    var key_buf: [8]u8 = undefined;
+    var val_buf: [8]u8 = undefined;
+    for (0..10) |i| {
+        const k = try std.fmt.bufPrint(&key_buf, "k{d}", .{i});
+        const v = try std.fmt.bufPrint(&val_buf, "v{d}", .{i});
+        try std.testing.expect(db.set(std.testing.io, k, v, false, null).isOk());
+    }
+    return db;
+}
+
+/// Records seen by a scan, as "key=value", compared as a sorted set because
+/// TinyDBM is unordered.
+const SeenRecords = struct {
+    list: std.ArrayList([]u8) = .empty,
+    failed: bool = false,
+
+    fn add(self: *SeenRecords, key: []const u8, value: []const u8) !void {
+        const rec = try std.fmt.allocPrint(std.testing.allocator, "{s}={s}", .{ key, value });
+        errdefer std.testing.allocator.free(rec);
+        try self.list.append(std.testing.allocator, rec);
+    }
+
+    /// For processors, which cannot return an error.
+    fn addOrFlag(self: *SeenRecords, key: []const u8, value: []const u8) void {
+        self.add(key, value) catch {
+            self.failed = true;
+        };
+    }
+
+    fn expectEqual(self: *SeenRecords, expected: []const []const u8) !void {
+        try std.testing.expect(!self.failed);
+        std.mem.sort([]u8, self.list.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        const same = expected.len == self.list.items.len and for (expected, self.list.items) |e, got| {
+            if (!std.mem.eql(u8, e, got)) break false;
+        } else true;
+        if (!same) {
+            std.debug.print("seen {d} records:", .{self.list.items.len});
+            for (self.list.items) |rec| std.debug.print(" {s}", .{rec});
+            std.debug.print("\n", .{});
+            return error.TestExpectedEqual;
+        }
+    }
+
+    fn deinit(self: *SeenRecords) void {
+        for (self.list.items) |rec| std.testing.allocator.free(rec);
+        self.list.deinit(std.testing.allocator);
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -2637,26 +2701,17 @@ test "overwrite: DUPLICATION_ERROR when overwrite=false" {
     try std.testing.expectEqualStrings("new", value_list.items);
 }
 
-test "iterator: visit all 10 keys" {
+test "iterator: cursor visits every record once with its value" {
     const alloc = std.testing.allocator;
-    var db = try makeInMemoryDB(alloc);
+    var db = try makeScanFixture(alloc);
     defer db.deinit(std.testing.io);
-
-    var key_buf: [16]u8 = undefined;
-    var val_buf: [16]u8 = undefined;
-    for (0..10) |i| {
-        const k = try std.fmt.bufPrint(&key_buf, "k{d}", .{i});
-        const v = try std.fmt.bufPrint(&val_buf, "v{d}", .{i});
-        _ = db.set(std.testing.io, k, v, true, null);
-    }
 
     var iter = try db.makeCursor(std.testing.io);
     defer iter.deinit(std.testing.io);
+    try std.testing.expect(iter.first(std.testing.io).isOk());
 
-    var st = iter.first(std.testing.io);
-    try std.testing.expect(st.isOk());
-
-    var seen: u32 = 0;
+    var seen: SeenRecords = .{};
+    defer seen.deinit();
     var iter_k: std.ArrayList(u8) = .empty;
     defer iter_k.deinit(alloc);
     var iter_v: std.ArrayList(u8) = .empty;
@@ -2665,12 +2720,13 @@ test "iterator: visit all 10 keys" {
         const get_st = iter.get(std.testing.io, &iter_k, &iter_v);
         if (get_st.code == .NOT_FOUND_ERROR) break;
         try std.testing.expect(get_st.isOk());
-        seen += 1;
-        st = iter.next(std.testing.io);
+        try seen.add(iter_k.items, iter_v.items);
+        const st = iter.next(std.testing.io);
         if (st.code == .NOT_FOUND_ERROR) break;
         try std.testing.expect(st.isOk());
     }
-    try std.testing.expectEqual(@as(u32, 10), seen);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, iter.get(std.testing.io, &iter_k, &iter_v).code);
+    try seen.expectEqual(&scan_fixture_records);
 }
 
 test "iterator: jump to existing key" {
@@ -2742,38 +2798,36 @@ test "persistence: set, close, reopen, verify" {
     }
 }
 
-test "processEach: count visits" {
+test "processEach: visits every record once with its value" {
     const alloc = std.testing.allocator;
-    var db = try makeInMemoryDB(alloc);
+    var db = try makeScanFixture(alloc);
     defer db.deinit(std.testing.io);
 
-    for (0..5) |i| {
-        var kb: [8]u8 = undefined;
-        var vb: [8]u8 = undefined;
-        const k = try std.fmt.bufPrint(&kb, "k{d}", .{i});
-        const v = try std.fmt.bufPrint(&vb, "v{d}", .{i});
-        _ = db.set(std.testing.io, k, v, true, null);
-    }
-
-    const Counter = struct {
-        count: usize = 0,
+    const Collector = struct {
+        seen: *SeenRecords,
+        empty_calls: usize = 0,
 
         pub fn processFull(self: *@This(), key: []const u8, value: []const u8) RecordAction {
-            _ = key;
-            _ = value;
-            self.count += 1;
+            self.seen.addOrFlag(key, value);
             return .noop;
         }
         pub fn processEmpty(self: *@This(), key: []const u8) RecordAction {
-            _ = self;
             _ = key;
+            self.empty_calls += 1;
             return .noop;
         }
     };
 
-    var counter = Counter{};
-    _ = try db.processEach(std.testing.io, Counter, &counter, false);
-    try std.testing.expectEqual(@as(usize, 5), counter.count);
+    // Both the read-only and the writable scan; upstream calls ProcessEmpty
+    // once before and once after the records (tkrzw_dbm_tiny.cc:344-376).
+    for ([_]bool{ false, true }) |writable| {
+        var seen: SeenRecords = .{};
+        defer seen.deinit();
+        var collector = Collector{ .seen = &seen };
+        try std.testing.expect((try db.processEach(std.testing.io, Collector, &collector, writable)).isOk());
+        try seen.expectEqual(&scan_fixture_records);
+        try std.testing.expectEqual(@as(usize, 2), collector.empty_calls);
+    }
 }
 
 test "clear: count drops to zero" {
@@ -3523,99 +3577,49 @@ test "TinyDBM.*Multi: bulk set/get/remove/append" {
     try std.testing.expectEqualStrings("val3_appended", got);
 }
 
-test "TinyDBM.Iterator: iterate() visits all records" {
+test "TinyDBM.Iterator: iterate() visits every record once with its value" {
     const alloc = std.testing.allocator;
-    var db = try makeInMemoryDB(alloc);
+    var db = try makeScanFixture(alloc);
     defer db.deinit(std.testing.io);
-
-    // Insert 5 records.
-    for (0..5) |i| {
-        var kb: [16]u8 = undefined;
-        var vb: [16]u8 = undefined;
-        const k = try std.fmt.bufPrint(&kb, "key{d}", .{i});
-        const v = try std.fmt.bufPrint(&vb, "val{d}", .{i});
-        _ = db.set(std.testing.io, k, v, true, null);
-    }
 
     var iter = try db.iterate(alloc, std.testing.io);
     defer iter.deinit(std.testing.io);
 
-    var count: usize = 0;
-    while (try iter.next(std.testing.io)) |entry| {
-        _ = entry.key;
-        _ = entry.value;
-        count += 1;
+    var seen: SeenRecords = .{};
+    defer seen.deinit();
+    while (try iter.next(std.testing.io)) |entry| try seen.add(entry.key, entry.value);
+    try seen.expectEqual(&scan_fixture_records);
+    try std.testing.expect(try iter.next(std.testing.io) == null);
+}
+
+test "TinyDBM.Iterator: iterateFrom() starts at the exact key; a missing key yields nothing" {
+    // Upstream Jump needs an exact match (tkrzw_dbm_tiny.cc:778-797). One
+    // bucket puts every key in one chain, newest first (c, b, a), so
+    // starting at "b" has to skip "c". Upstream C++ gives b=2 then a=1, and
+    // NOT_FOUND_ERROR for a missing key (scratch/tq-tiny-shard-poly/oracle.cc).
+    const alloc = std.testing.allocator;
+    const std_file = try file_mod.StdFile.create(alloc);
+    var db = try TinyDBM.init(std_file.asFile(), 1, alloc);
+    defer db.deinit(std.testing.io);
+    for ([_][2][]const u8{ .{ "a", "1" }, .{ "b", "2" }, .{ "c", "3" } }) |kv|
+        try std.testing.expect(db.set(std.testing.io, kv[0], kv[1], false, null).isOk());
+
+    {
+        var iter = try db.iterateFrom(alloc, std.testing.io, "b");
+        defer iter.deinit(std.testing.io);
+        const first = (try iter.next(std.testing.io)) orelse return error.TestExpectedRecord;
+        try std.testing.expectEqualStrings("b", first.key);
+        try std.testing.expectEqualStrings("2", first.value);
+        const second = (try iter.next(std.testing.io)) orelse return error.TestExpectedRecord;
+        try std.testing.expectEqualStrings("a", second.key);
+        try std.testing.expectEqualStrings("1", second.value);
+        try std.testing.expect(try iter.next(std.testing.io) == null);
     }
-    try std.testing.expectEqual(@as(usize, 5), count);
-}
-
-test "TinyDBM.Iterator: iterateFrom() starts at correct key" {
-    const alloc = std.testing.allocator;
-    var db = try makeInMemoryDB(alloc);
-    defer db.deinit(std.testing.io);
-
-    _ = db.set(std.testing.io, "apple", "a", true, null);
-    _ = db.set(std.testing.io, "banana", "b", true, null);
-    _ = db.set(std.testing.io, "cherry", "c", true, null);
-
-    var iter = try db.iterateFrom(alloc, std.testing.io, "banana");
-    defer iter.deinit(std.testing.io);
-
-    const first = try iter.next(std.testing.io);
-    try std.testing.expect(first != null);
-    // Note: TinyDBM is unordered, so we can only verify that we got *a* record.
-    // The jump() call ensures we're positioned at or after the key if it exists.
-    const key_copy = try alloc.dupe(u8, first.?.key);
-    defer alloc.free(key_copy);
-    // Second next() — first.?.key is now invalid, key_copy is safe.
-    _ = try iter.next(std.testing.io);
-}
-
-test "TinyDBM.Iterator: basic iteration" {
-    const alloc = std.testing.allocator;
-    var db = try makeInMemoryDB(alloc);
-    defer db.deinit(std.testing.io);
-
-    _ = db.set(std.testing.io, "a", "1", true, null);
-    _ = db.set(std.testing.io, "b", "2", true, null);
-    _ = db.set(std.testing.io, "c", "3", true, null);
-
-    var iter = try db.iterate(alloc, std.testing.io);
-    defer iter.deinit(std.testing.io);
-    
-    var count: usize = 0;
-    while (try iter.next(std.testing.io)) |entry| {
-        _ = entry.key;
-        _ = entry.value;
-        count += 1;
+    {
+        var iter = try db.iterateFrom(alloc, std.testing.io, "bb");
+        defer iter.deinit(std.testing.io);
+        try std.testing.expect(try iter.next(std.testing.io) == null);
     }
-    try std.testing.expectEqual(3, count);
-}
-
-test "TinyDBM.Iterator: iterateFrom and lifetime contract" {
-    const alloc = std.testing.allocator;
-    var db = try makeInMemoryDB(alloc);
-    defer db.deinit(std.testing.io);
-
-    _ = db.set(std.testing.io, "a", "1", true, null);
-    _ = db.set(std.testing.io, "b", "2", true, null);
-    _ = db.set(std.testing.io, "c", "3", true, null);
-
-    var iter = try db.iterateFrom(alloc, std.testing.io, "b");
-    defer iter.deinit(std.testing.io);
-    
-    const first = try iter.next(std.testing.io);
-    try std.testing.expect(first != null);
-    try std.testing.expect(std.mem.startsWith(u8, first.?.key, "b"));
-    
-    // Copy before next() to demonstrate lifetime contract.
-    const key_copy = try alloc.dupe(u8, first.?.key);
-    defer alloc.free(key_copy);
-    
-    // Second next() — first.?.key is now invalid.
-    _ = try iter.next(std.testing.io);
-    // key_copy is still valid here.
-    try std.testing.expect(key_copy.len > 0);
 }
 
 /// The value an increment processor hands back is stored by the database
