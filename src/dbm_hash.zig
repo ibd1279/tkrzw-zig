@@ -664,9 +664,14 @@ const HashDBMImpl = struct {
     update_logger: ?*dbm_mod.UpdateLogger = null,
     iterators: std.ArrayListUnmanaged(*HashDBMIteratorImpl) = .empty,
     mutex: std.Io.RwLock = .init,
+    lock_timeout_ns: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1),
     record_mutex: thread_util.HashMutex,
     cyclic_magic: u8 = 0,
     closure_flags: u8 = 0,
+
+    fn lockPolicy(self: *const HashDBMImpl, io: std.Io) thread_util.LockPolicy {
+        return thread_util.LockPolicy.fromTimeoutNs(io, self.lock_timeout_ns.load(.monotonic));
+    }
 
     fn isZlib(self: *const HashDBMImpl) bool {
         return (self.static_flags & STATIC_FLAG_RECORD_COMP_EXTRA) == STATIC_FLAG_RECORD_COMP_ZLIB;
@@ -700,7 +705,7 @@ const HashDBMImpl = struct {
 
     fn deinit(self: *HashDBMImpl, io: std.Io) void {
         if (self.open) {
-            _ = self.closeImpl(io);
+            _ = self.closeImplWithPolicy(io, .blocking);
         }
         // Orphan iterators.
         for (self.iterators.items) |iter| {
@@ -714,7 +719,8 @@ const HashDBMImpl = struct {
     }
 
     fn openImpl(self: *HashDBMImpl, io: std.Io, path: []const u8, writable: bool, options: file_mod.OpenOptions, params_opt: ?HashDBM.TuningParameters) Status {
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         if (self.open) {
@@ -1114,7 +1120,12 @@ const HashDBMImpl = struct {
     }
 
     fn closeImpl(self: *HashDBMImpl, io: std.Io) Status {
-        self.mutex.lockUncancelable(io);
+        return self.closeImplWithPolicy(io, self.lockPolicy(io));
+    }
+
+    fn closeImplWithPolicy(self: *HashDBMImpl, io: std.Io, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         if (!self.open) {
@@ -1623,15 +1634,18 @@ const HashDBMImpl = struct {
     }
 
     fn process(self: *HashDBMImpl, io: std.Io, key: []const u8, proc: anytype, writable: bool) Status {
-        self.mutex.lockSharedUncancelable(io);
+        const policy = self.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (writable and !self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
         if (writable and !self.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
-        const bucket_index = if (writable)
-            self.record_mutex.lockOne(key)
+        const bucket_index = (if (writable)
+            self.record_mutex.lockOneWithPolicy(key, io, policy)
         else
-            self.record_mutex.lockOneShared(key);
+            self.record_mutex.lockOneSharedWithPolicy(key, io, policy)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer if (writable)
             self.record_mutex.unlockOne(bucket_index)
         else
@@ -1647,16 +1661,24 @@ const HashDBMImpl = struct {
         procs: []const *P,
         writable: bool,
     ) Status {
-        self.mutex.lockSharedUncancelable(io);
+        const policy = self.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (writable and !self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
         if (writable and !self.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy database");
 
         const bucket_indices = if (writable)
-            self.record_mutex.lockMulti(keys, self.allocator) catch return Status.init(.SYSTEM_ERROR)
+            self.record_mutex.lockMultiWithPolicy(keys, self.allocator, io, policy) catch |err| switch (err) {
+                error.OutOfMemory => return Status.init(.SYSTEM_ERROR),
+                error.WouldBlock, error.TimedOut => |le| return thread_util.lockErrorToStatus(le),
+            }
         else
-            self.record_mutex.lockMultiShared(keys, self.allocator) catch return Status.init(.SYSTEM_ERROR);
+            self.record_mutex.lockMultiSharedWithPolicy(keys, self.allocator, io, policy) catch |err| switch (err) {
+                error.OutOfMemory => return Status.init(.SYSTEM_ERROR),
+                error.WouldBlock, error.TimedOut => |le| return thread_util.lockErrorToStatus(le),
+            };
         defer self.allocator.free(bucket_indices);
         defer if (writable)
             self.record_mutex.unlockMulti(bucket_indices)
@@ -1672,7 +1694,9 @@ const HashDBMImpl = struct {
     }
 
     fn processFirst(self: *HashDBMImpl, io: std.Io, proc: anytype, writable: bool) Status {
-        self.mutex.lockSharedUncancelable(io);
+        const policy = self.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
 
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
@@ -1692,10 +1716,11 @@ const HashDBMImpl = struct {
             // Per-bucket record lock, mirroring the official ScopedHashLock:
             // exclusive for writable processing, shared for read-only, held
             // across the chain walk and the ProcessImpl call.
-            const locked = if (writable)
-                self.record_mutex.lockOneByIndex(bucket_index)
+            const locked = (if (writable)
+                self.record_mutex.lockOneByIndexWithPolicy(bucket_index, io, policy)
             else
-                self.record_mutex.lockOneSharedByIndex(bucket_index);
+                self.record_mutex.lockOneSharedByIndexWithPolicy(bucket_index, io, policy)) catch |err|
+                return thread_util.lockErrorToStatus(err);
             if (!locked) return Status.init(.SYSTEM_ERROR);
             const st = self.processFirstBucket(io, proc, writable, bucket_index, &dead_keys);
             if (writable) {
@@ -1753,7 +1778,9 @@ const HashDBMImpl = struct {
     }
 
     fn processEach(self: *HashDBMImpl, io: std.Io, proc: anytype, writable: bool) Status {
-        self.mutex.lockSharedUncancelable(io);
+        const policy = self.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
 
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
@@ -1764,9 +1791,11 @@ const HashDBMImpl = struct {
         // for the entire scan (exclusive when writable), so concurrent
         // single-key process() calls cannot interleave chain mutations.
         if (writable) {
-            self.record_mutex.lockAll();
+            self.record_mutex.lockAllWithPolicy(io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
         } else {
-            self.record_mutex.lockAllShared();
+            self.record_mutex.lockAllSharedWithPolicy(io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
         }
         defer {
             if (writable) {
@@ -1879,7 +1908,8 @@ const HashDBMImpl = struct {
     }
 
     fn clearImpl(self: *HashDBMImpl, io: std.Io) Status {
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
@@ -1909,7 +1939,8 @@ const HashDBMImpl = struct {
     }
 
     fn synchronizeImpl(self: *HashDBMImpl, io: std.Io, hard: bool) Status {
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
@@ -1948,7 +1979,8 @@ const HashDBMImpl = struct {
     }
 
     fn rebuildImpl(self: *HashDBMImpl, io: std.Io, params: HashDBM.TuningParameters, skip_broken_records: bool, sync_hard: bool) Status {
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
@@ -2613,10 +2645,12 @@ const HashDBMImpl = struct {
 
         // Per-key record lock around ProcessImpl, mirroring the official
         // ScopedHashLock: exclusive when writable, shared otherwise.
-        const locked = if (writable)
-            self.record_mutex.lockOneByIndex(bucket_index)
+        const policy = self.lockPolicy(io);
+        const locked = (if (writable)
+            self.record_mutex.lockOneByIndexWithPolicy(bucket_index, io, policy)
         else
-            self.record_mutex.lockOneSharedByIndex(bucket_index);
+            self.record_mutex.lockOneSharedByIndexWithPolicy(bucket_index, io, policy)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         if (!locked) return Status.init(.SYSTEM_ERROR);
         const pst = self.processImpl(io, first_key, &wrapper, writable, bucket_index);
         if (writable) {
@@ -2664,7 +2698,9 @@ const HashDBMImpl = struct {
         };
         const bucket_index: i64 = @intCast(hash_util.primaryHash(first_key, @intCast(self.num_buckets)));
         // Shared record lock around the read, as in iterProcess.
-        if (!self.record_mutex.lockOneSharedByIndex(bucket_index)) {
+        const locked = self.record_mutex.lockOneSharedByIndexWithPolicy(bucket_index, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
+        if (!locked) {
             return Status.init(.SYSTEM_ERROR);
         }
         const pst = self.processImpl(io, first_key, &proc, false, bucket_index);
@@ -2962,8 +2998,17 @@ pub const HashDBM = struct {
 
     /// Switches the open database to appending update mode, updating the on-disk header.
     /// Matches C++ HashDBM::SetUpdateModeAppending().
+    pub fn setLockTimeoutNs(self: *HashDBM, timeout_ns: i64) void {
+        self.impl.lock_timeout_ns.store(timeout_ns, .monotonic);
+    }
+
+    pub fn getLockTimeoutNs(self: *const HashDBM) i64 {
+        return self.impl.lock_timeout_ns.load(.monotonic);
+    }
+
     pub fn setUpdateModeAppending(self: *HashDBM, io: std.Io) Status {
-        self.impl.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (!self.impl.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
@@ -2992,7 +3037,8 @@ pub const HashDBM = struct {
     /// the valid record area. Matches C++ HashDBM::ValidateHashBuckets().
     pub fn validateHashBuckets(self: *HashDBM, io: std.Io) Status {
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
-        self.impl.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         const max_chain_len = self.impl.num_records.load(.acquire) + 1;
@@ -3025,7 +3071,8 @@ pub const HashDBM = struct {
     /// Matches C++ HashDBM::ValidateRecords().
     pub fn validateRecords(self: *HashDBM, io: std.Io, record_base_arg: i64, end_offset_arg: i64) Status {
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
-        self.impl.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
 
@@ -3254,21 +3301,24 @@ pub const HashDBM = struct {
         // synchronize or rebuild holds it exclusively.
         pub fn first(self: *Cursor, io: std.Io) Status {
             const dbm = self.impl.dbm orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
-            dbm.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer dbm.mutex.unlockShared(io);
             return dbm.iterFirst(io, self.impl);
         }
 
         pub fn jump(self: *Cursor, io: std.Io, key: []const u8) Status {
             const dbm = self.impl.dbm orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
-            dbm.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer dbm.mutex.unlockShared(io);
             return dbm.iterJump(io, self.impl, key);
         }
 
         pub fn next(self: *Cursor, io: std.Io) Status {
             const dbm = self.impl.dbm orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
-            dbm.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer dbm.mutex.unlockShared(io);
             return dbm.iterNext(io, self.impl);
         }
@@ -3303,14 +3353,16 @@ pub const HashDBM = struct {
 
         pub fn process(self: *Cursor, io: std.Io, proc: anytype, writable: bool) Status {
             const dbm = self.impl.dbm orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
-            dbm.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer dbm.mutex.unlockShared(io);
             return dbm.iterProcess(io, self.impl, proc, writable);
         }
 
         pub fn get(self: *Cursor, io: std.Io, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
             const dbm = self.impl.dbm orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
-            dbm.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer dbm.mutex.unlockShared(io);
             return dbm.iterGet(io, self.impl, key_out, value_out);
         }
@@ -3415,7 +3467,7 @@ pub const HashDBM = struct {
             .keys = .empty,
             .allocator = self.allocator,
         };
-        self.impl.mutex.lockUncancelable(io);
+        try thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io));
         self.impl.iterators.append(self.allocator, iter_impl) catch {
             self.impl.mutex.unlock(io);
             self.allocator.destroy(iter_impl);
@@ -3493,7 +3545,7 @@ pub const HashDBM = struct {
     /// Returns a list of property name/value pairs describing the database.
     /// Caller owns the returned list and all strings within it.
     pub fn inspect(self: *HashDBM, allocator: std.mem.Allocator, io: std.Io) !std.ArrayList([2][]u8) {
-        self.impl.mutex.lockSharedUncancelable(io);
+        try thread_util.acquireRwLockShared(&self.impl.mutex, io, self.impl.lockPolicy(io));
         defer self.impl.mutex.unlockShared(io);
         var list: std.ArrayList([2][]u8) = .empty;
         errdefer {
@@ -6525,4 +6577,53 @@ test "HashDBM: CRC-8/16/32, Zlib, unsupported compression rejection, and strict 
             try std.testing.expectEqual(Code.BROKEN_DATA_ERROR, db.open(io, ap_path, false, .{}).code);
         }
     }
+}
+
+test "HashDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB and bucket locks (#13, #46)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(dir_path);
+    const db_path = try std.fmt.allocPrint(alloc, "{s}/lock_policy.tkh", .{dir_path});
+    defer alloc.free(db_path);
+
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try HashDBM.init(sf.asFile(), 31, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, db_path, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+
+    db.setLockTimeoutNs(0);
+    try std.testing.expectEqual(@as(i64, 0), db.getLockTimeoutNs());
+
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+
+    // 1. Contended outer DB mutex.
+    db.impl.mutex.lockUncancelable(io);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.get(io, "k1", &val).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k2", "v2", true, null).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.remove(io, "k1").code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.clear(io).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.rebuild(io).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.synchronize(io, false).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.validateRecords(io, -1, -1).code);
+    db.impl.mutex.unlock(io);
+
+    // 2. Contended bucket slot lock (HashMutex).
+    const held_bucket = db.impl.record_mutex.lockOne("k1");
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.get(io, "k1", &val).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k1", "v2", true, null).code);
+    db.setLockTimeoutNs(2_000_000);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.remove(io, "k1").code);
+    db.impl.record_mutex.unlockOne(held_bucket);
+
+    // 3. Database remains healthy and untouched.
+    db.setLockTimeoutNs(0);
+    try std.testing.expect(db.isHealthy());
+    try std.testing.expect(db.get(io, "k1", &val).isOk());
+    try std.testing.expectEqualStrings("v1", val.items);
+    try std.testing.expect(db.close(io).isOk());
 }

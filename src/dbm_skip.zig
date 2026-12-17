@@ -1269,7 +1269,7 @@ const SkipDBMIteratorImpl = struct {
             .allocator = allocator,
         };
 
-        dbm.mutex.lockUncancelable(io);
+        try thread_util.acquireRwLock(&dbm.mutex, io, dbm.lockPolicy(io));
         dbm.iterators.append(allocator, self) catch {
             dbm.mutex.unlock(io);
             return error.OutOfMemory;
@@ -1669,8 +1669,13 @@ const SkipDBMImpl = struct {
     old_eff_data_size: i64,
     iterators: std.ArrayListUnmanaged(*SkipDBMIteratorImpl) = .empty,
     mutex: std.Io.RwLock = .init,
+    lock_timeout_ns: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1),
     update_logger: ?*UpdateLogger,
     allocator: std.mem.Allocator,
+
+    fn lockPolicy(self: *const SkipDBMImpl, io: std.Io) thread_util.LockPolicy {
+        return thread_util.LockPolicy.fromTimeoutNs(io, self.lock_timeout_ns.load(.monotonic));
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -1700,7 +1705,8 @@ fn applyTuningParameters(impl: *SkipDBMImpl, params: TuningParameters) void {
 }
 
 fn openAdvancedImpl(impl: *SkipDBMImpl, io: std.Io, path: []const u8, writable: bool, options: OpenOptions, params: TuningParameters) Status {
-    impl.mutex.lockUncancelable(io);
+    thread_util.acquireRwLock(&impl.mutex, io, impl.lockPolicy(io)) catch |err|
+        return thread_util.lockErrorToStatus(err);
     defer impl.mutex.unlock(io);
 
     if (impl.open) {
@@ -1836,7 +1842,12 @@ fn openAdvancedImpl(impl: *SkipDBMImpl, io: std.Io, path: []const u8, writable: 
 }
 
 fn closeImplImpl(impl: *SkipDBMImpl, io: std.Io) Status {
-    impl.mutex.lockUncancelable(io);
+    return closeImplWithPolicy(impl, io, impl.lockPolicy(io));
+}
+
+fn closeImplWithPolicy(impl: *SkipDBMImpl, io: std.Io, policy: thread_util.LockPolicy) Status {
+    thread_util.acquireRwLock(&impl.mutex, io, policy) catch |err|
+        return thread_util.lockErrorToStatus(err);
     defer impl.mutex.unlock(io);
 
     if (!impl.open) {
@@ -2673,55 +2684,86 @@ pub const SkipDBM = struct {
         // methods are also called from processFirst/processEach which already
         // hold the outer mutex.
         pub fn first(self: *Cursor, io: std.Io) Status {
-            if (self.impl.dbm) |dbm| { dbm.mutex.lockSharedUncancelable(io); defer dbm.mutex.unlockShared(io); return self.impl.first(); }
+            if (self.impl.dbm) |dbm| {
+                thread_util.acquireRwLockShared(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err| return thread_util.lockErrorToStatus(err);
+                defer dbm.mutex.unlockShared(io);
+                return self.impl.first();
+            }
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned cursor");
         }
 
         pub fn last(self: *Cursor, io: std.Io) Status {
-            if (self.impl.dbm) |dbm| { dbm.mutex.lockSharedUncancelable(io); defer dbm.mutex.unlockShared(io); return self.impl.last(io); }
+            if (self.impl.dbm) |dbm| {
+                thread_util.acquireRwLockShared(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err| return thread_util.lockErrorToStatus(err);
+                defer dbm.mutex.unlockShared(io);
+                return self.impl.last(io);
+            }
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned cursor");
         }
 
         pub fn jump(self: *Cursor, io: std.Io, key: []const u8) Status {
-            if (self.impl.dbm) |dbm| { dbm.mutex.lockSharedUncancelable(io); defer dbm.mutex.unlockShared(io); return self.impl.jump( io,key); }
+            if (self.impl.dbm) |dbm| {
+                thread_util.acquireRwLockShared(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err| return thread_util.lockErrorToStatus(err);
+                defer dbm.mutex.unlockShared(io);
+                return self.impl.jump(io, key);
+            }
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned cursor");
         }
 
         pub fn jumpLower(self: *Cursor, io: std.Io, key: []const u8, inclusive: bool) Status {
-            if (self.impl.dbm) |dbm| { dbm.mutex.lockSharedUncancelable(io); defer dbm.mutex.unlockShared(io); return self.impl.jumpLower( io,key, inclusive); }
+            if (self.impl.dbm) |dbm| {
+                thread_util.acquireRwLockShared(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err| return thread_util.lockErrorToStatus(err);
+                defer dbm.mutex.unlockShared(io);
+                return self.impl.jumpLower(io, key, inclusive);
+            }
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned cursor");
         }
 
         pub fn jumpUpper(self: *Cursor, io: std.Io, key: []const u8, inclusive: bool) Status {
-            if (self.impl.dbm) |dbm| { dbm.mutex.lockSharedUncancelable(io); defer dbm.mutex.unlockShared(io); return self.impl.jumpUpper( io,key, inclusive); }
+            if (self.impl.dbm) |dbm| {
+                thread_util.acquireRwLockShared(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err| return thread_util.lockErrorToStatus(err);
+                defer dbm.mutex.unlockShared(io);
+                return self.impl.jumpUpper(io, key, inclusive);
+            }
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned cursor");
         }
 
         pub fn next(self: *Cursor, io: std.Io) Status {
-            if (self.impl.dbm) |dbm| { dbm.mutex.lockSharedUncancelable(io); defer dbm.mutex.unlockShared(io); return self.impl.next(io); }
+            if (self.impl.dbm) |dbm| {
+                thread_util.acquireRwLockShared(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err| return thread_util.lockErrorToStatus(err);
+                defer dbm.mutex.unlockShared(io);
+                return self.impl.next(io);
+            }
             return Status.init(.NOT_FOUND_ERROR);
         }
 
         pub fn previous(self: *Cursor, io: std.Io) Status {
-            if (self.impl.dbm) |dbm| { dbm.mutex.lockSharedUncancelable(io); defer dbm.mutex.unlockShared(io); return self.impl.previous(io); }
+            if (self.impl.dbm) |dbm| {
+                thread_util.acquireRwLockShared(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err| return thread_util.lockErrorToStatus(err);
+                defer dbm.mutex.unlockShared(io);
+                return self.impl.previous(io);
+            }
             return Status.init(.NOT_FOUND_ERROR);
         }
 
         pub fn get(self: *Cursor, io: std.Io, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
-            if (self.impl.dbm) |dbm| { dbm.mutex.lockSharedUncancelable(io); defer dbm.mutex.unlockShared(io); return self.impl.get( io,key_out, value_out); }
+            if (self.impl.dbm) |dbm| {
+                thread_util.acquireRwLockShared(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err| return thread_util.lockErrorToStatus(err);
+                defer dbm.mutex.unlockShared(io);
+                return self.impl.get(io, key_out, value_out);
+            }
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned cursor");
         }
 
         pub fn process(self: *Cursor, io: std.Io, comptime P: type, proc: *P, writable: bool) Status {
             if (self.impl.dbm) |dbm| {
-                // Each lock is held in the branch that calls process: a defer
-                // inside an if-block runs when that block ends, not at return.
+                const policy = dbm.lockPolicy(io);
                 if (writable) {
-                    dbm.mutex.lockUncancelable(io);
+                    thread_util.acquireRwLock(&dbm.mutex, io, policy) catch |err| return thread_util.lockErrorToStatus(err);
                     defer dbm.mutex.unlock(io);
                     return self.impl.process(io, P, proc, true);
                 }
-                dbm.mutex.lockSharedUncancelable(io);
+                thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err| return thread_util.lockErrorToStatus(err);
                 defer dbm.mutex.unlockShared(io);
                 return self.impl.process(io, P, proc, false);
             }
@@ -2730,7 +2772,7 @@ pub const SkipDBM = struct {
 
         pub fn set(self: *Cursor, io: std.Io, value: []const u8, old_key: ?*std.ArrayList(u8), old_value: ?*std.ArrayList(u8)) Status {
             if (self.impl.dbm) |dbm| {
-                dbm.mutex.lockUncancelable(io);
+                thread_util.acquireRwLock(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err| return thread_util.lockErrorToStatus(err);
                 defer dbm.mutex.unlock(io);
                 return self.impl.iterSet(io, value, old_key, old_value);
             }
@@ -2739,7 +2781,7 @@ pub const SkipDBM = struct {
 
         pub fn remove(self: *Cursor, io: std.Io, old_key: ?*std.ArrayList(u8), old_value: ?*std.ArrayList(u8)) Status {
             if (self.impl.dbm) |dbm| {
-                dbm.mutex.lockUncancelable(io);
+                thread_util.acquireRwLock(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err| return thread_util.lockErrorToStatus(err);
                 defer dbm.mutex.unlock(io);
                 return self.impl.iterRemove(io, old_key, old_value);
             }
@@ -2926,32 +2968,44 @@ pub const SkipDBM = struct {
         return openAdvancedImpl(self.impl, io, path, writable, options, params);
     }
 
+    pub fn setLockTimeoutNs(self: *SkipDBM, timeout_ns: i64) void {
+        self.impl.lock_timeout_ns.store(timeout_ns, .monotonic);
+    }
+
+    pub fn getLockTimeoutNs(self: *const SkipDBM) i64 {
+        return self.impl.lock_timeout_ns.load(.monotonic);
+    }
+
     pub fn close(self: *SkipDBM, io: std.Io) Status {
         return closeImplImpl(self.impl, io);
     }
 
     pub fn get(self: *SkipDBM, io: std.Io, key: []const u8, value_out: ?*std.ArrayList(u8)) Status {
-        self.impl.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
         return getImpl(self.impl, io, key, value_out);
     }
 
     pub fn set(self: *SkipDBM, io: std.Io, key: []const u8, value: []const u8, overwrite: bool, old_value: ?*std.ArrayList(u8)) Status {
-        self.impl.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
         if (old_value != null) _ = getImpl(self.impl, io, key, old_value);
         return setImpl(self.impl, io, key, value, overwrite);
     }
 
     pub fn remove(self: *SkipDBM, io: std.Io, key: []const u8, old_value: ?*std.ArrayList(u8)) Status {
-        self.impl.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
         if (old_value != null) _ = getImpl(self.impl, io, key, old_value);
         return removeImpl(self.impl, io, key);
     }
 
     pub fn append(self: *SkipDBM, io: std.Io, key: []const u8, value: []const u8, delim: []const u8) Status {
-        self.impl.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
 
         var existing_buf: std.ArrayList(u8) = .empty;
@@ -3128,7 +3182,8 @@ pub const SkipDBM = struct {
     }
 
     pub fn setDatabaseType(self: *SkipDBM, io: std.Io, db_type: u32) Status {
-        self.impl.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (!self.impl.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
@@ -3175,7 +3230,8 @@ pub const SkipDBM = struct {
     /// verifying each record's magic byte, size fields, and that no record extends
     /// past the end of file. Matches C++ SkipDBM::ValidateRecords().
     pub fn validateRecords(self: *SkipDBM, io: std.Io) Status {
-        self.impl.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         const file_sz = self.impl.file.getSizeSimple();
@@ -3198,7 +3254,8 @@ pub const SkipDBM = struct {
     }
 
     pub fn clear(self: *SkipDBM, io: std.Io) Status {
-        self.impl.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
 
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
@@ -3256,7 +3313,8 @@ pub const SkipDBM = struct {
     pub fn rebuildAdvanced(self: *SkipDBM, io: std.Io, params: TuningParameters, skip_broken: bool, sync_hard: bool) Status {
         _ = skip_broken;
         {
-            self.impl.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.impl.mutex.unlock(io);
 
             if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
@@ -3361,7 +3419,8 @@ pub const SkipDBM = struct {
     }
 
     pub fn synchronizeAdvanced(self: *SkipDBM, io: std.Io, hard: bool, reducer: ?ReducerType) Status {
-        self.impl.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
 
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
@@ -3404,7 +3463,8 @@ pub const SkipDBM = struct {
         if (!self.impl.writable) {
             return Status.initMsg(.PRECONDITION_ERROR, "not writable");
         }
-        self.impl.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
 
         discardStorageImpl(self.impl, io);
@@ -3412,7 +3472,8 @@ pub const SkipDBM = struct {
     }
 
     pub fn getByIndex(self: *SkipDBM, io: std.Io, index: i64, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
-        self.impl.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
 
         if (index < 0 or index >= self.impl.num_records) {
@@ -3452,10 +3513,13 @@ pub const SkipDBM = struct {
     }
 
     pub fn processFirst(self: *SkipDBM, io: std.Io, comptime P: type, proc: *P, writable: bool) Status {
+        const policy = self.impl.lockPolicy(io);
         if (writable) {
-            self.impl.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
         } else {
-            self.impl.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&self.impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
         }
         defer {
             if (writable) {
@@ -3493,10 +3557,13 @@ pub const SkipDBM = struct {
     }
 
     pub fn processEach(self: *SkipDBM, io: std.Io, comptime P: type, proc: *P, writable: bool) Status {
+        const policy = self.impl.lockPolicy(io);
         if (writable) {
-            self.impl.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
         } else {
-            self.impl.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&self.impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
         }
         defer {
             if (writable) {
@@ -3551,10 +3618,13 @@ pub const SkipDBM = struct {
     }
 
     pub fn processMulti(self: *SkipDBM, io: std.Io, comptime P: type, keys: []const []const u8, procs: []const *P, writable: bool) Status {
+        const policy = self.impl.lockPolicy(io);
         if (writable) {
-            self.impl.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
         } else {
-            self.impl.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&self.impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
         }
         defer {
             if (writable) {
@@ -3618,7 +3688,7 @@ pub const SkipDBM = struct {
     }
 
     pub fn inspect(self: *SkipDBM, allocator: std.mem.Allocator, io: std.Io) !std.ArrayList([2][]u8) {
-        self.impl.mutex.lockSharedUncancelable(io);
+        try thread_util.acquireRwLockShared(&self.impl.mutex, io, self.impl.lockPolicy(io));
         defer self.impl.mutex.unlockShared(io);
 
         var result: std.ArrayList([2][]u8) = .empty;
@@ -3722,7 +3792,8 @@ pub const SkipDBM = struct {
     }
 
     pub fn mergeSkipDatabase(self: *SkipDBM, io: std.Io, src_path: []const u8) Status {
-        self.impl.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
 
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
@@ -6820,4 +6891,44 @@ test "SkipDBM: #31 insert_in_order first cycle and #32 rebuild single prepareSto
         try std.testing.expectEqualStrings("value-k001000", got.items);
         try std.testing.expect(db.close(io).isOk());
     }
+}
+
+test "SkipDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB lock (#13, #46)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(dir_path);
+    const db_path = try std.fmt.allocPrint(alloc, "{s}/lock_policy.tks", .{dir_path});
+    defer alloc.free(db_path);
+
+    const sf = try StdFile.create(alloc);
+    var db = try SkipDBM.init(sf.asFile(), alloc, .{ .step_unit = 4, .max_level = 8 });
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, db_path, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+    try std.testing.expect(db.synchronize(io, false).isOk());
+
+    db.setLockTimeoutNs(0);
+    try std.testing.expectEqual(@as(i64, 0), db.getLockTimeoutNs());
+
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+
+    db.impl.mutex.lockUncancelable(io);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.get(io, "k1", &val).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k2", "v2", true, null).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.remove(io, "k1", null).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.clear(io).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.rebuild(io).code);
+    db.setLockTimeoutNs(2_000_000);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.synchronize(io, false).code);
+    db.impl.mutex.unlock(io);
+
+    db.setLockTimeoutNs(0);
+    try std.testing.expect(db.isHealthy());
+    try std.testing.expect(db.get(io, "k1", &val).isOk());
+    try std.testing.expectEqualStrings("v1", val.items);
+    try std.testing.expect(db.close(io).isOk());
 }

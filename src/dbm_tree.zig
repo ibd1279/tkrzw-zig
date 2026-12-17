@@ -593,6 +593,11 @@ const TreeDBMImpl = struct {
     inner_slots: [NUM_PAGE_SLOTS]InnerSlot,
     proc_clock: std.atomic.Value(u32),
     mutex: std.Io.RwLock = .init,
+    lock_timeout_ns: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1),
+
+    fn lockPolicy(self: *const TreeDBMImpl, io: std.Io) thread_util.LockPolicy {
+        return thread_util.LockPolicy.fromTimeoutNs(io, self.lock_timeout_ns.load(.monotonic));
+    }
 
     fn leafSlotIndex(id: i64) usize {
         return @intCast(@mod(id, NUM_PAGE_SLOTS));
@@ -1856,40 +1861,51 @@ const TreeDBMImpl = struct {
     fn processImpl(self: *TreeDBMImpl, io: std.Io, key: []const u8, proc: anytype, writable: bool) Status {
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (writable and !self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
+        const policy = self.lockPolicy(io);
         if (writable and self.reorg_ids.count() > 0) {
-            self.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             const reorg_st = self.reorganizeTree(io);
             self.mutex.unlock(io);
             if (!reorg_st.isOk()) return reorg_st;
         }
-        self.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
+        defer self.mutex.unlockShared(io);
         const leaf = self.searchTree(io, key) catch |err| {
-            self.mutex.unlockShared(io);
             return pageLoadErrorToStatus(err);
         };
-        if (writable) leaf.mutex.lockUncancelable(io) else leaf.mutex.lockSharedUncancelable(io);
+        defer self.releaseLeafNode(io, leaf.id);
+        if (writable) {
+            thread_util.acquireRwLock(&leaf.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
+        } else {
+            thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
+        }
         const st = self.processLeaf(leaf, key, proc, writable);
         if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
-        self.releaseLeafNode( io,leaf.id);
         // Under the shared lock, as C++ Process: an eviction must not run
         // while reorganizeTree holds the exclusive lock.
         const adjust_st = self.adjustCaches(io);
-        self.mutex.unlockShared(io);
         if (!st.isOk()) return st;
         return adjust_st;
     }
 
     fn processFirstImpl(self: *TreeDBMImpl, io: std.Io, proc: anytype, writable: bool) Status {
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
+        const policy = self.lockPolicy(io);
         // As C++: a writing call first runs the reorganisations queued by
         // earlier writes, under the exclusive lock.
         if (writable and self.reorg_ids.count() > 0) {
-            self.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             const reorg_st = self.reorganizeTree(io);
             self.mutex.unlock(io);
             if (!reorg_st.isOk()) return reorg_st;
         }
-        self.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
         // As C++: a writing call needs a writable, healthy database.
         if (writable) {
@@ -1905,7 +1921,13 @@ const TreeDBMImpl = struct {
             // The leaf lock is taken before the records are read at all, as in
             // C++ ProcessFirst.
             var found = false;
-            if (writable) leaf.mutex.lockUncancelable(io) else leaf.mutex.lockSharedUncancelable(io);
+            if (writable) {
+                thread_util.acquireRwLock(&leaf.mutex, io, policy) catch |err|
+                    return thread_util.lockErrorToStatus(err);
+            } else {
+                thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+                    return thread_util.lockErrorToStatus(err);
+            }
             defer if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
             if (leaf.records.items.len > 0) {
                 found = true;
@@ -1951,15 +1973,18 @@ const TreeDBMImpl = struct {
 
     fn processEachImpl(self: *TreeDBMImpl, io: std.Io, proc: anytype, writable: bool) Status {
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
+        const policy = self.lockPolicy(io);
         // As C++: a writing call first runs the reorganisations queued by
         // earlier writes, under the exclusive lock.
         if (writable and self.reorg_ids.count() > 0) {
-            self.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             const reorg_st = self.reorganizeTree(io);
             self.mutex.unlock(io);
             if (!reorg_st.isOk()) return reorg_st;
         }
-        self.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
         // As C++: a writing call needs a writable, healthy database.
         if (writable) {
@@ -1971,7 +1996,17 @@ const TreeDBMImpl = struct {
         var node_id = self.first_id;
         while (node_id != 0) {
             const leaf = self.loadLeafNode(io, node_id, false) catch |err| return pageLoadErrorToStatus(err);
-            if (writable) leaf.mutex.lockUncancelable(io) else leaf.mutex.lockSharedUncancelable(io);
+            if (writable) {
+                thread_util.acquireRwLock(&leaf.mutex, io, policy) catch |err| {
+                    self.releaseLeafNode(io, leaf.id);
+                    return thread_util.lockErrorToStatus(err);
+                };
+            } else {
+                thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err| {
+                    self.releaseLeafNode(io, leaf.id);
+                    return thread_util.lockErrorToStatus(err);
+                };
+            }
             var i: usize = 0;
             while (i < leaf.records.items.len) {
                 const rec = leaf.records.items[i];
@@ -2048,6 +2083,9 @@ const TreeDBMImpl = struct {
     // -----------------------------------------------------------------------
 
     fn clearImpl(self: *TreeDBMImpl, io: std.Io) Status {
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
+        defer self.mutex.unlock(io);
         if (self.update_logger) |ul| {
             const log_st = ul.writeClear();
             if (!log_st.isOk()) return log_st;
@@ -2088,11 +2126,12 @@ const TreeDBMImpl = struct {
     /// Writes every cached page one slot at a time, taking the exclusive lock
     /// per slot so other callers get in between slots — the first pass of
     /// C++ Synchronize and Rebuild. Nothing here runs without the lock.
-    fn flushCachesBySlot(self: *TreeDBMImpl, io: std.Io) Status {
+    fn flushCachesBySlot(self: *TreeDBMImpl, io: std.Io, policy: thread_util.LockPolicy) Status {
         var i: usize = NUM_PAGE_SLOTS;
         while (i > 0) {
             i -= 1;
-            self.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.mutex.unlock(io);
             const st = self.flushLeafCacheOne(io, false, i);
             if (!st.isOk()) return st;
@@ -2100,7 +2139,8 @@ const TreeDBMImpl = struct {
         i = NUM_PAGE_SLOTS;
         while (i > 0) {
             i -= 1;
-            self.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.mutex.unlock(io);
             const st = self.flushInnerCacheOne(io, false, i);
             if (!st.isOk()) return st;
@@ -2111,18 +2151,21 @@ const TreeDBMImpl = struct {
     /// C++ TreeDBMImpl::Rebuild, without its rebuild_mutex_: the tree is
     /// written out under the lock, then the hash file is rebuilt.
     fn rebuildImpl(self: *TreeDBMImpl, io: std.Io, params: TuningParameters, skip_broken_records: bool, sync_hard: bool) Status {
+        const policy = self.lockPolicy(io);
         {
-            self.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.mutex.unlock(io);
             const pre_st = self.checkWritable();
             if (!pre_st.isOk()) return pre_st;
             const reorg_st = self.reorganizeTree(io);
             if (!reorg_st.isOk()) return reorg_st;
         }
-        const pass_st = self.flushCachesBySlot(io);
+        const pass_st = self.flushCachesBySlot(io, policy);
         if (!pass_st.isOk()) return pass_st;
         {
-            self.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.mutex.unlock(io);
             if (params.max_page_size > 0) self.max_page_size = params.max_page_size;
             if (params.max_branches > 1) self.max_branches = params.max_branches;
@@ -2153,15 +2196,18 @@ const TreeDBMImpl = struct {
     /// call began, and the tree metadata naming them, are in the file; with
     /// `hard` the file is also synchronized to the device.
     fn synchronizeImpl(self: *TreeDBMImpl, io: std.Io, hard: bool) Status {
+        const policy = self.lockPolicy(io);
         {
-            self.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.mutex.unlockShared(io);
             const pre_st = self.checkWritable();
             if (!pre_st.isOk()) return pre_st;
         }
-        const pass_st = self.flushCachesBySlot(io);
+        const pass_st = self.flushCachesBySlot(io, policy);
         if (!pass_st.isOk()) return pass_st;
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
         var st = Status.init(.SUCCESS);
         if (self.update_logger) |ul| {
@@ -2227,7 +2273,12 @@ const TreeDBMImpl = struct {
 
     /// Everything under the exclusive lock, as C++ TreeDBMImpl::Close.
     fn closeImpl(self: *TreeDBMImpl, io: std.Io) Status {
-        self.mutex.lockUncancelable(io);
+        return self.closeImplWithPolicy(io, self.lockPolicy(io));
+    }
+
+    fn closeImplWithPolicy(self: *TreeDBMImpl, io: std.Io, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
         for (self.iterators.items) |it| it.dbm_impl = null;
         self.iterators.clearRetainingCapacity();
@@ -2247,7 +2298,10 @@ const TreeDBMImpl = struct {
     }
 
     fn deinit(self: *TreeDBMImpl, io: std.Io) void {
-        if (self.open) _ = self.closeImpl(io);
+        if (self.open) {
+            self.hash_dbm.setLockTimeoutNs(-1);
+            _ = self.closeImplWithPolicy(io, .blocking);
+        }
         for (self.iterators.items) |it| it.deinit();
         self.iterators.deinit(self.allocator);
         self.discardLeafCache(io);
@@ -2282,17 +2336,18 @@ const IteratorStatus = enum { ok, not_found };
 /// Helpers on the impl struct that need TreeDBMImpl to be fully defined.
 /// (The struct declaration and basic helpers are earlier in the file.)
 
-fn iterSetPositionFirst( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
+fn iterSetPositionFirst(io: std.Io, it: *TreeDBMIteratorImpl, policy: thread_util.LockPolicy) !Status {
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     var node_id = impl.first_id;
     while (node_id != 0) {
         const cur_id = node_id;
         const leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
-        defer impl.releaseLeafNode( io,cur_id);
+        defer impl.releaseLeafNode(io, cur_id);
         {
             // A writer changes leaf.records under the exclusive leaf lock, so the
             // records are read under it shared, as in C++.
-            leaf.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer leaf.mutex.unlockShared(io);
             beforeLeafRead(leaf);
             if (leaf.records.items.len > 0) {
@@ -2310,15 +2365,16 @@ fn iterSetPositionFirst( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
     return Status.init(.NOT_FOUND_ERROR);
 }
 
-fn iterSetPositionLast( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
+fn iterSetPositionLast(io: std.Io, it: *TreeDBMIteratorImpl, policy: thread_util.LockPolicy) !Status {
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     var node_id = impl.last_id;
     while (node_id != 0) {
         const cur_id = node_id;
         const leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
-        defer impl.releaseLeafNode( io,cur_id);
+        defer impl.releaseLeafNode(io, cur_id);
         {
-            leaf.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer leaf.mutex.unlockShared(io);
             beforeLeafRead(leaf);
             if (leaf.records.items.len > 0) {
@@ -2337,16 +2393,17 @@ fn iterSetPositionLast( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
     return Status.init(.NOT_FOUND_ERROR);
 }
 
-fn iterNext( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
+fn iterNext(io: std.Io, it: *TreeDBMIteratorImpl, policy: thread_util.LockPolicy) !Status {
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const cur_key = it.keySlice() orelse return Status.init(.NOT_FOUND_ERROR);
     var node_id = it.leaf_id;
     while (node_id != 0) {
         const cur_id = node_id;
         const leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
-        defer impl.releaseLeafNode( io,cur_id);
+        defer impl.releaseLeafNode(io, cur_id);
         {
-            leaf.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer leaf.mutex.unlockShared(io);
             beforeLeafRead(leaf);
             const idx = impl.lowerBoundRecords(leaf.records.items, cur_key);
@@ -2371,16 +2428,17 @@ fn iterNext( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
     return Status.init(.SUCCESS);
 }
 
-fn iterPrevious( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
+fn iterPrevious(io: std.Io, it: *TreeDBMIteratorImpl, policy: thread_util.LockPolicy) !Status {
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const cur_key = it.keySlice() orelse return Status.init(.NOT_FOUND_ERROR);
     var node_id = it.leaf_id;
     while (node_id != 0) {
         const cur_id = node_id;
         const leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
-        defer impl.releaseLeafNode( io,cur_id);
+        defer impl.releaseLeafNode(io, cur_id);
         {
-            leaf.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer leaf.mutex.unlockShared(io);
             beforeLeafRead(leaf);
             const idx = impl.lowerBoundRecords(leaf.records.items, cur_key);
@@ -2399,12 +2457,13 @@ fn iterPrevious( io: std.Io,it: *TreeDBMIteratorImpl) !Status {
     return Status.init(.SUCCESS);
 }
 
-fn iterJump( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8) !Status {
+fn iterJump(io: std.Io, it: *TreeDBMIteratorImpl, key: []const u8, policy: thread_util.LockPolicy) !Status {
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const leaf = impl.searchTree(io, key) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
-    defer impl.releaseLeafNode( io,leaf.id);
+    defer impl.releaseLeafNode(io, leaf.id);
     {
-        leaf.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer leaf.mutex.unlockShared(io);
         beforeLeafRead(leaf);
         const idx = impl.lowerBoundRecords(leaf.records.items, key);
@@ -2418,9 +2477,10 @@ fn iterJump( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8) !Status {
     while (node_id != 0) {
         const cur_id = node_id;
         const next_leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
-        defer impl.releaseLeafNode( io,cur_id);
+        defer impl.releaseLeafNode(io, cur_id);
         {
-            next_leaf.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&next_leaf.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer next_leaf.mutex.unlockShared(io);
             beforeLeafRead(next_leaf);
             if (next_leaf.records.items.len > 0) {
@@ -2438,12 +2498,13 @@ fn iterJump( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8) !Status {
     return Status.init(.NOT_FOUND_ERROR);
 }
 
-fn iterJumpLower( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8, inclusive: bool) !Status {
+fn iterJumpLower(io: std.Io, it: *TreeDBMIteratorImpl, key: []const u8, inclusive: bool, policy: thread_util.LockPolicy) !Status {
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const leaf = impl.searchTree(io, key) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
-    defer impl.releaseLeafNode( io,leaf.id);
+    defer impl.releaseLeafNode(io, leaf.id);
     {
-        leaf.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer leaf.mutex.unlockShared(io);
         beforeLeafRead(leaf);
         const idx = impl.lowerBoundRecords(leaf.records.items, key);
@@ -2472,9 +2533,10 @@ fn iterJumpLower( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
     while (node_id != 0) {
         const cur_id = node_id;
         const prev_leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
-        defer impl.releaseLeafNode( io,cur_id);
+        defer impl.releaseLeafNode(io, cur_id);
         {
-            prev_leaf.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&prev_leaf.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer prev_leaf.mutex.unlockShared(io);
             beforeLeafRead(prev_leaf);
             if (prev_leaf.records.items.len > 0) {
@@ -2493,12 +2555,13 @@ fn iterJumpLower( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
     return Status.init(.NOT_FOUND_ERROR);
 }
 
-fn iterJumpUpper( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8, inclusive: bool) !Status {
+fn iterJumpUpper(io: std.Io, it: *TreeDBMIteratorImpl, key: []const u8, inclusive: bool, policy: thread_util.LockPolicy) !Status {
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const leaf = impl.searchTree(io, key) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
-    defer impl.releaseLeafNode( io,leaf.id);
+    defer impl.releaseLeafNode(io, leaf.id);
     {
-        leaf.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer leaf.mutex.unlockShared(io);
         beforeLeafRead(leaf);
         const idx = impl.lowerBoundRecords(leaf.records.items, key);
@@ -2517,9 +2580,10 @@ fn iterJumpUpper( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
     while (node_id != 0) {
         const cur_id = node_id;
         const next_leaf = impl.loadLeafNode(io, cur_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
-        defer impl.releaseLeafNode( io,cur_id);
+        defer impl.releaseLeafNode(io, cur_id);
         {
-            next_leaf.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&next_leaf.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer next_leaf.mutex.unlockShared(io);
             beforeLeafRead(next_leaf);
             if (next_leaf.records.items.len > 0) {
@@ -2537,12 +2601,13 @@ fn iterJumpUpper( io: std.Io,it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
     return Status.init(.NOT_FOUND_ERROR);
 }
 
-fn iterGetCurrent( io: std.Io,it: *TreeDBMIteratorImpl, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
+fn iterGetCurrent(io: std.Io, it: *TreeDBMIteratorImpl, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8), policy: thread_util.LockPolicy) Status {
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const cur_key = it.keySlice() orelse return Status.init(.NOT_FOUND_ERROR);
     const leaf = impl.loadLeafNode(io, it.leaf_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
-    defer impl.releaseLeafNode( io,it.leaf_id);
-    leaf.mutex.lockSharedUncancelable(io);
+    defer impl.releaseLeafNode(io, it.leaf_id);
+    thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+        return thread_util.lockErrorToStatus(err);
     defer leaf.mutex.unlockShared(io);
     const idx = impl.lowerBoundRecords(leaf.records.items, cur_key);
     if (idx >= leaf.records.items.len or
@@ -2563,12 +2628,18 @@ fn iterGetCurrent( io: std.Io,it: *TreeDBMIteratorImpl, key_out: ?*std.ArrayList
     return Status.init(.SUCCESS);
 }
 
-fn iterProcess( io: std.Io,it: *TreeDBMIteratorImpl, proc: anytype, writable: bool) Status {
+fn iterProcess(io: std.Io, it: *TreeDBMIteratorImpl, proc: anytype, writable: bool, policy: thread_util.LockPolicy) Status {
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const cur_key = it.keySlice() orelse return Status.init(.NOT_FOUND_ERROR);
     const leaf = impl.loadLeafNode(io, it.leaf_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
-    defer impl.releaseLeafNode( io,it.leaf_id);
-    if (writable) leaf.mutex.lockUncancelable(io) else leaf.mutex.lockSharedUncancelable(io);
+    defer impl.releaseLeafNode(io, it.leaf_id);
+    if (writable) {
+        thread_util.acquireRwLock(&leaf.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
+    } else {
+        thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
+    }
     defer if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
     return impl.processLeaf(leaf, cur_key, proc, writable);
 }
@@ -3035,8 +3106,17 @@ pub const TreeDBM = struct {
         return status;
     }
 
+    pub fn setLockTimeoutNs(self: *TreeDBM, timeout_ns: i64) void {
+        self.impl.lock_timeout_ns.store(timeout_ns, .monotonic);
+        self.impl.hash_dbm.setLockTimeoutNs(timeout_ns);
+    }
+
+    pub fn getLockTimeoutNs(self: *const TreeDBM) i64 {
+        return self.impl.lock_timeout_ns.load(.monotonic);
+    }
+
     pub fn inspect(self: *TreeDBM, allocator: std.mem.Allocator, io: std.Io) !std.ArrayList([2][]u8) {
-        self.impl.mutex.lockSharedUncancelable(io);
+        try thread_util.acquireRwLockShared(&self.impl.mutex, io, self.impl.lockPolicy(io));
         defer self.impl.mutex.unlockShared(io);
 
         var list: std.ArrayList([2][]u8) = .empty;
@@ -3169,7 +3249,7 @@ pub const TreeDBM = struct {
             .leaf_id = 0,
             .allocator = self.impl.allocator,
         };
-        self.impl.mutex.lockUncancelable(io);
+        try thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io));
         self.impl.iterators.append(self.impl.allocator, it) catch {
             self.impl.mutex.unlock(io);
             self.impl.allocator.destroy(it);
@@ -3502,51 +3582,67 @@ pub const TreeDBM = struct {
         }
 
         pub fn first(self: *Cursor, io: std.Io) Status {
-            self.dbm_impl.mutex.lockSharedUncancelable(io);
+            const policy = self.dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.dbm_impl.mutex.unlockShared(io);
-            return iterSetPositionFirst( io,self.impl) catch Status.init(.SYSTEM_ERROR);
+            return iterSetPositionFirst(io, self.impl, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn last(self: *Cursor, io: std.Io) Status {
-            self.dbm_impl.mutex.lockSharedUncancelable(io);
+            const policy = self.dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.dbm_impl.mutex.unlockShared(io);
-            return iterSetPositionLast( io,self.impl) catch Status.init(.SYSTEM_ERROR);
+            return iterSetPositionLast(io, self.impl, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn jump(self: *Cursor, io: std.Io, key: []const u8) Status {
-            self.dbm_impl.mutex.lockSharedUncancelable(io);
+            const policy = self.dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.dbm_impl.mutex.unlockShared(io);
-            return iterJump( io,self.impl, key) catch Status.init(.SYSTEM_ERROR);
+            return iterJump(io, self.impl, key, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn jumpLower(self: *Cursor, io: std.Io, key: []const u8, inclusive: bool) Status {
-            self.dbm_impl.mutex.lockSharedUncancelable(io);
+            const policy = self.dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.dbm_impl.mutex.unlockShared(io);
-            return iterJumpLower( io,self.impl, key, inclusive) catch Status.init(.SYSTEM_ERROR);
+            return iterJumpLower(io, self.impl, key, inclusive, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn jumpUpper(self: *Cursor, io: std.Io, key: []const u8, inclusive: bool) Status {
-            self.dbm_impl.mutex.lockSharedUncancelable(io);
+            const policy = self.dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.dbm_impl.mutex.unlockShared(io);
-            return iterJumpUpper( io,self.impl, key, inclusive) catch Status.init(.SYSTEM_ERROR);
+            return iterJumpUpper(io, self.impl, key, inclusive, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn next(self: *Cursor, io: std.Io) Status {
-            self.dbm_impl.mutex.lockSharedUncancelable(io);
+            const policy = self.dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.dbm_impl.mutex.unlockShared(io);
-            return iterNext( io,self.impl) catch Status.init(.SYSTEM_ERROR);
+            return iterNext(io, self.impl, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn previous(self: *Cursor, io: std.Io) Status {
-            self.dbm_impl.mutex.lockSharedUncancelable(io);
+            const policy = self.dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.dbm_impl.mutex.unlockShared(io);
-            return iterPrevious( io,self.impl) catch Status.init(.SYSTEM_ERROR);
+            return iterPrevious(io, self.impl, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn get(self: *Cursor, io: std.Io, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
-            self.dbm_impl.mutex.lockSharedUncancelable(io);
+            const policy = self.dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.dbm_impl.mutex.unlockShared(io);
-            return iterGetCurrent( io,self.impl, key_out, value_out);
+            return iterGetCurrent(io, self.impl, key_out, value_out, policy);
         }
 
         pub fn set(self: *Cursor, io: std.Io, value: []const u8, old_key: ?*std.ArrayList(u8), old_value: ?*std.ArrayList(u8)) Status {
@@ -3610,25 +3706,29 @@ pub const TreeDBM = struct {
         }
 
         pub fn process(self: *Cursor, io: std.Io, proc: anytype, writable: bool) Status {
+            const policy = self.dbm_impl.lockPolicy(io);
             // Each lock is held in the branch that calls iterProcess: a defer
             // inside an if-block runs when that block ends, not at return.
             if (writable) {
                 // As in C++ TreeDBMIteratorImpl::Process: reorganisations queued
                 // by earlier writes run first, under the exclusive lock.
                 if (self.dbm_impl.reorg_ids.count() > 0) {
-                    self.dbm_impl.mutex.lockUncancelable(io);
+                    thread_util.acquireRwLock(&self.dbm_impl.mutex, io, policy) catch |err|
+                        return thread_util.lockErrorToStatus(err);
                     const reorg_st = self.dbm_impl.reorganizeTree(io);
                     self.dbm_impl.mutex.unlock(io);
                     if (!reorg_st.isOk()) return reorg_st;
                 }
                 // Shared, as C++: the reorganisation queue guards itself.
-                self.dbm_impl.mutex.lockSharedUncancelable(io);
+                thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+                    return thread_util.lockErrorToStatus(err);
                 defer self.dbm_impl.mutex.unlockShared(io);
-                return iterProcess(io, self.impl, proc, true);
+                return iterProcess(io, self.impl, proc, true, policy);
             }
-            self.dbm_impl.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.dbm_impl.mutex.unlockShared(io);
-            return iterProcess(io, self.impl, proc, false);
+            return iterProcess(io, self.impl, proc, false, policy);
         }
     };
 
@@ -5802,4 +5902,55 @@ test "TreeDBM: allocation failure inside inner-page merge leaves no leaked page 
         try testing.expectEqual(expected_surviving, db2.countSimple());
         try testing.expect(db2.close(io).isOk());
     }
+}
+
+test "TreeDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB and leaf locks without refcount leaks (#13, #46)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(dir_path);
+    const db_path = try std.fmt.allocPrint(alloc, "{s}/lock_policy.tkt", .{dir_path});
+    defer alloc.free(db_path);
+
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try TreeDBM.init(sf.asFile(), alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, db_path, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+
+    db.setLockTimeoutNs(0);
+    try std.testing.expectEqual(@as(i64, 0), db.getLockTimeoutNs());
+    try std.testing.expectEqual(@as(i64, 0), db.impl.hash_dbm.getLockTimeoutNs());
+
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+
+    // 1. Contended outer DB mutex.
+    db.impl.mutex.lockUncancelable(io);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.get(io, "k1", &val).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k2", "v2", true, null).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.remove(io, "k1").code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.clear(io).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.rebuild(io).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.synchronize(io, false).code);
+    db.impl.mutex.unlock(io);
+
+    // 2. Contended leaf mutex (must release leaf refcount cleanly so close succeeds).
+    const leaf = try db.impl.loadLeafNode(io, db.impl.first_id, true);
+    leaf.mutex.lockUncancelable(io);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.get(io, "k1", &val).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k1", "v2", true, null).code);
+    db.setLockTimeoutNs(2_000_000);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.remove(io, "k1").code);
+    leaf.mutex.unlock(io);
+    db.impl.releaseLeafNode(io, leaf.id);
+
+    // 3. Database remains healthy, untouched, and closes with 0 leaked page refs.
+    db.setLockTimeoutNs(0);
+    try std.testing.expect(db.isHealthy());
+    try std.testing.expect(db.get(io, "k1", &val).isOk());
+    try std.testing.expectEqualStrings("v1", val.items);
+    try std.testing.expect(db.close(io).isOk());
 }
