@@ -104,12 +104,31 @@ pub const MemIndex = struct {
         self.dbm.deinit(io);
     }
 
+    pub fn setLockTimeoutNs(self: *MemIndex, timeout_ns: i64) void {
+        self.dbm.setLockTimeoutNs(timeout_ns);
+    }
+
+    pub fn getLockTimeoutNs(self: *const MemIndex) i64 {
+        return self.dbm.getLockTimeoutNs();
+    }
+
+    fn mapLockStatus(st: Status) !void {
+        if (st.code == .INFEASIBLE_ERROR) {
+            if (st.message) |m| {
+                if (std.mem.eql(u8, m, "lock busy")) return error.WouldBlock;
+                if (std.mem.eql(u8, m, "lock timeout")) return error.TimedOut;
+            }
+            return error.TimedOut;
+        }
+    }
+
     /// Check whether a (key, value) pair exists in the index.
     pub fn check(self: *MemIndex, io: std.Io, key: []const u8, value: []const u8) !bool {
-
         const composite = try str_util.serializeStrPair(key, value, self.allocator);
         defer self.allocator.free(composite);
-        return self.dbm.get(io, composite, null).isOk();
+        const st = self.dbm.get(io, composite, null);
+        try mapLockStatus(st);
+        return st.isOk();
     }
 
     /// Get all values for a given key, optionally limiting the count.
@@ -155,20 +174,18 @@ pub const MemIndex = struct {
 
     /// Add a (key, value) pair to the index. Idempotent (duplicate adds are silently no-ops).
     pub fn add(self: *MemIndex, io: std.Io, key: []const u8, value: []const u8) !void {
-
         const composite = try str_util.serializeStrPair(key, value, self.allocator);
         defer self.allocator.free(composite);
         const status = self.dbm.set(io, composite, "", true, null);
-        _ = status;  // C++ returns void; we discard status.
+        try mapLockStatus(status);
     }
 
     /// Remove a (key, value) pair from the index. Silently succeeds if not found.
     pub fn remove(self: *MemIndex, io: std.Io, key: []const u8, value: []const u8) !void {
-
         const composite = try str_util.serializeStrPair(key, value, self.allocator);
         defer self.allocator.free(composite);
         const status = self.dbm.remove(io, composite);
-        _ = status;  // C++ returns void; we discard status.
+        try mapLockStatus(status);
     }
 
     /// Return the total number of pairs in the index.
@@ -351,4 +368,23 @@ test "MemIndex.getValues returns sorted values with optional max cap (#38)" {
     var missing = try index.getValues(io, "absent", 0);
     defer missing.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), missing.items.len);
+}
+
+test "MemIndex: LockPolicy forwards lock timeout to underlying BabyDBM (#13, #45)" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var index = try MemIndex.init(pairLexicalKeyComparator, allocator);
+    defer index.deinit(io);
+
+    index.setLockTimeoutNs(0);
+    try std.testing.expectEqual(@as(i64, 0), index.getLockTimeoutNs());
+
+    index.dbm.impl.mutex.lockUncancelable(io);
+    try std.testing.expectError(error.WouldBlock, index.add(io, "k1", "v1"));
+    try std.testing.expectError(error.WouldBlock, index.remove(io, "k1", "v1"));
+    try std.testing.expectError(error.WouldBlock, index.check(io, "k1", "v1"));
+    index.dbm.impl.mutex.unlock(io);
+
+    try index.add(io, "k1", "v1");
+    try std.testing.expect(try index.check(io, "k1", "v1"));
 }

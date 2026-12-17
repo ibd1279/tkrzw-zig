@@ -26,6 +26,9 @@
 
 const std = @import("std");
 const hash_util = @import("hash_util.zig");
+const thread_util = @import("thread_util.zig");
+pub const LockPolicy = thread_util.LockPolicy;
+pub const LockError = thread_util.LockError;
 
 // ---------------------------------------------------------------------------
 // Block: 64 bytes / 512 bits, cache-line aligned.
@@ -120,6 +123,7 @@ pub const BloomFilter = struct {
     layers: std.ArrayListUnmanaged(Layer),
     allocator: std.mem.Allocator,
     mutex: std.Io.RwLock,
+    lock_timeout_ns: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1),
     total_count: usize,
     opts: Options,
 
@@ -198,6 +202,42 @@ pub const BloomFilter = struct {
         self.* = undefined;
     }
 
+    /// Configure default lock timeout in nanoseconds (<0 blocking, 0 try_once, >0 deadline).
+    pub fn setLockTimeoutNs(self: *BloomFilter, timeout_ns: i64) void {
+        self.lock_timeout_ns.store(timeout_ns, .monotonic);
+    }
+
+    pub fn getLockTimeoutNs(self: *const BloomFilter) i64 {
+        return self.lock_timeout_ns.load(.monotonic);
+    }
+
+    fn lockPolicy(self: *const BloomFilter, io: std.Io) LockPolicy {
+        return LockPolicy.fromTimeoutNs(io, self.lock_timeout_ns.load(.monotonic));
+    }
+
+    /// Policy-aware membership test.
+    pub fn mightContainWithPolicy(self: *BloomFilter, io: std.Io, key: []const u8, policy: LockPolicy) LockError!bool {
+        try thread_util.acquireRwLockShared(&self.mutex, io, policy);
+        defer self.mutex.unlockShared(io);
+        const h = hash_util.hashMurmur3_128(key, 0);
+        atLockedSite(self, .read);
+        for (self.layers.items) |*layer| {
+            const block_idx = h.h1 % layer.num_blocks;
+            var all_set = true;
+            // Same Kirsch-Mitzenmacher derivation as in `add`.
+            var i: u64 = 0;
+            while (i < layer.num_hashes) : (i += 1) {
+                const bit_idx: u10 = @intCast((h.h2 +% i *% h.h1) % BLOCK_BITS);
+                if (!layer.blocks[block_idx].get(bit_idx)) {
+                    all_set = false;
+                    break;
+                }
+            }
+            if (all_set) return true;
+        }
+        return false;
+    }
+
     /// Insert a key. Acquires the internal exclusive lock. May allocate a new
     /// layer when the active layer exceeds `Options.fill_threshold`.
     ///
@@ -206,7 +246,7 @@ pub const BloomFilter = struct {
     /// limit is reached, every subsequent `add` call will return this error.
     /// `mightContain` continues to work correctly on existing data.
     pub fn add(self: *BloomFilter, io: std.Io, key: []const u8) !void {
-        self.mutex.lockUncancelable(io);
+        try thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io));
         defer self.mutex.unlock(io);
         try self.maybeGrow();
         const layer = &self.layers.items[self.layers.items.len - 1];
@@ -230,25 +270,7 @@ pub const BloomFilter = struct {
     /// found). False positives are possible; false negatives never occur for
     /// keys that were actually inserted.
     pub fn mightContain(self: *BloomFilter, io: std.Io, key: []const u8) bool {
-        self.mutex.lockSharedUncancelable(io);
-        defer self.mutex.unlockShared(io);
-        const h = hash_util.hashMurmur3_128(key, 0);
-        atLockedSite(self, .read);
-        for (self.layers.items) |*layer| {
-            const block_idx = h.h1 % layer.num_blocks;
-            var all_set = true;
-            // Same Kirsch-Mitzenmacher derivation as in `add`.
-            var i: u64 = 0;
-            while (i < layer.num_hashes) : (i += 1) {
-                const bit_idx: u10 = @intCast((h.h2 +% i *% h.h1) % BLOCK_BITS);
-                if (!layer.blocks[block_idx].get(bit_idx)) {
-                    all_set = false;
-                    break;
-                }
-            }
-            if (all_set) return true;
-        }
-        return false;
+        return self.mightContainWithPolicy(io, key, .blocking) catch unreachable;
     }
 
     pub fn count(self: *BloomFilter, io: std.Io) usize {
@@ -326,7 +348,7 @@ pub const BloomFilter = struct {
     ///   per layer: num_blocks:u64 num_hashes:u32 count:u64 capacity:u64 fp_rate:f64
     ///              block_data: num_blocks * 64 bytes
     pub fn serialize(self: *BloomFilter, io: std.Io, writer: anytype) !void {
-        self.mutex.lockSharedUncancelable(io);
+        try thread_util.acquireRwLockShared(&self.mutex, io, self.lockPolicy(io));
         defer self.mutex.unlockShared(io);
 
         try writeU32(writer, MAGIC);
@@ -770,4 +792,29 @@ test "BloomFilter: add and growth hold the lock exclusively, mightContain shared
         .{ .site = .read, .held = .shared },
     };
     try testing.expectEqualSlices(LockProbe.Seen, &want, LockProbe.seen[0..LockProbe.n]);
+}
+
+test "BloomFilter: LockPolicy returns WouldBlock/TimedOut on contended mutex" {
+    const io = testing.io;
+    var f = try BloomFilter.init(testing.allocator, .{});
+    defer f.deinit();
+
+    f.setLockTimeoutNs(0);
+    try testing.expectEqual(@as(i64, 0), f.getLockTimeoutNs());
+
+    // Hold mutex exclusively to force contention.
+    f.mutex.lockUncancelable(io);
+    try testing.expectError(error.WouldBlock, f.mightContainWithPolicy(io, "k1", .try_once));
+    try testing.expectError(error.WouldBlock, f.add(io, "k1"));
+
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    f.setLockTimeoutNs(2_000_000);
+    try testing.expectError(error.TimedOut, f.serialize(io, &aw.writer));
+    f.mutex.unlock(io);
+
+    // After unlock, operations succeed cleanly under try_once.
+    f.setLockTimeoutNs(0);
+    try f.add(io, "k1");
+    try testing.expect(try f.mightContainWithPolicy(io, "k1", .try_once));
 }

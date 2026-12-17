@@ -274,7 +274,12 @@ const TinyDBMImpl = struct {
     buckets: []?[*]u8,
     update_logger: ?*UpdateLogger,
     mutex: std.Io.RwLock = .init,
+    lock_timeout_ns: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1),
     record_mutex: HashMutex,
+
+    fn lockPolicy(self: *const TinyDBMImpl, io: std.Io) thread_util.LockPolicy {
+        return thread_util.LockPolicy.fromTimeoutNs(io, self.lock_timeout_ns.load(.monotonic));
+    }
 
     fn init(
         file: File,
@@ -320,7 +325,7 @@ const TinyDBMImpl = struct {
 
     fn deinit(self: *TinyDBMImpl, io: std.Io) void {
         if (self.open) {
-            _ = self.closeImpl(io);
+            _ = self.closeImplWithPolicy(io, .blocking);
         }
         // Orphan any live iterators: null out dbm pointer (matches C++ ~TinyDBMImpl
         // which sets iterator->dbm_ = nullptr) and invalidate bucket_index.
@@ -389,7 +394,8 @@ const TinyDBMImpl = struct {
         writable: bool,
         options: OpenOptions,
     ) Status {
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         if (self.open) {
@@ -422,7 +428,12 @@ const TinyDBMImpl = struct {
     }
 
     fn closeImpl(self: *TinyDBMImpl, io: std.Io) Status {
-        self.mutex.lockUncancelable(io);
+        return self.closeImplWithPolicy(io, self.lockPolicy(io));
+    }
+
+    fn closeImplWithPolicy(self: *TinyDBMImpl, io: std.Io, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         if (!self.open) {
@@ -787,7 +798,8 @@ const TinyDBMImpl = struct {
     // -----------------------------------------------------------------------
 
     fn clear(self: *TinyDBMImpl, io: std.Io) Status {
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         if (self.update_logger) |ul| {
@@ -805,7 +817,8 @@ const TinyDBMImpl = struct {
     fn rebuild(self: *TinyDBMImpl, io: std.Io, num_buckets_req: i64) Status {
         // No update logger call here — C++ Rebuild also skips WriteClear(). Rebuild
         // only rehashes buckets; existing WAL entries remain valid.
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         const old_num_buckets = self.num_buckets;
@@ -849,7 +862,8 @@ const TinyDBMImpl = struct {
     }
 
     fn synchronize(self: *TinyDBMImpl, io: std.Io, hard: bool) Status {
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         var status = Status.init(.SUCCESS);
@@ -881,8 +895,10 @@ const TinyDBMImpl = struct {
         proc: *P,
         writable: bool,
     ) Status {
+        const policy = self.lockPolicy(io);
         if (writable) {
-            self.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.mutex.unlock(io);
             for (self.buckets, 0..) |head, bidx| {
                 if (head != null) {
@@ -897,9 +913,11 @@ const TinyDBMImpl = struct {
                 }
             }
         } else {
-            self.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.mutex.unlockShared(io);
-            self.record_mutex.lockAllShared();
+            self.record_mutex.lockAllSharedWithPolicy(io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.record_mutex.unlockAllShared();
             for (self.buckets) |head| {
                 if (head) |p| {
@@ -927,15 +945,21 @@ const TinyDBMImpl = struct {
         writable: bool,
     ) Status {
         std.debug.assert(keys.len == procs.len);
-        self.mutex.lockSharedUncancelable(io);
+        const policy = self.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
 
         const bucket_indices = if (writable)
-            self.record_mutex.lockMulti(keys, self.allocator) catch
-                return Status.init(.SYSTEM_ERROR)
+            self.record_mutex.lockMultiWithPolicy(keys, self.allocator, io, policy) catch |err| switch (err) {
+                error.OutOfMemory => return Status.init(.SYSTEM_ERROR),
+                error.WouldBlock, error.TimedOut => |le| return thread_util.lockErrorToStatus(le),
+            }
         else
-            self.record_mutex.lockMultiShared(keys, self.allocator) catch
-                return Status.init(.SYSTEM_ERROR);
+            self.record_mutex.lockMultiSharedWithPolicy(keys, self.allocator, io, policy) catch |err| switch (err) {
+                error.OutOfMemory => return Status.init(.SYSTEM_ERROR),
+                error.WouldBlock, error.TimedOut => |le| return thread_util.lockErrorToStatus(le),
+            };
         // LIFO: unlock fires before free — bucket_indices still valid on unlock.
         defer self.allocator.free(bucket_indices);
         defer if (writable)
@@ -1002,7 +1026,7 @@ const TinyDBMImpl = struct {
         // Acquire shared lock post-open (concurrent callers). Pre-open (in-memory
         // use without open()) is single-threaded — no lock needed.
         if (self.open) {
-            self.mutex.lockSharedUncancelable(io);
+            try thread_util.acquireRwLockShared(&self.mutex, io, self.lockPolicy(io));
             defer self.mutex.unlockShared(io);
             return self.inspectLocked(allocator);
         }
@@ -1059,6 +1083,8 @@ const TinyDBMImpl = struct {
     fn readNextBucketRecords(
         self: *TinyDBMImpl,
         iter: *TinyDBMIteratorImpl,
+        io: std.Io,
+        policy: thread_util.LockPolicy,
     ) Status {
         while (true) {
             const bucket_index = iter.bucket_index.load(.monotonic);
@@ -1073,7 +1099,10 @@ const TinyDBMImpl = struct {
             ) != null) break;
 
             // Lock this bucket in shared mode.
-            const ok = self.record_mutex.lockOneSharedByIndex(bucket_index);
+            const ok = self.record_mutex.lockOneSharedByIndexWithPolicy(bucket_index, io, policy) catch |err| {
+                iter.bucket_index.store(bucket_index, .release);
+                return thread_util.lockErrorToStatus(err);
+            };
             if (!ok) break;
             defer self.record_mutex.unlockOneShared(bucket_index);
 
@@ -1113,7 +1142,7 @@ fn iterInit(dbm: *TinyDBMImpl, io: std.Io, allocator: std.mem.Allocator) !*TinyD
         .keys = .empty,
         .allocator = allocator,
     };
-    dbm.mutex.lockUncancelable(io);
+    try thread_util.acquireRwLock(&dbm.mutex, io, dbm.lockPolicy(io));
     defer dbm.mutex.unlock(io);
     try dbm.iterators.append(dbm.allocator, self);
     return self;
@@ -1143,8 +1172,10 @@ fn iterDeinit(self: *TinyDBMIteratorImpl, io: std.Io) void {
 }
 
 fn iterFirst(self: *TinyDBMIteratorImpl, io: std.Io) Status {
-    self.dbm.?.mutex.lockSharedUncancelable(io);
-    defer self.dbm.?.mutex.unlockShared(io);
+    const dbm = self.dbm.?;
+    thread_util.acquireRwLockShared(&dbm.mutex, io, dbm.lockPolicy(io)) catch |err|
+        return thread_util.lockErrorToStatus(err);
+    defer dbm.mutex.unlockShared(io);
     self.bucket_index.store(0, .release);
     for (self.keys.items) |k| self.allocator.free(k);
     self.keys.clearRetainingCapacity();
@@ -1152,20 +1183,24 @@ fn iterFirst(self: *TinyDBMIteratorImpl, io: std.Io) Status {
 }
 
 fn iterJump(self: *TinyDBMIteratorImpl, io: std.Io, key: []const u8) Status {
-    self.dbm.?.mutex.lockSharedUncancelable(io);
-    defer self.dbm.?.mutex.unlockShared(io);
+    const dbm = self.dbm.?;
+    const policy = dbm.lockPolicy(io);
+    thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
+        return thread_util.lockErrorToStatus(err);
+    defer dbm.mutex.unlockShared(io);
 
     self.bucket_index.store(-1, .release);
     for (self.keys.items) |k| self.allocator.free(k);
     self.keys.clearRetainingCapacity();
 
     {
-        const bucket_index = self.dbm.?.record_mutex.lockOneShared(key);
-        defer self.dbm.?.record_mutex.unlockOneShared(bucket_index);
+        const bucket_index = dbm.record_mutex.lockOneSharedWithPolicy(key, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
+        defer dbm.record_mutex.unlockOneShared(bucket_index);
         self.bucket_index.store(bucket_index, .release);
     }
 
-    const st = self.dbm.?.readNextBucketRecords(self);
+    const st = dbm.readNextBucketRecords(self, io, policy);
     if (!st.isOk()) return st;
 
     // Find the key in the loaded batch.
@@ -1195,10 +1230,13 @@ fn iterJump(self: *TinyDBMIteratorImpl, io: std.Io, key: []const u8) Status {
 }
 
 fn iterNext(self: *TinyDBMIteratorImpl, io: std.Io) Status {
-    self.dbm.?.mutex.lockSharedUncancelable(io);
-    defer self.dbm.?.mutex.unlockShared(io);
+    const dbm = self.dbm.?;
+    const policy = dbm.lockPolicy(io);
+    thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
+        return thread_util.lockErrorToStatus(err);
+    defer dbm.mutex.unlockShared(io);
 
-    const st = iterReadKeys(self);
+    const st = iterReadKeys(self, io, policy);
     if (!st.isOk()) return st;
 
     // Erase first key.
@@ -1214,10 +1252,13 @@ fn iterProcess(
     proc: *P,
     writable: bool,
 ) Status {
-    self.dbm.?.mutex.lockSharedUncancelable(io);
-    defer self.dbm.?.mutex.unlockShared(io);
+    const dbm = self.dbm.?;
+    const policy = dbm.lockPolicy(io);
+    thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
+        return thread_util.lockErrorToStatus(err);
+    defer dbm.mutex.unlockShared(io);
 
-    const st = iterReadKeys(self);
+    const st = iterReadKeys(self, io, policy);
     if (!st.isOk()) return st;
 
     const first_key = self.keys.items[0];
@@ -1251,16 +1292,17 @@ fn iterProcess(
     var wrapper = Wrapper{ .inner = proc, .result_ptr = &result };
 
     {
-        const bucket_index = if (writable)
-            self.dbm.?.record_mutex.lockOne(first_key)
+        const bucket_index = (if (writable)
+            dbm.record_mutex.lockOneWithPolicy(first_key, io, policy)
         else
-            self.dbm.?.record_mutex.lockOneShared(first_key);
+            dbm.record_mutex.lockOneSharedWithPolicy(first_key, io, policy)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer if (writable)
-            self.dbm.?.record_mutex.unlockOne(bucket_index)
+            dbm.record_mutex.unlockOne(bucket_index)
         else
-            self.dbm.?.record_mutex.unlockOneShared(bucket_index);
+            dbm.record_mutex.unlockOneShared(bucket_index);
 
-        self.dbm.?.processImpl(Wrapper, &wrapper, first_key, bucket_index, writable) catch
+        dbm.processImpl(Wrapper, &wrapper, first_key, bucket_index, writable) catch
             return Status.init(.SYSTEM_ERROR);
     }
 
@@ -1282,12 +1324,12 @@ fn iterProcess(
     return Status.init(.SUCCESS);
 }
 
-fn iterReadKeys(self: *TinyDBMIteratorImpl) Status {
+fn iterReadKeys(self: *TinyDBMIteratorImpl, io: std.Io, policy: thread_util.LockPolicy) Status {
     if (self.bucket_index.load(.monotonic) < 0) {
         return Status.init(.NOT_FOUND_ERROR);
     }
     if (self.keys.items.len == 0) {
-        const st = self.dbm.?.readNextBucketRecords(self);
+        const st = self.dbm.?.readNextBucketRecords(self, io, policy);
         if (!st.isOk()) return st;
         if (self.keys.items.len == 0) {
             return Status.init(.NOT_FOUND_ERROR);
@@ -1305,10 +1347,12 @@ fn iterGet(
 ) Status {
     const dbm = self.dbm orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const allocator = dbm.allocator;
-    dbm.mutex.lockSharedUncancelable(io);
+    const policy = dbm.lockPolicy(io);
+    thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
+        return thread_util.lockErrorToStatus(err);
     defer dbm.mutex.unlockShared(io);
 
-    const st = iterReadKeys(self);
+    const st = iterReadKeys(self, io, policy);
     if (!st.isOk()) return st;
 
     const first_key = self.keys.items[0];
@@ -1324,7 +1368,10 @@ fn iterGet(
         defer value_buf.deinit(allocator);
         var getter = ProcessorGet{ .status = &get_status, .value = &value_buf, .allocator = allocator };
 
-        const bucket_index = dbm.record_mutex.lockOneShared(first_key);
+        const bucket_index = dbm.record_mutex.lockOneSharedWithPolicy(first_key, io, policy) catch |err| {
+            if (key_out) |k| k.clearRetainingCapacity();
+            return thread_util.lockErrorToStatus(err);
+        };
         defer dbm.record_mutex.unlockOneShared(bucket_index);
 
         dbm.processImpl(ProcessorGet, &getter, first_key, bucket_index, false) catch {
@@ -1681,6 +1728,14 @@ pub const TinyDBM = struct {
         return self.impl.closeImpl(io);
     }
 
+    pub fn setLockTimeoutNs(self: *TinyDBM, timeout_ns: i64) void {
+        self.impl.lock_timeout_ns.store(timeout_ns, .monotonic);
+    }
+
+    pub fn getLockTimeoutNs(self: *const TinyDBM) i64 {
+        return self.impl.lock_timeout_ns.load(.monotonic);
+    }
+
     /// Get the value for key. If value is non-null, the DBM's own allocator is used to populate it.
     pub fn get(
         self: *TinyDBM,
@@ -1690,9 +1745,12 @@ pub const TinyDBM = struct {
     ) Status {
         var status = Status.init(.SUCCESS);
         var getter = ProcessorGet{ .status = &status, .value = value, .allocator = self.impl.allocator };
-        self.impl.mutex.lockSharedUncancelable(io);
+        const policy = self.impl.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
-        const bucket_index = self.impl.record_mutex.lockOneShared(key);
+        const bucket_index = self.impl.record_mutex.lockOneSharedWithPolicy(key, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.record_mutex.unlockOneShared(bucket_index);
         self.impl.processImpl(ProcessorGet, &getter, key, bucket_index, false) catch
             return Status.init(.SYSTEM_ERROR);
@@ -1739,9 +1797,12 @@ pub const TinyDBM = struct {
             .old_value = old_value,
             .allocator = self.impl.allocator,
         };
-        self.impl.mutex.lockSharedUncancelable(io);
+        const policy = self.impl.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
-        const bucket_index = self.impl.record_mutex.lockOne(key);
+        const bucket_index = self.impl.record_mutex.lockOneWithPolicy(key, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.record_mutex.unlockOne(bucket_index);
         self.impl.processImpl(ProcessorSet, &setter, key, bucket_index, true) catch
             return Status.init(.SYSTEM_ERROR);
@@ -1751,9 +1812,12 @@ pub const TinyDBM = struct {
     pub fn remove(self: *TinyDBM, io: std.Io, key: []const u8) Status {
         var status = Status.init(.SUCCESS);
         var remover = ProcessorRemove{ .status = &status };
-        self.impl.mutex.lockSharedUncancelable(io);
+        const policy = self.impl.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
-        const bucket_index = self.impl.record_mutex.lockOne(key);
+        const bucket_index = self.impl.record_mutex.lockOneWithPolicy(key, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.record_mutex.unlockOne(bucket_index);
         self.impl.processImpl(ProcessorRemove, &remover, key, bucket_index, true) catch
             return Status.init(.SYSTEM_ERROR);
@@ -1767,9 +1831,12 @@ pub const TinyDBM = struct {
         value: []const u8,
         delim: []const u8,
     ) Status {
-        self.impl.mutex.lockSharedUncancelable(io);
+        const policy = self.impl.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
-        const bucket_index = self.impl.record_mutex.lockOne(key);
+        const bucket_index = self.impl.record_mutex.lockOneWithPolicy(key, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.record_mutex.unlockOne(bucket_index);
         self.impl.appendImpl(key, bucket_index, value, delim) catch
             return Status.init(.SYSTEM_ERROR);
@@ -1869,12 +1936,15 @@ pub const TinyDBM = struct {
         key: []const u8,
         writable: bool,
     ) !Status {
-        self.impl.mutex.lockSharedUncancelable(io);
+        const policy = self.impl.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
-        const bucket_index = if (writable)
-            self.impl.record_mutex.lockOne(key)
+        const bucket_index = (if (writable)
+            self.impl.record_mutex.lockOneWithPolicy(key, io, policy)
         else
-            self.impl.record_mutex.lockOneShared(key);
+            self.impl.record_mutex.lockOneSharedWithPolicy(key, io, policy)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer if (writable)
             self.impl.record_mutex.unlockOne(bucket_index)
         else
@@ -1892,8 +1962,10 @@ pub const TinyDBM = struct {
         proc: *P,
         writable: bool,
     ) !Status {
+        const policy = self.impl.lockPolicy(io);
         if (writable) {
-            self.impl.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.impl.mutex.unlock(io);
 
             _ = proc.processEmpty("");
@@ -1911,9 +1983,11 @@ pub const TinyDBM = struct {
             }
             _ = proc.processEmpty("");
         } else {
-            self.impl.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&self.impl.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.impl.mutex.unlockShared(io);
-            self.impl.record_mutex.lockAllShared();
+            self.impl.record_mutex.lockAllSharedWithPolicy(io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer self.impl.record_mutex.unlockAllShared();
 
             _ = proc.processEmpty("");
@@ -2089,9 +2163,12 @@ pub const TinyDBM = struct {
         found_out: ?*bool,
     ) Status {
         var status = Status.init(.SUCCESS);
-        self.impl.mutex.lockSharedUncancelable(io);
+        const policy = self.impl.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
-        const bucket_index = self.impl.record_mutex.lockOne(key);
+        const bucket_index = self.impl.record_mutex.lockOneWithPolicy(key, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.record_mutex.unlockOne(bucket_index);
         var proc = ProcessorCompareExchange{
             .status = &status,
@@ -2116,9 +2193,12 @@ pub const TinyDBM = struct {
         initial: i64,
     ) Status {
         var status = Status.init(.SUCCESS);
-        self.impl.mutex.lockSharedUncancelable(io);
+        const policy = self.impl.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
-        const bucket_index = self.impl.record_mutex.lockOne(key);
+        const bucket_index = self.impl.record_mutex.lockOneWithPolicy(key, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.record_mutex.unlockOne(bucket_index);
         var proc = ProcessorIncrement{
             .status = &status,
@@ -3549,4 +3629,42 @@ test "TinyDBM.append updates a key sharing its bucket chain in place (#38)" {
     val.clearRetainingCapacity();
     try std.testing.expect(db.get(io, "k3", &val).isOk());
     try std.testing.expectEqualStrings("v3", val.items);
+}
+
+test "TinyDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB and bucket locks (#13, #45)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try TinyDBM.init(file_mod.NullFile, 31, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+
+    db.setLockTimeoutNs(0);
+    try std.testing.expectEqual(@as(i64, 0), db.getLockTimeoutNs());
+
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+
+    // 1. Contended outer DB mutex.
+    db.impl.mutex.lockUncancelable(io);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.get(io, "k1", &val).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k2", "v2", true, null).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.remove(io, "k1").code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.append(io, "k1", "x", ",").code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.clear(io).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.rebuild(io).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.synchronize(io, false).code);
+    db.impl.mutex.unlock(io);
+
+    // 2. Contended inner bucket slot (HashMutex) under try_once and short deadline.
+    const held_bucket = db.impl.record_mutex.lockOne("k1");
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.get(io, "k1", &val).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k1", "v2", true, null).code);
+    db.setLockTimeoutNs(2_000_000);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.remove(io, "k1").code);
+    db.impl.record_mutex.unlockOne(held_bucket);
+
+    // 3. After release, database is completely healthy and data untouched.
+    db.setLockTimeoutNs(0);
+    try std.testing.expect(db.get(io, "k1", &val).isOk());
+    try std.testing.expectEqualStrings("v1", val.items);
 }

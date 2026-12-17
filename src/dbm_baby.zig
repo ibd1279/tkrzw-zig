@@ -214,6 +214,7 @@ const BabyDBMImpl = struct {
     reorg_nodes: ReorgQueue,
     iterators: std.ArrayListUnmanaged(*BabyDBMIteratorImpl),
     mutex: std.Io.RwLock = .init,
+    lock_timeout_ns: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1),
     key_comparator: KeyComparator,
     update_logger: ?*UpdateLogger,
     file: File,
@@ -306,10 +307,21 @@ const BabyDBMImpl = struct {
         }
     }
 
+    fn lockPolicy(self: *const BabyDBMImpl, io: std.Io) thread_util.LockPolicy {
+        return thread_util.LockPolicy.fromTimeoutNs(io, self.lock_timeout_ns.load(.monotonic));
+    }
+
+    fn mapProcessErr(err: anyerror) Status {
+        return switch (err) {
+            error.WouldBlock, error.TimedOut => |le| thread_util.lockErrorToStatus(le),
+            else => Status.init(.SYSTEM_ERROR),
+        };
+    }
+
     /// Clean up all resources and destroy the impl.
     fn deinit(self: *BabyDBMImpl, io: std.Io) void {
         if (self.open) {
-            _ = self.closeImpl(io);
+            _ = self.closeImplWithPolicy(io, .blocking);
         }
 
         // Orphan any live iterators.
@@ -1005,17 +1017,18 @@ const BabyDBMImpl = struct {
         key: []const u8,
         writable: bool,
     ) !void {
+        const policy = self.lockPolicy(io);
         // If writable and reorg queue not empty, reorganize under exclusive global lock first.
         // The exclusive lock prevents concurrent readers from observing torn tree structure
         // while reorganizeTree mutates root/first_node/last_node/leaf chain pointers.
         if (writable and self.reorg_nodes.count() > 0) {
-            self.mutex.lockUncancelable(io);
+            try thread_util.acquireRwLock(&self.mutex, io, policy);
             defer self.mutex.unlock(io);
             try self.reorganizeTree();
         }
 
         // Acquire shared global lock (allows concurrent readers/writers on different leaves).
-        self.mutex.lockSharedUncancelable(io);
+        try thread_util.acquireRwLockShared(&self.mutex, io, policy);
         defer self.mutex.unlockShared(io);
 
         // Find the leaf containing this key.
@@ -1023,9 +1036,9 @@ const BabyDBMImpl = struct {
 
         // Acquire leaf lock (exclusive if writable, shared if read-only).
         if (writable) {
-            leaf.mutex.lockUncancelable(io);
+            try thread_util.acquireRwLock(&leaf.mutex, io, policy);
         } else {
-            leaf.mutex.lockSharedUncancelable(io);
+            try thread_util.acquireRwLockShared(&leaf.mutex, io, policy);
         }
         defer {
             if (writable) {
@@ -1049,8 +1062,8 @@ const BabyDBMImpl = struct {
     ) Status {
         var status = Status.init(.SUCCESS);
         var getter = ProcessorGet{ .status = &status, .value = value, .allocator = allocator };
-        self.processImpl(io, ProcessorGet, &getter, key, false) catch
-            return Status.init(.SYSTEM_ERROR);
+        self.processImpl(io, ProcessorGet, &getter, key, false) catch |err|
+            return mapProcessErr(err);
         return status;
     }
 
@@ -1072,8 +1085,8 @@ const BabyDBMImpl = struct {
             .old_value = old_value,
             .allocator = allocator,
         };
-        self.processImpl(io, ProcessorSet, &setter, key, true) catch
-            return Status.init(.SYSTEM_ERROR);
+        self.processImpl(io, ProcessorSet, &setter, key, true) catch |err|
+            return mapProcessErr(err);
         return status;
     }
 
@@ -1082,8 +1095,8 @@ const BabyDBMImpl = struct {
 
         var status = Status.init(.SUCCESS);
         var remover = ProcessorRemove{ .status = &status };
-        self.processImpl(io, ProcessorRemove, &remover, key, true) catch
-            return Status.init(.SYSTEM_ERROR);
+        self.processImpl(io, ProcessorRemove, &remover, key, true) catch |err|
+            return mapProcessErr(err);
         return status;
     }
 
@@ -1092,10 +1105,11 @@ const BabyDBMImpl = struct {
     /// If the key does not exist: inserts a new record with value.
     /// Port of C++ BabyDBMImpl::Append / AppendImpl.
     pub fn append(self: *BabyDBMImpl, io: std.Io, key: []const u8, value: []const u8, delim: []const u8) Status {
-
+        const policy = self.lockPolicy(io);
         // Drain reorg queue under exclusive global lock before taking the shared lock.
         if (self.reorg_nodes.count() > 0) {
-            self.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             {
                 defer self.mutex.unlock(io);
                 self.reorganizeTree() catch return Status.init(.SYSTEM_ERROR);
@@ -1103,13 +1117,15 @@ const BabyDBMImpl = struct {
         }
 
         // Shared global lock for tree traversal.
-        self.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
 
         const leaf = self.searchTree(key);
 
         // Exclusive leaf lock for the write.
-        leaf.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&leaf.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer leaf.mutex.unlock(io);
 
         self.appendImpl(leaf, key, value, delim) catch return Status.init(.SYSTEM_ERROR);
@@ -1187,17 +1203,21 @@ const BabyDBMImpl = struct {
         proc: *P,
         writable: bool,
     ) Status {
+        const policy = self.lockPolicy(io);
         // C++ always holds shared_lock on the outer mutex for processFirst.
-        self.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
 
         // Loop forward through leaves until a non-empty one is found (C++ cc:487-506).
         var leaf_opt: ?*BabyLeafNode = self.first_node;
         while (leaf_opt) |leaf| {
             if (writable) {
-                leaf.mutex.lockUncancelable(io);
+                thread_util.acquireRwLock(&leaf.mutex, io, policy) catch |err|
+                    return thread_util.lockErrorToStatus(err);
             } else {
-                leaf.mutex.lockSharedUncancelable(io);
+                thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+                    return thread_util.lockErrorToStatus(err);
             }
 
             if (leaf.records.items.len > 0) {
@@ -1243,9 +1263,11 @@ const BabyDBMImpl = struct {
             return Status.init(.INVALID_ARGUMENT_ERROR);
         }
 
+        const policy = self.lockPolicy(io);
         // Drain reorg queue under exclusive global lock before taking the shared lock (R-20).
         if (self.reorg_nodes.count() > 0) {
-            self.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             {
                 defer self.mutex.unlock(io);
                 self.reorganizeTree() catch return Status.init(.SYSTEM_ERROR);
@@ -1256,7 +1278,8 @@ const BabyDBMImpl = struct {
         var leaf_map: std.AutoHashMapUnmanaged(*BabyLeafNode, void) = .{};
         defer leaf_map.deinit(self.allocator);
 
-        self.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
 
         for (keys) |key| {
@@ -1269,7 +1292,7 @@ const BabyDBMImpl = struct {
         defer unique_leaves.deinit(self.allocator);
 
         var iter = leaf_map.keyIterator();
-        while (iter.next(io)) |leaf_ptr| {
+        while (iter.next()) |leaf_ptr| {
             unique_leaves.append(self.allocator, leaf_ptr.*) catch return Status.init(.SYSTEM_ERROR);
         }
 
@@ -1284,19 +1307,10 @@ const BabyDBMImpl = struct {
             }.lessThan,
         );
 
-        // Lock all leaves in sorted order.
-        if (writable) {
-            for (unique_leaves.items) |leaf| {
-                leaf.mutex.lockUncancelable(io);
-            }
-        } else {
-            for (unique_leaves.items) |leaf| {
-                leaf.mutex.lockSharedUncancelable(io);
-            }
-        }
+        // Lock all leaves in sorted order; roll back acquired leaves on contention/timeout.
+        var locked_count: usize = 0;
         defer {
-            // Unlock in reverse order.
-            var i = unique_leaves.items.len;
+            var i = locked_count;
             while (i > 0) {
                 i -= 1;
                 const leaf = unique_leaves.items[i];
@@ -1306,6 +1320,16 @@ const BabyDBMImpl = struct {
                     leaf.mutex.unlockShared(io);
                 }
             }
+        }
+        for (unique_leaves.items) |leaf| {
+            if (writable) {
+                thread_util.acquireRwLock(&leaf.mutex, io, policy) catch |err|
+                    return thread_util.lockErrorToStatus(err);
+            } else {
+                thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+                    return thread_util.lockErrorToStatus(err);
+            }
+            locked_count += 1;
         }
 
         // Process each key-proc pair.
@@ -1325,8 +1349,10 @@ const BabyDBMImpl = struct {
         proc: *P,
         writable: bool,
     ) Status {
+        const policy = self.lockPolicy(io);
         // C++ always holds shared_lock on the outer mutex; per-leaf lock handles mutation safety.
-        self.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
 
         // Pre-loop sentinel — matches C++ `proc->ProcessEmpty(NOOP)` before the leaf loop.
@@ -1335,9 +1361,11 @@ const BabyDBMImpl = struct {
         var leaf = self.first_node;
         while (true) {
             if (writable) {
-                leaf.mutex.lockUncancelable(io);
+                thread_util.acquireRwLock(&leaf.mutex, io, policy) catch |err|
+                    return thread_util.lockErrorToStatus(err);
             } else {
-                leaf.mutex.lockSharedUncancelable(io);
+                thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+                    return thread_util.lockErrorToStatus(err);
             }
 
             // Collect keys from this leaf (because processImplOnLeaf modifies records).
@@ -1408,7 +1436,8 @@ const BabyDBMImpl = struct {
 
     /// Clear all records and reset the tree to a single empty leaf.
     pub fn clear(self: *BabyDBMImpl, io: std.Io) Status {
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         if (self.update_logger) |ul| {
@@ -1449,7 +1478,8 @@ const BabyDBMImpl = struct {
 
     /// Synchronize changes to disk.
     pub fn synchronize(self: *BabyDBMImpl, io: std.Io, hard: bool) Status {
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         // C++ Synchronize has no early return but skips all work when !open_ || !writable_,
@@ -1474,7 +1504,7 @@ const BabyDBMImpl = struct {
         // Acquire exclusive lock post-open (concurrent callers). Pre-open
         // (in-memory use without open()) is single-threaded — no lock needed.
         if (self.open) {
-            self.mutex.lockUncancelable(io);
+            try thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io));
             defer self.mutex.unlock(io);
             return self.inspectLocked(allocator);
         }
@@ -1733,7 +1763,8 @@ const BabyDBMImpl = struct {
 
     /// Open a database file for reading/writing.
     fn openImpl(self: *BabyDBMImpl, io: std.Io, path: []const u8, writable: bool, options: OpenOptions) !Status {
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         if (self.open) {
@@ -1823,7 +1854,12 @@ const BabyDBMImpl = struct {
 
     /// Close the database file.
     fn closeImpl(self: *BabyDBMImpl, io: std.Io) Status {
-        self.mutex.lockUncancelable(io);
+        return self.closeImplWithPolicy(io, self.lockPolicy(io));
+    }
+
+    fn closeImplWithPolicy(self: *BabyDBMImpl, io: std.Io, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         if (!self.open) {
@@ -1840,6 +1876,7 @@ const BabyDBMImpl = struct {
         }
 
         // Clear tree and reset state.
+        self.reorg_nodes.clear(self.allocator);
         self.releaseAllNodes();
 
         const new_root_leaf = self.allocator.create(BabyLeafNode) catch
@@ -1930,7 +1967,7 @@ fn iterInit(dbm: *BabyDBMImpl, io: std.Io, allocator: std.mem.Allocator) !*BabyD
     // Pre-open (in-memory): single-threaded, no lock needed.
     // Locks are taken whether or not the database is opened: an unopened
     // BabyDBM can be shared by threads too, and processImpl always locks.
-    dbm.mutex.lockUncancelable(io);
+    try thread_util.acquireRwLock(&dbm.mutex, io, dbm.lockPolicy(io));
     defer dbm.mutex.unlock(io);
     try dbm.iterators.append(allocator, self);
 
@@ -2005,16 +2042,17 @@ fn iterFirst(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     if (self.dbm == null) return Status.init(.NOT_FOUND_ERROR);
 
     const dbm = self.dbm.?;
-    // Locks are taken whether or not the database is opened: an unopened
-    // BabyDBM can be shared by threads too, and processImpl always locks.
-    dbm.mutex.lockSharedUncancelable(io);
+    const policy = dbm.lockPolicy(io);
+    thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
+        return thread_util.lockErrorToStatus(err);
     defer dbm.mutex.unlockShared(io);
 
     clearPosition(self);
 
     var leaf: ?*BabyLeafNode = dbm.first_node;
     while (leaf != null) {
-        leaf.?.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&leaf.?.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer leaf.?.mutex.unlockShared(io);
         beforeLeafRead(dbm, leaf.?);
 
@@ -2036,16 +2074,17 @@ fn iterLast(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     if (self.dbm == null) return Status.init(.NOT_FOUND_ERROR);
 
     const dbm = self.dbm.?;
-    // Locks are taken whether or not the database is opened: an unopened
-    // BabyDBM can be shared by threads too, and processImpl always locks.
-    dbm.mutex.lockSharedUncancelable(io);
+    const policy = dbm.lockPolicy(io);
+    thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
+        return thread_util.lockErrorToStatus(err);
     defer dbm.mutex.unlockShared(io);
 
     clearPosition(self);
 
     var leaf: ?*BabyLeafNode = dbm.last_node;
     while (leaf != null) {
-        leaf.?.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&leaf.?.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer leaf.?.mutex.unlockShared(io);
         beforeLeafRead(dbm, leaf.?);
 
@@ -2067,16 +2106,17 @@ fn iterJump(self: *BabyDBMIteratorImpl, io: std.Io, key: []const u8) Status {
     if (self.dbm == null) return Status.init(.NOT_FOUND_ERROR);
 
     const dbm = self.dbm.?;
-    // Locks are taken whether or not the database is opened: an unopened
-    // BabyDBM can be shared by threads too, and processImpl always locks.
-    dbm.mutex.lockSharedUncancelable(io);
+    const policy = dbm.lockPolicy(io);
+    thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
+        return thread_util.lockErrorToStatus(err);
     defer dbm.mutex.unlockShared(io);
 
     clearPosition(self);
 
     // Search tree to find the leaf that would contain the key.
     const leaf = dbm.searchTree(key);
-    leaf.mutex.lockSharedUncancelable(io);
+    thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+        return thread_util.lockErrorToStatus(err);
     defer leaf.mutex.unlockShared(io);
     beforeLeafRead(dbm, leaf);
 
@@ -2104,7 +2144,8 @@ fn iterJump(self: *BabyDBMIteratorImpl, io: std.Io, key: []const u8) Status {
     // Try to move to next leaf and find the first record there.
     var next_leaf = leaf.next;
     while (next_leaf != null) {
-        next_leaf.?.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&next_leaf.?.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer next_leaf.?.mutex.unlockShared(io);
         beforeLeafRead(dbm, next_leaf.?);
 
@@ -2203,10 +2244,10 @@ fn iterNext(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     }
 
     const dbm = self.dbm.?;
-    // Locks are taken whether or not the database is opened: an unopened
-    // BabyDBM can be shared by threads too, and processImpl always locks.
+    const policy = dbm.lockPolicy(io);
     const current_key = getCurrentKey(self).?;
-    dbm.mutex.lockSharedUncancelable(io);
+    thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
+        return thread_util.lockErrorToStatus(err);
     defer dbm.mutex.unlockShared(io);
 
     // If leaf_node is null, search for it using the current key.
@@ -2220,7 +2261,8 @@ fn iterNext(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     // lowerBoundInLeaf returns the first idx where records[idx].key >= current_key.
     // If records[idx].key == current_key (exact match), advance idx by 1 to get upper_bound.
     {
-        leaf.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer leaf.mutex.unlockShared(io);
         beforeLeafRead(dbm, leaf);
 
@@ -2244,7 +2286,8 @@ fn iterNext(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     var next_leaf = leaf.next;
     while (next_leaf != null) {
         var current_next = next_leaf.?;
-        current_next.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&current_next.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer current_next.mutex.unlockShared(io);
         beforeLeafRead(dbm, current_next);
 
@@ -2274,10 +2317,10 @@ fn iterPrevious(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     }
 
     const dbm = self.dbm.?;
-    // Locks are taken whether or not the database is opened: an unopened
-    // BabyDBM can be shared by threads too, and processImpl always locks.
+    const policy = dbm.lockPolicy(io);
     const current_key = getCurrentKey(self).?;
-    dbm.mutex.lockSharedUncancelable(io);
+    thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
+        return thread_util.lockErrorToStatus(err);
     defer dbm.mutex.unlockShared(io);
 
     // If leaf_node is null, search for it using the current key.
@@ -2290,7 +2333,8 @@ fn iterPrevious(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     // lower_bound: first idx where records[idx].key >= current_key.
     // records[idx-1] is the predecessor whether or not current_key exists.
     {
-        leaf.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer leaf.mutex.unlockShared(io);
         beforeLeafRead(dbm, leaf);
 
@@ -2308,7 +2352,8 @@ fn iterPrevious(self: *BabyDBMIteratorImpl, io: std.Io) Status {
     var prev_leaf = leaf.prev;
     while (prev_leaf != null) {
         var current_prev = prev_leaf.?;
-        current_prev.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&current_prev.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer current_prev.mutex.unlockShared(io);
         beforeLeafRead(dbm, current_prev);
 
@@ -2336,11 +2381,11 @@ fn iterGet(
     value_out: ?*std.ArrayList(u8),
 ) Status {
     const dbm = self.dbm orelse return Status.init(.NOT_FOUND_ERROR);
-    // Locks are taken whether or not the database is opened: an unopened
-    // BabyDBM can be shared by threads too, and processImpl always locks.
+    const policy = dbm.lockPolicy(io);
     // The database lock comes first: a reorganisation moves the iterator to
     // another leaf under it, so leaf_node is only read once it is held.
-    dbm.mutex.lockSharedUncancelable(io);
+    thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
+        return thread_util.lockErrorToStatus(err);
     defer dbm.mutex.unlockShared(io);
     afterGetLocked(self);
     if (self.leaf_node == null or !self.positioned) {
@@ -2350,7 +2395,8 @@ fn iterGet(
     const leaf = self.leaf_node.?;
     var next_leaf: @TypeOf(leaf.next) = null;
     {
-        leaf.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer leaf.mutex.unlockShared(io);
 
         // Binary search for the lower bound of current_key in the leaf (matching upstream
@@ -2376,7 +2422,8 @@ fn iterGet(
     // Current key was removed and nothing >= it remains in this leaf; advance to next non-empty leaf
     // AFTER releasing leaf.mutex so we never hold two leaf locks at once (no AB-BA deadlock vs processMulti).
     while (next_leaf) |nl| {
-        nl.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&nl.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer nl.mutex.unlockShared(io);
         if (nl.records.items.len > 0) {
             const rec = nl.records.items[0];
@@ -2406,10 +2453,12 @@ fn iterProcess(
     writable: bool,
 ) Status {
     const dbm = self.dbm orelse return Status.init(.NOT_FOUND_ERROR);
+    const policy = dbm.lockPolicy(io);
 
     // If writable and reorg queue is not empty, drain it first.
     if (writable) {
-        dbm.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&dbm.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer dbm.mutex.unlock(io);
 
         if (dbm.reorg_nodes.count() > 0) {
@@ -2419,7 +2468,8 @@ fn iterProcess(
     }
 
     // Acquire shared database lock before reading leaf_node or key (clear/reorg mutate under exclusive lock).
-    dbm.mutex.lockSharedUncancelable(io);
+    thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
+        return thread_util.lockErrorToStatus(err);
     defer dbm.mutex.unlockShared(io);
 
     if (self.leaf_node == null or !self.positioned) {
@@ -2432,7 +2482,8 @@ fn iterProcess(
     // matching upstream BabyDBMIteratorImpl::SyncPosition (#20).
     if (writable) {
         while (true) {
-            leaf.mutex.lockUncancelable(io);
+            thread_util.acquireRwLock(&leaf.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             const idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
             if (idx < leaf.records.items.len) {
                 const target_key = leaf.records.items[idx].key;
@@ -2463,7 +2514,8 @@ fn iterProcess(
         }
     } else {
         while (true) {
-            leaf.mutex.lockSharedUncancelable(io);
+            thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             const idx = dbm.lowerBoundInLeaf(leaf.records.items, current_key);
             if (idx < leaf.records.items.len) {
                 const rec = leaf.records.items[idx];
@@ -3132,9 +3184,17 @@ pub const BabyDBM = struct {
     // Batch Operations
     // -----------------------------------------------------------------------
 
-    pub fn process(self: *BabyDBM, io: std.Io, comptime P: type, key: []const u8, proc: *P, writable: bool) Status {
+    pub fn setLockTimeoutNs(self: *BabyDBM, timeout_ns: i64) void {
+        self.impl.lock_timeout_ns.store(timeout_ns, .monotonic);
+    }
 
-        self.impl.processImpl(io, P, proc, key, writable) catch return Status.init(.SYSTEM_ERROR);
+    pub fn getLockTimeoutNs(self: *const BabyDBM) i64 {
+        return self.impl.lock_timeout_ns.load(.monotonic);
+    }
+
+    pub fn process(self: *BabyDBM, io: std.Io, comptime P: type, key: []const u8, proc: *P, writable: bool) Status {
+        self.impl.processImpl(io, P, proc, key, writable) catch |err|
+            return BabyDBMImpl.mapProcessErr(err);
         return Status.init(.SUCCESS);
     }
 
@@ -3288,8 +3348,8 @@ pub const BabyDBM = struct {
             .found_out = found_out,
             .allocator = self.allocator,
         };
-        self.impl.processImpl(io, ProcessorCompareExchange, &proc, key, true) catch
-            return Status.init(.SYSTEM_ERROR);
+        self.impl.processImpl(io, ProcessorCompareExchange, &proc, key, true) catch |err|
+            return BabyDBMImpl.mapProcessErr(err);
         return status;
     }
 
@@ -3309,8 +3369,8 @@ pub const BabyDBM = struct {
             .current_out = current_out,
             .initial = initial,
         };
-        self.impl.processImpl(io, ProcessorIncrement, &proc, key, true) catch
-            return Status.init(.SYSTEM_ERROR);
+        self.impl.processImpl(io, ProcessorIncrement, &proc, key, true) catch |err|
+            return BabyDBMImpl.mapProcessErr(err);
         return status;
     }
 
@@ -4406,4 +4466,45 @@ test "BabyDBM: Cursor.get reads the iterator's leaf only once it holds the lock"
     try std.testing.expectEqual(@as(usize, 1), Merge.calls);
     try std.testing.expect(st.isOk());
     try std.testing.expectEqualStrings("0200", key_out.items);
+}
+
+test "BabyDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB and leaf locks (#13, #45)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try BabyDBM.init(file_mod.NullFile, lexicalKeyComparator, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+
+    db.setLockTimeoutNs(0);
+    try std.testing.expectEqual(@as(i64, 0), db.getLockTimeoutNs());
+
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+
+    // 1. Contended outer DB mutex.
+    db.impl.mutex.lockUncancelable(io);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.get(io, "k1", &val).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k2", "v2", true, null).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.remove(io, "k1").code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.append(io, "k1", "x", ",").code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.clear(io).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.synchronize(io, false).code);
+    db.impl.mutex.unlock(io);
+
+    // 2. Contended leaf mutex (including multi-leaf rollback in processMulti).
+    const leaf = db.impl.first_node;
+    leaf.mutex.lockUncancelable(io);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.get(io, "k1", &val).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k1", "v2", true, null).code);
+    var p_st = Status.init(.SUCCESS);
+    var g1 = ProcessorGet{ .status = &p_st, .value = null, .allocator = alloc };
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.processMulti(io, ProcessorGet, &.{"k1"}, &.{&g1}, false).code);
+    db.setLockTimeoutNs(2_000_000);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.remove(io, "k1").code);
+    leaf.mutex.unlock(io);
+
+    // 3. After release, database is completely healthy and data untouched.
+    db.setLockTimeoutNs(0);
+    try std.testing.expect(db.get(io, "k1", &val).isOk());
+    try std.testing.expectEqualStrings("v1", val.items);
 }

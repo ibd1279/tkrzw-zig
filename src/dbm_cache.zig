@@ -211,6 +211,10 @@ const CacheSlot = struct {
         self.mutex.lockUncancelable(io);
     }
 
+    fn lockWithPolicy(self: *CacheSlot, io: std.Io, policy: thread_util.LockPolicy) thread_util.LockError!void {
+        return thread_util.acquireRwLock(&self.mutex, io, policy);
+    }
+
     fn unlock(self: *CacheSlot, io: std.Io) void {
         self.mutex.unlock(io);
     }
@@ -410,7 +414,20 @@ const CacheSlot = struct {
         proc: anytype,
         writable: bool,
     ) !void {
-        self.lock(io);
+        return self.processWithPolicy(allocator, io, key, hash, proc, writable, .blocking);
+    }
+
+    fn processWithPolicy(
+        self: *CacheSlot,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        key: []const u8,
+        hash: u64,
+        proc: anytype,
+        writable: bool,
+        policy: thread_util.LockPolicy,
+    ) !void {
+        try self.lockWithPolicy(io, policy);
         defer self.unlock(io);
         try self.processImpl(allocator, key, hash, proc, writable);
     }
@@ -688,7 +705,7 @@ const CacheDBMIteratorImpl = struct {
             .keys = .empty,
             .allocator = allocator,
         };
-        dbm.mutex.lockUncancelable(io);
+        try thread_util.acquireRwLock(&dbm.mutex, io, dbm.lockPolicy(io));
         dbm.iterators.append(allocator, self) catch {
             dbm.mutex.unlock(io);
             allocator.destroy(self);
@@ -843,7 +860,9 @@ const CacheDBMIteratorImpl = struct {
 
         // Hold dbm.mutex shared across slot access so clear()/rebuild() cannot free
         // slot buckets or records concurrently (matching upstream CacheDBMIteratorImpl::Process).
-        dbm.mutex.lockSharedUncancelable(io);
+        const policy = dbm.lockPolicy(io);
+        thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer dbm.mutex.unlockShared(io);
         if (self.slot_index.load(.acquire) < 0) {
             return Status.init(.NOT_FOUND_ERROR);
@@ -854,7 +873,10 @@ const CacheDBMIteratorImpl = struct {
         const record_hash = hash_val >> 8;
 
         var slot: *CacheSlot = &dbm.slots[@intCast(slot_index)];
-        try slot.process(dbm.allocator, io, current_key, record_hash, &wrapper, writable);
+        slot.processWithPolicy(dbm.allocator, io, current_key, record_hash, &wrapper, writable, policy) catch |err| switch (err) {
+            error.WouldBlock, error.TimedOut => |le| return thread_util.lockErrorToStatus(le),
+            else => return err,
+        };
 
         if (!wrapper.full_called) {
             return Status.init(.NOT_FOUND_ERROR);
@@ -901,6 +923,11 @@ const CacheDBMImpl = struct {
     update_logger: ?*UpdateLogger,
     iterators: std.ArrayList(*CacheDBMIteratorImpl),
     mutex: std.Io.RwLock,
+    lock_timeout_ns: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1),
+
+    fn lockPolicy(self: *const CacheDBMImpl, io: std.Io) thread_util.LockPolicy {
+        return thread_util.LockPolicy.fromTimeoutNs(io, self.lock_timeout_ns.load(.monotonic));
+    }
 
     fn init(
         file: File,
@@ -960,7 +987,7 @@ const CacheDBMImpl = struct {
 
     fn deinit(self: *CacheDBMImpl, io: std.Io) void {
         if (self.open) {
-            _ = self.closeImpl(io);
+            _ = self.closeImplWithPolicy(io, .blocking);
         }
         // Orphan iterators.
         for (self.iterators.items) |iter| {
@@ -986,7 +1013,8 @@ const CacheDBMImpl = struct {
         writable: bool,
         options: OpenOptions,
     ) Status {
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         if (self.open) {
@@ -1019,7 +1047,12 @@ const CacheDBMImpl = struct {
     }
 
     fn closeImpl(self: *CacheDBMImpl, io: std.Io) Status {
-        self.mutex.lockUncancelable(io);
+        return self.closeImplWithPolicy(io, self.lockPolicy(io));
+    }
+
+    fn closeImplWithPolicy(self: *CacheDBMImpl, io: std.Io, policy: thread_util.LockPolicy) Status {
+        thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         if (!self.open) {
@@ -1049,15 +1082,26 @@ const CacheDBMImpl = struct {
         proc: anytype,
         writable: bool,
     ) Status {
+        return self.processImplWithPolicy(io, key, proc, writable, .blocking);
+    }
+
+    fn processImplWithPolicy(
+        self: *CacheDBMImpl,
+        io: std.Io,
+        key: []const u8,
+        proc: anytype,
+        writable: bool,
+        policy: thread_util.LockPolicy,
+    ) Status {
         const hash_val = hash_util.primaryHash(key, std.math.maxInt(u64));
         const slot_index = (hash_val & 0xff) % @as(u64, NUM_CACHE_SLOTS);
         const record_hash = hash_val >> 8;
 
         var slot: *CacheSlot = &self.slots[@intCast(slot_index)];
-        // OOM from reserializeRecord surfaces as error.OutOfMemory from the slot.
-        // C++ equivalent: std::bad_alloc propagates uncaught through the entire call chain.
-        // We absorb it into SYSTEM_ERROR to preserve the plain-Status API contract.
-        slot.process(self.allocator, io, key, record_hash, proc, writable) catch return Status.init(.SYSTEM_ERROR);
+        slot.processWithPolicy(self.allocator, io, key, record_hash, proc, writable, policy) catch |err| switch (err) {
+            error.WouldBlock, error.TimedOut => |le| return thread_util.lockErrorToStatus(le),
+            else => return Status.init(.SYSTEM_ERROR),
+        };
         return Status.init(.SUCCESS);
     }
 
@@ -1070,9 +1114,11 @@ const CacheDBMImpl = struct {
     ) Status {
         // Outer DBM lock is shared: slot-level lock provides mutation safety.
         // C++ CacheDBMImpl::Process uses shared_lock even for writable=true.
-        self.mutex.lockSharedUncancelable(io);
+        const policy = self.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
-        return self.processImpl(io, key, proc, writable);
+        return self.processImplWithPolicy(io, key, proc, writable, policy);
     }
 
     fn processMulti(
@@ -1091,7 +1137,9 @@ const CacheDBMImpl = struct {
         var slot_map: std.AutoHashMapUnmanaged(*CacheSlot, void) = .{};
         defer slot_map.deinit(self.allocator);
 
-        self.mutex.lockSharedUncancelable(io);
+        const policy = self.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
 
         for (keys) |key| {
@@ -1121,17 +1169,19 @@ const CacheDBMImpl = struct {
             }.lessThan,
         );
 
-        // Lock all unique slots in sorted order.
-        for (unique_slots.items) |slot| {
-            slot.lock(io);
-        }
+        // Lock all unique slots in sorted order; roll back already-locked slots on timeout.
+        var locked_count: usize = 0;
         defer {
-            // Unlock in reverse order.
-            var i = unique_slots.items.len;
+            var i = locked_count;
             while (i > 0) {
                 i -= 1;
                 unique_slots.items[i].unlock(io);
             }
+        }
+        for (unique_slots.items) |slot| {
+            slot.lockWithPolicy(io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
+            locked_count += 1;
         }
 
         // Process each key-proc pair under the already-held slot locks.
@@ -1153,12 +1203,15 @@ const CacheDBMImpl = struct {
         proc: anytype,
         writable: bool,
     ) Status {
-        self.mutex.lockSharedUncancelable(io);
+        const policy = self.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
 
         for (0..NUM_CACHE_SLOTS) |i| {
             var slot: *CacheSlot = &self.slots[i];
-            slot.lock(io);
+            slot.lockWithPolicy(io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             const found = slot.processFirst(self.allocator, proc, writable);
             slot.unlock(io);
             if (found) return Status.init(.SUCCESS);
@@ -1172,13 +1225,16 @@ const CacheDBMImpl = struct {
         proc: anytype,
         writable: bool,
     ) Status {
-        self.mutex.lockSharedUncancelable(io);
+        const policy = self.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
 
         _ = proc.processEmpty(""); // C++ ProcessEach sentinel: fired once before the slot loop
         for (0..NUM_CACHE_SLOTS) |i| {
             var slot: *CacheSlot = &self.slots[i];
-            slot.lock(io);
+            slot.lockWithPolicy(io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer slot.unlock(io);
 
             slot.processEach(self.allocator, proc, writable) catch return Status.init(.SYSTEM_ERROR);
@@ -1246,7 +1302,8 @@ const CacheDBMImpl = struct {
     }
 
     fn clear(self: *CacheDBMImpl, io: std.Io) Status {
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         if (self.update_logger) |ul| {
@@ -1264,7 +1321,8 @@ const CacheDBMImpl = struct {
         cap_rec_num: i64,
         cap_mem_size: i64,
     ) Status {
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         const new_cap_rec = if (cap_rec_num > 0) cap_rec_num else self.cap_rec_num;
@@ -1298,7 +1356,8 @@ const CacheDBMImpl = struct {
     }
 
     fn synchronize(self: *CacheDBMImpl, io: std.Io, hard: bool) Status {
-        self.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
 
         var status = Status.init(.SUCCESS);
@@ -1476,7 +1535,9 @@ const CacheDBMImpl = struct {
         io: std.Io,
         iter: *CacheDBMIteratorImpl,
     ) !Status {
-        self.mutex.lockSharedUncancelable(io);
+        const policy = self.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
 
         for (iter.keys.items) |k| iter.allocator.free(k);
@@ -1490,7 +1551,8 @@ const CacheDBMImpl = struct {
 
         for (@intCast(start_index)..NUM_CACHE_SLOTS) |i| {
             var slot: *CacheSlot = &self.slots[i];
-            slot.lock(io);
+            slot.lockWithPolicy(io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
             defer slot.unlock(io);
 
             iter.slot_index.store(@intCast(i + 1), .release);
@@ -1833,6 +1895,14 @@ pub const CacheDBM = struct {
         return self.impl.closeImpl(io);
     }
 
+    pub fn setLockTimeoutNs(self: *CacheDBM, timeout_ns: i64) void {
+        self.impl.lock_timeout_ns.store(timeout_ns, .monotonic);
+    }
+
+    pub fn getLockTimeoutNs(self: *const CacheDBM) i64 {
+        return self.impl.lock_timeout_ns.load(.monotonic);
+    }
+
     pub fn get(self: *CacheDBM, io: std.Io, key: []const u8, value: ?*std.ArrayList(u8)) Status {
         var status = Status.init(.NOT_FOUND_ERROR);
         var proc = ProcessorGet{
@@ -1842,10 +1912,12 @@ pub const CacheDBM = struct {
         };
         // C++ CacheDBMImpl::Process uses shared_lock for the outer mutex even for reads.
         // Slot-level lock handles LRU promotion safely.
-        self.impl.mutex.lockSharedUncancelable(io);
+        const policy = self.impl.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
-        // writable=false: read path never allocates, so OOM is impossible here.
-        _ = self.impl.processImpl(io, key, &proc, false);
+        const proc_st = self.impl.processImplWithPolicy(io, key, &proc, false, policy);
+        if (!proc_st.isOk()) return proc_st;
         return status;
     }
 
@@ -2068,24 +2140,31 @@ pub const CacheDBM = struct {
 
     /// Fills `out` with the number of records. Returns PRECONDITION_ERROR if not open.
     pub fn count(self: *CacheDBM, io: std.Io, out: *i64) Status {
-        self.impl.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
-        out.* = self.impl.count(io);
+        var total: i64 = 0;
+        for (0..NUM_CACHE_SLOTS) |i| {
+            total += self.impl.slots[i].count();
+        }
+        out.* = total;
         return Status.init(.SUCCESS);
     }
 
     /// Fills `out` with the file size. Returns PRECONDITION_ERROR if not open.
     pub fn getFileSize(self: *CacheDBM, io: std.Io, out: *i64) Status {
-        self.impl.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
-        out.* = self.impl.getFileSize(io);
+        out.* = self.impl.file.getSizeSimple();
         return Status.init(.SUCCESS);
     }
 
     /// Appends the file path to `out`. Returns PRECONDITION_ERROR if not open.
     pub fn getFilePath(self: *CacheDBM, io: std.Io, out: *std.ArrayList(u8)) Status {
-        self.impl.mutex.lockSharedUncancelable(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         out.clearRetainingCapacity();
@@ -2095,7 +2174,8 @@ pub const CacheDBM = struct {
 
     /// Fills `out` with the modification timestamp. Returns PRECONDITION_ERROR if not open.
     pub fn getTimestamp(self: *CacheDBM, io: std.Io, out: *f64) Status {
-        self.impl.mutex.lockUncancelable(io);
+        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         out.* = @as(f64, @floatFromInt(self.impl.timestamp.nanoseconds)) / 1_000_000_000.0;
@@ -2110,7 +2190,7 @@ pub const CacheDBM = struct {
     }
 
     pub fn inspect(self: *CacheDBM, allocator: std.mem.Allocator, io: std.Io) !std.ArrayList([2][]u8) {
-        self.impl.mutex.lockUncancelable(io);
+        try thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io));
         defer self.impl.mutex.unlock(io);
 
         var result: std.ArrayList([2][]u8) = .empty;
@@ -2266,7 +2346,9 @@ pub const CacheDBM = struct {
     ) Status {
         var status = Status.init(.SUCCESS);
         // Outer DBM lock is shared: slot-level lock provides mutation safety.
-        self.impl.mutex.lockSharedUncancelable(io);
+        const policy = self.impl.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
         var proc = ProcessorCompareExchange{
             .status = &status,
@@ -2276,7 +2358,7 @@ pub const CacheDBM = struct {
             .found_out = found_out,
             .allocator = self.allocator,
         };
-        const proc_st = self.impl.processImpl(io, key, &proc, true);
+        const proc_st = self.impl.processImplWithPolicy(io, key, &proc, true, policy);
         if (!proc_st.isOk()) return proc_st;
         return status;
     }
@@ -2292,7 +2374,9 @@ pub const CacheDBM = struct {
     ) Status {
         var status = Status.init(.SUCCESS);
         // Outer DBM lock is shared: slot-level lock provides mutation safety.
-        self.impl.mutex.lockSharedUncancelable(io);
+        const policy = self.impl.lockPolicy(io);
+        thread_util.acquireRwLockShared(&self.impl.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlockShared(io);
         var proc = ProcessorIncrement{
             .status = &status,
@@ -2300,7 +2384,7 @@ pub const CacheDBM = struct {
             .current_out = current_out,
             .initial = initial,
         };
-        const proc_st = self.impl.processImpl(io, key, &proc, true);
+        const proc_st = self.impl.processImplWithPolicy(io, key, &proc, true, policy);
         if (!proc_st.isOk()) return proc_st;
         return status;
     }
@@ -3443,4 +3527,47 @@ test "CacheDBM: cursor jump, rebuild, synchronize unopened, cancelled cursors, k
         const kept = cdb.countSimple(io);
         try std.testing.expect(kept > 0 and kept <= 32);
     }
+}
+
+test "CacheDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB and slot locks (#13, #45)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try CacheDBM.init(file_mod.NullFile, 1000, 1_000_000, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+
+    db.setLockTimeoutNs(0);
+    try std.testing.expectEqual(@as(i64, 0), db.getLockTimeoutNs());
+
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+
+    // 1. Contended outer DB mutex.
+    db.impl.mutex.lockUncancelable(io);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.get(io, "k1", &val).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k2", "v2", true, null).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.remove(io, "k1").code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.clear(io).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.rebuild(io).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.synchronize(io, false).code);
+    db.impl.mutex.unlock(io);
+
+    // 2. Contended slot mutex (including multi-slot rollback in processMulti).
+    const h = hash_util.primaryHash("k1", std.math.maxInt(u64));
+    const slot_idx: usize = @intCast((h & 0xff) % @as(u64, NUM_CACHE_SLOTS));
+    db.impl.slots[slot_idx].lock(io);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.get(io, "k1", &val).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k1", "v2", true, null).code);
+    var p_st = Status.init(.SUCCESS);
+    var g1 = ProcessorGet{ .status = &p_st, .value = null, .allocator = alloc };
+    var g2 = ProcessorGet{ .status = &p_st, .value = null, .allocator = alloc };
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.processMulti(io, ProcessorGet, &.{ "k1", "k2" }, &.{ &g1, &g2 }, false).code);
+    db.setLockTimeoutNs(2_000_000);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.remove(io, "k1").code);
+    db.impl.slots[slot_idx].unlock(io);
+
+    // 3. After release, database is completely healthy and data untouched.
+    db.setLockTimeoutNs(0);
+    try std.testing.expect(db.get(io, "k1", &val).isOk());
+    try std.testing.expectEqualStrings("v1", val.items);
 }
