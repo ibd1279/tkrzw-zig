@@ -2845,8 +2845,10 @@ pub const SkipDBM = struct {
                 .val_buf = &self.value_buf,
                 .alloc = self.alloc,
             };
-            if (self.cursor.process( io,Proc, &proc, false).isOk() and !proc.oom) filled = true;
+            const proc_st = self.cursor.process(io, Proc, &proc, false);
             if (proc.oom) return error.OutOfMemory;
+            if (proc_st.code == .INFEASIBLE_ERROR) return error.Infeasible;
+            if (proc_st.isOk()) filled = true;
 
             if (!filled) {
                 self.done = true;
@@ -2855,7 +2857,9 @@ pub const SkipDBM = struct {
 
             // Advance cursor. If it reaches the end, mark done so the next
             // call returns null rather than re-reading the last record.
-            if (!self.cursor.next(io).isOk()) self.done = true;
+            const next_st = self.cursor.next(io);
+            if (next_st.code == .INFEASIBLE_ERROR) return error.Infeasible;
+            if (!next_st.isOk()) self.done = true;
 
             return Entry{
                 .key = self.key_buf.items,
@@ -2927,14 +2931,20 @@ pub const SkipDBM = struct {
     }
 
     pub fn deinit(self: *SkipDBM, io: std.Io) void {
-        // No mutex acquisition: deinit destroys the object; any concurrent access
-        // would be UB regardless.
+        // Close cleanly (flushing pending sorted writes and closure flag) if still open,
+        // matching HashDBMImpl.deinit and TreeDBMImpl.deinit.
+        if (self.impl.open) {
+            _ = closeImplWithPolicy(self.impl, io, .blocking);
+        }
+
         if (self.impl.cache) |cache| {
             cache.deinit();
+            self.impl.cache = null;
         }
 
         if (self.impl.sorter) |sorter| {
             sorter.deinit(io);
+            self.impl.sorter = null;
         }
 
         if (self.impl.sorted_file) |sf| {
@@ -2942,17 +2952,18 @@ pub const SkipDBM = struct {
             self.impl.sorted_file = null;
         }
 
+        // Orphan any remaining caller-owned cursors instead of destroying them.
         for (self.impl.iterators.items) |iter| {
-            self.allocator.destroy(iter);
+            iter.dbm = null;
+            iter.record_offset = -1;
+            iter.record_index = -1;
         }
         self.impl.iterators.deinit(self.allocator);
 
         self.impl.path.deinit(self.allocator);
         self.impl.sorted_path.deinit(self.allocator);
 
-        _ = self.impl.file.close(io);
-
-        // deinit closes the file (if still open) and frees the File implementation.
+        // deinit frees the File implementation.
         self.impl.file.deinit(self.allocator);
         self.allocator.destroy(self.impl);
         // SkipDBM is a stack value; do not destroy(self).
@@ -3867,7 +3878,9 @@ pub const SkipDBM = struct {
             .value_buf = .empty,
             .done = false,
         };
-        if (!iter.cursor.first(io).isOk()) iter.done = true;
+        const st = iter.cursor.first(io);
+        if (st.code == .INFEASIBLE_ERROR) return error.Infeasible;
+        if (!st.isOk()) iter.done = true;
         return iter;
     }
 
@@ -3881,7 +3894,9 @@ pub const SkipDBM = struct {
             .value_buf = .empty,
             .done = false,
         };
-        if (!iter.cursor.jump( io,key).isOk()) iter.done = true;
+        const st = iter.cursor.jump(io, key);
+        if (st.code == .INFEASIBLE_ERROR) return error.Infeasible;
+        if (!st.isOk()) iter.done = true;
         return iter;
     }
 

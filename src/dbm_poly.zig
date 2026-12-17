@@ -901,7 +901,7 @@ pub const PolyDBM = struct {
 
     /// Return a Zig-style iterator positioned at the first record.
     /// The caller must call deinit() when done.
-    pub fn iterate(self: *Self, alloc: std.mem.Allocator, io: Io) !PolyIterator {
+    pub fn iterate(self: *Self, alloc: std.mem.Allocator, io: Io) PolyError!PolyIterator {
         var cursor = try PolyCursor.init(self, io);
         errdefer cursor.deinit(io);
         var iter = PolyIterator{
@@ -911,14 +911,18 @@ pub const PolyDBM = struct {
             .value_buf = .empty,
             .done = false,
         };
-        if (!iter.cursor.first(io).isOk()) iter.done = true;
+        const st = iter.cursor.first(io);
+        if (st.code == .NOT_FOUND_ERROR) {
+            iter.done = true;
+        } else if (!st.isOk()) {
+            return codeToError(st.code);
+        }
         return iter;
     }
 
     /// Return a Zig-style iterator positioned at the first record >= key.
     /// The caller must call deinit() when done.
-    pub fn iterateFrom(self: *Self, alloc: std.mem.Allocator, io: Io, key: []const u8) !PolyIterator {
-
+    pub fn iterateFrom(self: *Self, alloc: std.mem.Allocator, io: Io, key: []const u8) PolyError!PolyIterator {
         var cursor = try PolyCursor.init(self, io);
         errdefer cursor.deinit(io);
         var iter = PolyIterator{
@@ -928,7 +932,12 @@ pub const PolyDBM = struct {
             .value_buf = .empty,
             .done = false,
         };
-        if (!iter.cursor.jump(io, key).isOk()) iter.done = true;
+        const st = iter.cursor.jump(io, key);
+        if (st.code == .NOT_FOUND_ERROR) {
+            iter.done = true;
+        } else if (!st.isOk()) {
+            return codeToError(st.code);
+        }
         return iter;
     }
 
@@ -1049,26 +1058,34 @@ pub const PolyCursor = struct {
 
     const Self = @This();
 
+    fn mapCursorInitErr(err: anyerror) PolyError {
+        return switch (err) {
+            error.OutOfMemory => PolyError.OutOfMemory,
+            error.WouldBlock, error.TimedOut => PolyError.Infeasible,
+            else => PolyError.SystemError,
+        };
+    }
+
     /// Creates a cursor from a PolyDBM.
-    pub fn init(db: *PolyDBM, io: Io) !Self {
+    pub fn init(db: *PolyDBM, io: Io) PolyError!Self {
         return switch (db.backend) {
             BackendType.hash => |*hash_db| Self{
-                .backend = .{ .hash = try hash_db.makeCursor(io) },
+                .backend = .{ .hash = hash_db.makeCursor(io) catch |err| return mapCursorInitErr(err) },
             },
             BackendType.tree => |*tree_db| Self{
-                .backend = .{ .tree = try tree_db.makeCursor(io) },
+                .backend = .{ .tree = tree_db.makeCursor(io) catch |err| return mapCursorInitErr(err) },
             },
             BackendType.skip => |*skip_db| Self{
-                .backend = .{ .skip = try skip_db.makeCursor(io) },
+                .backend = .{ .skip = skip_db.makeCursor(io) catch |err| return mapCursorInitErr(err) },
             },
             BackendType.tiny => |*tiny_db| Self{
-                .backend = .{ .tiny = try tiny_db.makeCursor(io) },
+                .backend = .{ .tiny = tiny_db.makeCursor(io) catch |err| return mapCursorInitErr(err) },
             },
             BackendType.baby => |*baby_db| Self{
-                .backend = .{ .baby = try baby_db.makeCursor(io) },
+                .backend = .{ .baby = baby_db.makeCursor(io) catch |err| return mapCursorInitErr(err) },
             },
             BackendType.cache => |*cache_db| Self{
-                .backend = .{ .cache = try cache_db.makeCursor(io) },
+                .backend = .{ .cache = cache_db.makeCursor(io) catch |err| return mapCursorInitErr(err) },
             },
         };
     }
@@ -1306,21 +1323,27 @@ pub const PolyIterator = struct {
     /// The returned slices point into internal buffers and are invalidated
     /// on the next call to next() or deinit(). Copy them if you need the
     /// data to outlive this call.
-    pub fn next(self: *Self, io: Io) !?Entry {
+    pub fn next(self: *Self, io: Io) PolyError!?Entry {
         if (self.done) return null;
 
         // Fill internal buffers from the current cursor position.
         self.key_buf.clearRetainingCapacity();
         self.value_buf.clearRetainingCapacity();
         const st = self.cursor.get(self.alloc, io, &self.key_buf, &self.value_buf);
-        if (!st.isOk()) {
+        if (st.code == .NOT_FOUND_ERROR) {
             self.done = true;
             return null;
         }
+        if (!st.isOk()) return codeToError(st.code);
 
         // Advance cursor. If it reaches the end, mark done so the next
         // call returns null rather than re-reading the last record.
-        if (!self.cursor.next(io).isOk()) self.done = true;
+        const next_st = self.cursor.next(io);
+        if (next_st.code == .NOT_FOUND_ERROR) {
+            self.done = true;
+        } else if (!next_st.isOk()) {
+            return codeToError(next_st.code);
+        }
 
         return Entry{
             .key = self.key_buf.items,

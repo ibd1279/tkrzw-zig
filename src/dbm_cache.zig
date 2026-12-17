@@ -768,6 +768,7 @@ const CacheDBMIteratorImpl = struct {
 
         const st = try dbm.readNextBucketRecords(io, self);
         if (!st.isOk()) {
+            self.slot_index.store(-1, .release);
             return st;
         }
 
@@ -2168,11 +2169,13 @@ pub const CacheDBM = struct {
         return false;
     }
 
-    /// Fills `out` with the number of records. Returns PRECONDITION_ERROR if not open.
+    /// Fills `out` with the number of records.
     pub fn count(self: *CacheDBM, io: std.Io, out: *i64) Status {
-        thread_util.acquireRwLockShared(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
+        // Exclusive DB lock matches getEffectiveDataSize/getMemoryUsage and avoids
+        // racing with writers that hold self.impl.mutex shared while updating slot.num_records.
+        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
             return thread_util.lockErrorToStatus(err);
-        defer self.impl.mutex.unlockShared(io);
+        defer self.impl.mutex.unlock(io);
         var total: i64 = 0;
         for (0..NUM_CACHE_SLOTS) |i| {
             total += self.impl.slots[i].count();

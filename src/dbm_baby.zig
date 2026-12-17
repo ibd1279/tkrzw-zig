@@ -1883,16 +1883,18 @@ const BabyDBMImpl = struct {
             status.mergeFrom(self.file.close(io));
         }
 
-        // Clear tree and reset state.
-        self.reorg_nodes.clear(self.allocator);
-        self.releaseAllNodes();
-
+        // Allocate the fresh root leaf BEFORE releasing existing nodes so OOM cannot
+        // leave the tree with a dangling root pointer.
         const new_root_leaf = self.allocator.create(BabyLeafNode) catch
             return Status.init(.SYSTEM_ERROR);
         new_root_leaf.* = BabyLeafNode{
             .prev = null,
             .next = null,
         };
+
+        // Clear tree and reset state.
+        self.reorg_nodes.clear(self.allocator);
+        self.releaseAllNodes();
 
         self.root = .{ .leaf = new_root_leaf };
         self.first_node = new_root_leaf;
@@ -2239,16 +2241,13 @@ fn iterJumpUpper(self: *BabyDBMIteratorImpl, io: std.Io, key: []const u8, inclus
 /// after current_key. If key was deleted, upper_bound still finds the correct successor.
 /// Returns SUCCESS in all cases (cleared position when no successor exists).
 fn iterNext(self: *BabyDBMIteratorImpl, io: std.Io) Status {
-    if (self.dbm == null or !self.positioned) {
-        return Status.init(.NOT_FOUND_ERROR);
-    }
-
-    const dbm = self.dbm.?;
+    const dbm = self.dbm orelse return Status.init(.NOT_FOUND_ERROR);
     const policy = dbm.lockPolicy(io);
-    const current_key = getCurrentKey(self).?;
     thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
         return thread_util.lockErrorToStatus(err);
     defer dbm.mutex.unlockShared(io);
+    if (!self.positioned) return Status.init(.NOT_FOUND_ERROR);
+    const current_key = getCurrentKey(self) orelse return Status.init(.NOT_FOUND_ERROR);
 
     // If leaf_node is null, search for it using the current key.
     if (self.leaf_node == null) {
@@ -2312,16 +2311,13 @@ fn iterNext(self: *BabyDBMIteratorImpl, io: std.Io) Status {
 /// > current_key, and records[idx-1] is the correct predecessor regardless.
 /// Returns SUCCESS in all cases (cleared position when no predecessor exists).
 fn iterPrevious(self: *BabyDBMIteratorImpl, io: std.Io) Status {
-    if (self.dbm == null or !self.positioned) {
-        return Status.init(.NOT_FOUND_ERROR);
-    }
-
-    const dbm = self.dbm.?;
+    const dbm = self.dbm orelse return Status.init(.NOT_FOUND_ERROR);
     const policy = dbm.lockPolicy(io);
-    const current_key = getCurrentKey(self).?;
     thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
         return thread_util.lockErrorToStatus(err);
     defer dbm.mutex.unlockShared(io);
+    if (!self.positioned) return Status.init(.NOT_FOUND_ERROR);
+    const current_key = getCurrentKey(self) orelse return Status.init(.NOT_FOUND_ERROR);
 
     // If leaf_node is null, search for it using the current key.
     if (self.leaf_node == null) {

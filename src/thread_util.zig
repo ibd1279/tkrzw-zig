@@ -48,7 +48,9 @@ fn sleepBackoff(io: std.Io, deadline_ns: i96, backoff_ns: *i96) LockError!void {
     if (now_ns >= deadline_ns) return error.TimedOut;
     const remaining: i96 = deadline_ns -| now_ns;
     const wait_ns: i96 = @min(backoff_ns.*, remaining);
-    io.sleep(std.Io.Duration.fromNanoseconds(wait_ns), .awake) catch {};
+    io.sleep(std.Io.Duration.fromNanoseconds(wait_ns), .awake) catch {
+        std.Thread.yield() catch {};
+    };
     backoff_ns.* = @min(backoff_ns.* * 2, MAX_BACKOFF_NS);
 }
 
@@ -469,7 +471,7 @@ pub const HashMutex = struct {
     }
 
     pub fn lockOneByIndexWithPolicy(self: *HashMutex, bucket_index: i64, io: ?std.Io, policy: LockPolicy) LockError!bool {
-        if (bucket_index >= self.num_buckets.load(.monotonic)) return false;
+        if (bucket_index < 0 or bucket_index >= self.num_buckets.load(.monotonic)) return false;
         const slot_index = self.slotIndexFor(bucket_index);
         try self.slots[slot_index].lockWithPolicy(io, policy);
         return true;
@@ -501,7 +503,7 @@ pub const HashMutex = struct {
     }
 
     pub fn lockOneSharedByIndexWithPolicy(self: *HashMutex, bucket_index: i64, io: ?std.Io, policy: LockPolicy) LockError!bool {
-        if (bucket_index >= self.num_buckets.load(.monotonic)) return false;
+        if (bucket_index < 0 or bucket_index >= self.num_buckets.load(.monotonic)) return false;
         const slot_index = self.slotIndexFor(bucket_index);
         try self.slots[slot_index].lockSharedWithPolicy(io, policy);
         return true;

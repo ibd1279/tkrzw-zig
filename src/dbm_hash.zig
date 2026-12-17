@@ -3282,6 +3282,7 @@ pub const HashDBM = struct {
             self.key_buf.clearRetainingCapacity();
             self.value_buf.clearRetainingCapacity();
             const st = self.cursor.get(io, &self.key_buf, &self.value_buf);
+            if (st.code == .INFEASIBLE_ERROR) return error.Infeasible;
             if (!st.isOk()) {
                 self.done = true;
                 return null;
@@ -3289,7 +3290,9 @@ pub const HashDBM = struct {
 
             // Advance cursor. If it reaches the end, mark done so the next
             // call returns null rather than re-reading the last record.
-            if (!self.cursor.next(io).isOk()) self.done = true;
+            const next_st = self.cursor.next(io);
+            if (next_st.code == .INFEASIBLE_ERROR) return error.Infeasible;
+            if (!next_st.isOk()) self.done = true;
 
             return Entry{
                 .key = self.key_buf.items,
@@ -3470,7 +3473,9 @@ pub const HashDBM = struct {
             .value_buf = .empty,
             .done = false,
         };
-        if (!iter.cursor.first(io).isOk()) iter.done = true;
+        const st = iter.cursor.first(io);
+        if (st.code == .INFEASIBLE_ERROR) return error.Infeasible;
+        if (!st.isOk()) iter.done = true;
         return iter;
     }
 
@@ -3486,7 +3491,9 @@ pub const HashDBM = struct {
             .value_buf = .empty,
             .done = false,
         };
-        if (!iter.cursor.jump(io, key).isOk()) iter.done = true;
+        const st = iter.cursor.jump(io, key);
+        if (st.code == .INFEASIBLE_ERROR) return error.Infeasible;
+        if (!st.isOk()) iter.done = true;
         return iter;
     }
 

@@ -163,8 +163,10 @@ pub const MemIndex = struct {
             if (!std.mem.eql(u8, key_buf.items, key)) break;
 
             const value_copy = try self.allocator.dupe(u8, val_buf.items);
-            errdefer self.allocator.free(value_copy);
-            try values.append(self.allocator, value_copy);
+            values.append(self.allocator, value_copy) catch |err| {
+                self.allocator.free(value_copy);
+                return err;
+            };
 
             const st_next = iter.it.next(io);
             try mapLockStatus(st_next);

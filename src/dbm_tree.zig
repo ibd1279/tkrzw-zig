@@ -1859,12 +1859,15 @@ const TreeDBMImpl = struct {
     // -----------------------------------------------------------------------
 
     fn processImpl(self: *TreeDBMImpl, io: std.Io, key: []const u8, proc: anytype, writable: bool) Status {
-        if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
-        if (writable and !self.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
         const policy = self.lockPolicy(io);
         if (writable and self.reorg_ids.count() > 0) {
             thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) {
+                self.mutex.unlock(io);
+                return pre_st;
+            }
             const reorg_st = self.reorganizeTree(io);
             self.mutex.unlock(io);
             if (!reorg_st.isOk()) return reorg_st;
@@ -1872,6 +1875,12 @@ const TreeDBMImpl = struct {
         thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
+        if (writable) {
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) return pre_st;
+        } else if (!self.open) {
+            return Status.initMsg(.PRECONDITION_ERROR, "not opened");
+        }
         const leaf = self.searchTree(io, key) catch |err| {
             return pageLoadErrorToStatus(err);
         };
@@ -1893,13 +1902,17 @@ const TreeDBMImpl = struct {
     }
 
     fn processFirstImpl(self: *TreeDBMImpl, io: std.Io, proc: anytype, writable: bool) Status {
-        if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         const policy = self.lockPolicy(io);
         // As C++: a writing call first runs the reorganisations queued by
         // earlier writes, under the exclusive lock.
         if (writable and self.reorg_ids.count() > 0) {
             thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) {
+                self.mutex.unlock(io);
+                return pre_st;
+            }
             const reorg_st = self.reorganizeTree(io);
             self.mutex.unlock(io);
             if (!reorg_st.isOk()) return reorg_st;
@@ -1907,10 +1920,12 @@ const TreeDBMImpl = struct {
         thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
-        // As C++: a writing call needs a writable, healthy database.
+        // As C++: a writing call needs a writable, healthy database; read-only needs open.
         if (writable) {
             const pre_st = self.checkWritable();
             if (!pre_st.isOk()) return pre_st;
+        } else if (!self.open) {
+            return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         }
         var node_id = self.first_id;
         while (node_id != 0) {
@@ -1972,13 +1987,17 @@ const TreeDBMImpl = struct {
     }
 
     fn processEachImpl(self: *TreeDBMImpl, io: std.Io, proc: anytype, writable: bool) Status {
-        if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         const policy = self.lockPolicy(io);
         // As C++: a writing call first runs the reorganisations queued by
         // earlier writes, under the exclusive lock.
         if (writable and self.reorg_ids.count() > 0) {
             thread_util.acquireRwLock(&self.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
+            const pre_st = self.checkWritable();
+            if (!pre_st.isOk()) {
+                self.mutex.unlock(io);
+                return pre_st;
+            }
             const reorg_st = self.reorganizeTree(io);
             self.mutex.unlock(io);
             if (!reorg_st.isOk()) return reorg_st;
@@ -1986,10 +2005,12 @@ const TreeDBMImpl = struct {
         thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
-        // As C++: a writing call needs a writable, healthy database.
+        // As C++: a writing call needs a writable, healthy database; read-only needs open.
         if (writable) {
             const pre_st = self.checkWritable();
             if (!pre_st.isOk()) return pre_st;
+        } else if (!self.open) {
+            return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         }
         // Signal begin.
         _ = proc.processEmpty("");
@@ -2246,6 +2267,11 @@ const TreeDBMImpl = struct {
     // -----------------------------------------------------------------------
 
     fn openImpl(self: *TreeDBMImpl, io: std.Io, path: []const u8, writable: bool, opts: OpenOptions, params: TuningParameters) Status {
+        thread_util.acquireRwLock(&self.mutex, io, self.lockPolicy(io)) catch |err|
+            return thread_util.lockErrorToStatus(err);
+        defer self.mutex.unlock(io);
+        if (self.open) return Status.initMsg(.PRECONDITION_ERROR, "already open");
+
         const hash_params = HashDBM.TuningParameters{
             .update_mode = params.update_mode,
             .record_crc_mode = params.record_crc_mode,
@@ -2259,11 +2285,14 @@ const TreeDBMImpl = struct {
             .cache_buckets = params.cache_buckets,
             .cipher_key = params.cipher_key,
         };
-        const hash_st = self.hash_dbm.openAdvanced( io,path, writable, opts, hash_params);
+        const hash_st = self.hash_dbm.openAdvanced(io, path, writable, opts, hash_params);
         if (!hash_st.isOk()) return hash_st;
         self.writable = writable;
         self.path.clearRetainingCapacity();
-        self.path.appendSlice(self.allocator, path) catch return Status.init(.SYSTEM_ERROR);
+        self.path.appendSlice(self.allocator, path) catch {
+            _ = self.hash_dbm.close(io);
+            return Status.init(.SYSTEM_ERROR);
+        };
         if (params.max_page_size > 0) self.max_page_size = params.max_page_size;
         if (params.max_branches > 0) self.max_branches = params.max_branches;
         if (params.max_cached_pages > 0) self.max_cached_pages = params.max_cached_pages;
@@ -2275,20 +2304,41 @@ const TreeDBMImpl = struct {
         const is_new = self.hash_dbm.countInternal() == 0;
         if (is_new) {
             const root_id = LEAF_NODE_ID_BASE;
-            const root_leaf = self.newLeafNode(root_id) catch return Status.init(.SYSTEM_ERROR);
+            const root_leaf = self.newLeafNode(root_id) catch {
+                _ = self.hash_dbm.close(io);
+                return Status.init(.SYSTEM_ERROR);
+            };
             self.root_id = root_id;
             self.first_id = root_id;
             self.last_id = root_id;
             self.num_leaf_nodes = 1;
             const slot_idx = leafSlotIndex(root_id);
-            const slot = &self.leaf_slots[slot_idx];
-            slot.mutex.lockUncancelable(io);
-            defer slot.mutex.unlock(io);
-            slot.cache.add(root_id, root_leaf, self.allocator) catch return Status.init(.SYSTEM_ERROR);
-            if (writable) return self.saveMetadata();
+            {
+                const slot = &self.leaf_slots[slot_idx];
+                slot.mutex.lockUncancelable(io);
+                defer slot.mutex.unlock(io);
+                slot.cache.add(root_id, root_leaf, self.allocator) catch {
+                    root_leaf.deinit();
+                    _ = self.hash_dbm.close(io);
+                    return Status.init(.SYSTEM_ERROR);
+                };
+            }
+            const meta_st = if (writable) self.saveMetadata() else Status.init(.SUCCESS);
+            if (!meta_st.isOk()) {
+                self.discardLeafCache(io);
+                _ = self.hash_dbm.close(io);
+                return meta_st;
+            }
+            self.open = true;
             return Status.init(.SUCCESS);
         }
-        return self.loadMetadata();
+        const load_st = self.loadMetadata();
+        if (!load_st.isOk()) {
+            _ = self.hash_dbm.close(io);
+            return load_st;
+        }
+        self.open = true;
+        return Status.init(.SUCCESS);
     }
 
     /// Everything under the exclusive lock, as C++ TreeDBMImpl::Close.
@@ -2733,9 +2783,7 @@ pub const TreeDBM = struct {
     }
 
     pub fn openAdvanced(self: *TreeDBM, io: std.Io, path: []const u8, writable: bool, opts: OpenOptions, params: TuningParameters) Status {
-        const st = self.impl.openImpl( io,path, writable, opts, params);
-        if (st.isOk()) self.impl.open = true;
-        return st;
+        return self.impl.openImpl(io, path, writable, opts, params);
     }
 
     pub fn close(self: *TreeDBM, io: std.Io) Status {
@@ -3621,70 +3669,79 @@ pub const TreeDBM = struct {
         }
 
         pub fn first(self: *Cursor, io: std.Io) Status {
-            const policy = self.dbm_impl.lockPolicy(io);
-            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+            const dbm_impl = self.impl.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            const policy = dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
-            defer self.dbm_impl.mutex.unlockShared(io);
+            defer dbm_impl.mutex.unlockShared(io);
             return iterSetPositionFirst(io, self.impl, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn last(self: *Cursor, io: std.Io) Status {
-            const policy = self.dbm_impl.lockPolicy(io);
-            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+            const dbm_impl = self.impl.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            const policy = dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
-            defer self.dbm_impl.mutex.unlockShared(io);
+            defer dbm_impl.mutex.unlockShared(io);
             return iterSetPositionLast(io, self.impl, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn jump(self: *Cursor, io: std.Io, key: []const u8) Status {
-            const policy = self.dbm_impl.lockPolicy(io);
-            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+            const dbm_impl = self.impl.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            const policy = dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
-            defer self.dbm_impl.mutex.unlockShared(io);
+            defer dbm_impl.mutex.unlockShared(io);
             return iterJump(io, self.impl, key, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn jumpLower(self: *Cursor, io: std.Io, key: []const u8, inclusive: bool) Status {
-            const policy = self.dbm_impl.lockPolicy(io);
-            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+            const dbm_impl = self.impl.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            const policy = dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
-            defer self.dbm_impl.mutex.unlockShared(io);
+            defer dbm_impl.mutex.unlockShared(io);
             return iterJumpLower(io, self.impl, key, inclusive, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn jumpUpper(self: *Cursor, io: std.Io, key: []const u8, inclusive: bool) Status {
-            const policy = self.dbm_impl.lockPolicy(io);
-            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+            const dbm_impl = self.impl.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            const policy = dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
-            defer self.dbm_impl.mutex.unlockShared(io);
+            defer dbm_impl.mutex.unlockShared(io);
             return iterJumpUpper(io, self.impl, key, inclusive, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn next(self: *Cursor, io: std.Io) Status {
-            const policy = self.dbm_impl.lockPolicy(io);
-            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+            const dbm_impl = self.impl.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            const policy = dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
-            defer self.dbm_impl.mutex.unlockShared(io);
+            defer dbm_impl.mutex.unlockShared(io);
             return iterNext(io, self.impl, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn previous(self: *Cursor, io: std.Io) Status {
-            const policy = self.dbm_impl.lockPolicy(io);
-            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+            const dbm_impl = self.impl.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            const policy = dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
-            defer self.dbm_impl.mutex.unlockShared(io);
+            defer dbm_impl.mutex.unlockShared(io);
             return iterPrevious(io, self.impl, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn get(self: *Cursor, io: std.Io, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
-            const policy = self.dbm_impl.lockPolicy(io);
-            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+            const dbm_impl = self.impl.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            const policy = dbm_impl.lockPolicy(io);
+            thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
-            defer self.dbm_impl.mutex.unlockShared(io);
+            defer dbm_impl.mutex.unlockShared(io);
             return iterGetCurrent(io, self.impl, key_out, value_out, policy);
         }
 
         pub fn set(self: *Cursor, io: std.Io, value: []const u8, old_key: ?*std.ArrayList(u8), old_value: ?*std.ArrayList(u8)) Status {
+            const dbm_impl = self.impl.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
             const SetProc = struct {
                 value: []const u8,
                 old_key: ?*std.ArrayList(u8),
@@ -3702,16 +3759,20 @@ pub const TreeDBM = struct {
                     }
                     return RecordAction{ .set = p.value };
                 }
-                pub fn processEmpty(_: *@This(), _: []const u8) RecordAction { return .noop; }
+                pub fn processEmpty(p: *@This(), _: []const u8) RecordAction {
+                    p.status = Status.init(.NOT_FOUND_ERROR);
+                    return .noop;
+                }
             };
-            const alloc = self.dbm_impl.allocator;
+            const alloc = dbm_impl.allocator;
             var proc = SetProc{ .value = value, .old_key = old_key, .old_value = old_value, .allocator = alloc };
-            const st = self.process( io,&proc, true);
+            const st = self.process(io, &proc, true);
             if (!st.isOk()) return st;
             return proc.status;
         }
 
         pub fn remove(self: *Cursor, io: std.Io, old_key: ?*std.ArrayList(u8), old_value: ?*std.ArrayList(u8)) Status {
+            const dbm_impl = self.impl.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
             const RemoveProc = struct {
                 old_key: ?*std.ArrayList(u8),
                 old_value: ?*std.ArrayList(u8),
@@ -3730,43 +3791,52 @@ pub const TreeDBM = struct {
                 }
                 pub fn processEmpty(p: *@This(), _: []const u8) RecordAction { p.status = Status.init(.NOT_FOUND_ERROR); return .noop; }
             };
-            const alloc = self.dbm_impl.allocator;
+            const alloc = dbm_impl.allocator;
             var proc = RemoveProc{ .old_key = old_key, .old_value = old_value, .allocator = alloc };
-            const st = self.process( io,&proc, true);
+            const st = self.process(io, &proc, true);
             if (!st.isOk()) return st;
             return proc.status;
         }
 
         pub fn step(self: *Cursor, io: std.Io, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
-            const st = self.get( io,key_out, value_out);
+            const st = self.get(io, key_out, value_out);
             if (!st.isOk()) return st;
             _ = self.next(io);
             return Status.init(.SUCCESS);
         }
 
         pub fn process(self: *Cursor, io: std.Io, proc: anytype, writable: bool) Status {
-            const policy = self.dbm_impl.lockPolicy(io);
+            const dbm_impl = self.impl.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            const policy = dbm_impl.lockPolicy(io);
             // Each lock is held in the branch that calls iterProcess: a defer
             // inside an if-block runs when that block ends, not at return.
             if (writable) {
                 // As in C++ TreeDBMIteratorImpl::Process: reorganisations queued
                 // by earlier writes run first, under the exclusive lock.
-                if (self.dbm_impl.reorg_ids.count() > 0) {
-                    thread_util.acquireRwLock(&self.dbm_impl.mutex, io, policy) catch |err|
+                if (dbm_impl.reorg_ids.count() > 0) {
+                    thread_util.acquireRwLock(&dbm_impl.mutex, io, policy) catch |err|
                         return thread_util.lockErrorToStatus(err);
-                    const reorg_st = self.dbm_impl.reorganizeTree(io);
-                    self.dbm_impl.mutex.unlock(io);
+                    const pre_st = dbm_impl.checkWritable();
+                    if (!pre_st.isOk()) {
+                        dbm_impl.mutex.unlock(io);
+                        return pre_st;
+                    }
+                    const reorg_st = dbm_impl.reorganizeTree(io);
+                    dbm_impl.mutex.unlock(io);
                     if (!reorg_st.isOk()) return reorg_st;
                 }
                 // Shared, as C++: the reorganisation queue guards itself.
-                thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+                thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                     return thread_util.lockErrorToStatus(err);
-                defer self.dbm_impl.mutex.unlockShared(io);
+                defer dbm_impl.mutex.unlockShared(io);
+                const pre_st = dbm_impl.checkWritable();
+                if (!pre_st.isOk()) return pre_st;
                 return iterProcess(io, self.impl, proc, true, policy);
             }
-            thread_util.acquireRwLockShared(&self.dbm_impl.mutex, io, policy) catch |err|
+            thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
-            defer self.dbm_impl.mutex.unlockShared(io);
+            defer dbm_impl.mutex.unlockShared(io);
+            if (!dbm_impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
             return iterProcess(io, self.impl, proc, false, policy);
         }
     };
@@ -3828,8 +3898,10 @@ pub const TreeDBM = struct {
                 .alloc = self.alloc,
                 .filled = &filled,
             };
-            _ = self.cursor.process( io,&proc, false);
+            const st = self.cursor.process(io, &proc, false);
             if (proc.oom) return error.OutOfMemory;
+            if (st.code == .INFEASIBLE_ERROR) return error.Infeasible;
+            if (!st.isOk() and st.code != .NOT_FOUND_ERROR) return error.SystemError;
 
             if (!filled) {
                 self.done = true;
@@ -3838,7 +3910,9 @@ pub const TreeDBM = struct {
 
             // Advance cursor. If it reaches the end, mark done so the next
             // call returns null rather than re-reading the last record.
-            if (!self.cursor.next(io).isOk()) self.done = true;
+            const next_st = self.cursor.next(io);
+            if (next_st.code == .INFEASIBLE_ERROR) return error.Infeasible;
+            if (!next_st.isOk()) self.done = true;
 
             return Entry{
                 .key = self.key_buf.items,
@@ -3866,7 +3940,9 @@ pub const TreeDBM = struct {
             .value_buf = .empty,
             .done = false,
         };
-        if (!iter.cursor.first(io).isOk()) iter.done = true;
+        const st = iter.cursor.first(io);
+        if (st.code == .INFEASIBLE_ERROR) return error.Infeasible;
+        if (!st.isOk()) iter.done = true;
         return iter;
     }
 
@@ -3882,7 +3958,9 @@ pub const TreeDBM = struct {
             .value_buf = .empty,
             .done = false,
         };
-        if (!iter.cursor.jump( io,key).isOk()) iter.done = true;
+        const st = iter.cursor.jump(io, key);
+        if (st.code == .INFEASIBLE_ERROR) return error.Infeasible;
+        if (!st.isOk()) iter.done = true;
         return iter;
     }
 };

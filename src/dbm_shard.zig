@@ -293,6 +293,9 @@ pub const ShardDBM = struct {
         var i: usize = self.shards.len;
         while (i > 0) {
             i -= 1;
+            // close() tears down and frees all shards unconditionally, so reset each
+            // shard to blocking close to avoid reporting INFEASIBLE_ERROR on a freed DB.
+            self.shards[i].setLockTimeoutNs(-1);
             status.mergeFrom(self.shards[i].close(io));
             self.shards[i].deinit(io);
         }
