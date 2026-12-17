@@ -96,6 +96,9 @@ pub const findByVectorBytes = dbm_vector.findByVectorBytes;
 
 pub const Status = lib_common.Status;
 pub const Code = lib_common.Code;
+pub const LockError = thread_util.LockError;
+pub const LockPolicy = thread_util.LockPolicy;
+pub const lockErrorToStatus = thread_util.lockErrorToStatus;
 
 pub const RecordAction = dbm.RecordAction;
 pub const UpdateLogger = dbm.UpdateLogger;

@@ -1,5 +1,98 @@
 const std = @import("std");
 const hash_util = @import("hash_util.zig");
+const lib_common = @import("lib_common.zig");
+
+/// Error returned when a non-blocking or timed lock acquisition cannot proceed.
+pub const LockError = error{
+    /// Non-blocking (`try_once`) acquisition encountered contention.
+    WouldBlock,
+    /// Timed (`deadline_ns`) acquisition exceeded its monotonic deadline.
+    TimedOut,
+};
+
+/// Locking policy shared across `std.Io.RwLock`, `SpinSharedMutex`, and `HashMutex`.
+///
+/// Blocking calls and try/timed calls share the same acquisition helpers so
+/// production blocking code exercises the same path as policy-aware callers.
+pub const LockPolicy = union(enum) {
+    blocking,
+    try_once,
+    /// Monotonic clock deadline in nanoseconds (`std.Io.Clock.awake`).
+    deadline_ns: i96,
+
+    /// Build a `LockPolicy` from a relative timeout in nanoseconds:
+    ///   timeout_ns < 0  -> .blocking
+    ///   timeout_ns == 0 -> .try_once
+    ///   timeout_ns > 0  -> .deadline_ns (now + timeout_ns)
+    pub fn fromTimeoutNs(io: std.Io, timeout_ns: i64) LockPolicy {
+        if (timeout_ns < 0) return .blocking;
+        if (timeout_ns == 0) return .try_once;
+        const now_ns: i96 = std.Io.Clock.awake.now(io).nanoseconds;
+        return .{ .deadline_ns = now_ns + @as(i96, timeout_ns) };
+    }
+};
+
+/// Map a `LockError` to the standardized `tkrzw.Status` (`Code.INFEASIBLE_ERROR`).
+pub fn lockErrorToStatus(err: LockError) lib_common.Status {
+    return switch (err) {
+        error.WouldBlock => lib_common.Status.initMsg(.INFEASIBLE_ERROR, "lock busy"),
+        error.TimedOut => lib_common.Status.initMsg(.INFEASIBLE_ERROR, "lock timeout"),
+    };
+}
+
+const MIN_BACKOFF_NS: i96 = 50_000; // 50 us
+const MAX_BACKOFF_NS: i96 = 2_000_000; // 2 ms
+
+fn sleepBackoff(io: std.Io, deadline_ns: i96, backoff_ns: *i96) LockError!void {
+    const now_ns: i96 = std.Io.Clock.awake.now(io).nanoseconds;
+    if (now_ns >= deadline_ns) return error.TimedOut;
+    const remaining: i96 = deadline_ns - now_ns;
+    const wait_ns: i96 = @min(backoff_ns.*, remaining);
+    io.sleep(std.Io.Duration.fromNanoseconds(wait_ns), .awake) catch {};
+    backoff_ns.* = @min(backoff_ns.* * 2, MAX_BACKOFF_NS);
+}
+
+/// Acquire an exclusive `std.Io.RwLock` according to `policy`.
+pub fn acquireRwLock(lock: *std.Io.RwLock, io: std.Io, policy: LockPolicy) LockError!void {
+    switch (policy) {
+        .blocking => {
+            lock.lockUncancelable(io);
+            return;
+        },
+        .try_once => {
+            if (lock.tryLock(io)) return;
+            return error.WouldBlock;
+        },
+        .deadline_ns => |deadline_ns| {
+            var backoff_ns: i96 = MIN_BACKOFF_NS;
+            while (true) {
+                if (lock.tryLock(io)) return;
+                try sleepBackoff(io, deadline_ns, &backoff_ns);
+            }
+        },
+    }
+}
+
+/// Acquire a shared `std.Io.RwLock` according to `policy`.
+pub fn acquireRwLockShared(lock: *std.Io.RwLock, io: std.Io, policy: LockPolicy) LockError!void {
+    switch (policy) {
+        .blocking => {
+            lock.lockSharedUncancelable(io);
+            return;
+        },
+        .try_once => {
+            if (lock.tryLockShared(io)) return;
+            return error.WouldBlock;
+        },
+        .deadline_ns => |deadline_ns| {
+            var backoff_ns: i96 = MIN_BACKOFF_NS;
+            while (true) {
+                if (lock.tryLockShared(io)) return;
+                try sleepBackoff(io, deadline_ns, &backoff_ns);
+            }
+        },
+    }
+}
 
 /// The sentinel value used for an exclusive (writer) lock.
 /// Matches C++ INT32MAX = 2147483647.
@@ -109,6 +202,56 @@ const SpinSharedMutex = struct {
         }
     }
 
+    /// Acquire an exclusive (writer) lock according to `policy`.
+    pub fn lockWithPolicy(self: *SpinSharedMutex, io: ?std.Io, policy: LockPolicy) LockError!void {
+        switch (policy) {
+            .blocking => {
+                self.lock();
+                return;
+            },
+            .try_once => {
+                if (self.tryLock()) return;
+                return error.WouldBlock;
+            },
+            .deadline_ns => |deadline_ns| {
+                var backoff_ns: i96 = MIN_BACKOFF_NS;
+                while (true) {
+                    if (self.tryLock()) return;
+                    if (io) |i| {
+                        try sleepBackoff(i, deadline_ns, &backoff_ns);
+                    } else {
+                        return error.TimedOut;
+                    }
+                }
+            },
+        }
+    }
+
+    /// Acquire a shared (reader) lock according to `policy`.
+    pub fn lockSharedWithPolicy(self: *SpinSharedMutex, io: ?std.Io, policy: LockPolicy) LockError!void {
+        switch (policy) {
+            .blocking => {
+                self.lockShared();
+                return;
+            },
+            .try_once => {
+                if (self.tryLockShared()) return;
+                return error.WouldBlock;
+            },
+            .deadline_ns => |deadline_ns| {
+                var backoff_ns: i96 = MIN_BACKOFF_NS;
+                while (true) {
+                    if (self.tryLockShared()) return;
+                    if (io) |i| {
+                        try sleepBackoff(i, deadline_ns, &backoff_ns);
+                    } else {
+                        return error.TimedOut;
+                    }
+                }
+            },
+        }
+    }
+
     /// Downgrade an exclusive (writer) lock to a shared (reader) lock.
     pub fn downgrade(self: *SpinSharedMutex) void {
         self.count.store(1, .release);
@@ -188,26 +331,13 @@ pub const HashMutex = struct {
     /// Lock the slot for `data` exclusively.
     /// Returns the bucket index. Retries if `num_buckets` changes while locking.
     pub fn lockOne(self: *HashMutex, data: []const u8) i64 {
-        while (true) {
-            const nb: u64 = @intCast(self.num_buckets.load(.monotonic));
-            const bucket_index: i64 = @intCast(self.hash_func(data, nb));
-            const slot_index = self.slotIndexFor(bucket_index);
-            self.slots[slot_index].lock();
-            // Verify num_buckets did not change while we were locking.
-            if (self.num_buckets.load(.monotonic) == @as(i64, @intCast(nb))) {
-                return bucket_index;
-            }
-            self.slots[slot_index].unlock();
-        }
+        return self.lockOneWithPolicy(data, null, .blocking) catch unreachable;
     }
 
     /// Lock the slot for `bucket_index` exclusively.
     /// Returns false if `bucket_index` is out of range.
     pub fn lockOneByIndex(self: *HashMutex, bucket_index: i64) bool {
-        if (bucket_index >= self.num_buckets.load(.monotonic)) return false;
-        const slot_index = self.slotIndexFor(bucket_index);
-        self.slots[slot_index].lock();
-        return true;
+        return self.lockOneByIndexWithPolicy(bucket_index, null, .blocking) catch unreachable;
     }
 
     /// Unlock the slot for `bucket_index` (exclusive).
@@ -221,25 +351,13 @@ pub const HashMutex = struct {
     /// Lock the slot for `data` in shared (reader) mode.
     /// Returns the bucket index. Retries if `num_buckets` changes while locking.
     pub fn lockOneShared(self: *HashMutex, data: []const u8) i64 {
-        while (true) {
-            const nb: u64 = @intCast(self.num_buckets.load(.monotonic));
-            const bucket_index: i64 = @intCast(self.hash_func(data, nb));
-            const slot_index = self.slotIndexFor(bucket_index);
-            self.slots[slot_index].lockShared();
-            if (self.num_buckets.load(.monotonic) == @as(i64, @intCast(nb))) {
-                return bucket_index;
-            }
-            self.slots[slot_index].unlockShared();
-        }
+        return self.lockOneSharedWithPolicy(data, null, .blocking) catch unreachable;
     }
 
     /// Lock the slot for `bucket_index` in shared (reader) mode.
     /// Returns false if `bucket_index` is out of range.
     pub fn lockOneSharedByIndex(self: *HashMutex, bucket_index: i64) bool {
-        if (bucket_index >= self.num_buckets.load(.monotonic)) return false;
-        const slot_index = self.slotIndexFor(bucket_index);
-        self.slots[slot_index].lockShared();
-        return true;
+        return self.lockOneSharedByIndexWithPolicy(bucket_index, null, .blocking) catch unreachable;
     }
 
     /// Unlock the slot for `bucket_index` (shared).
@@ -252,7 +370,7 @@ pub const HashMutex = struct {
 
     /// Lock all slots exclusively (in index order).
     pub fn lockAll(self: *HashMutex) void {
-        for (self.slots) |*s| s.lock();
+        self.lockAllWithPolicy(null, .blocking) catch unreachable;
     }
 
     /// Unlock all slots (exclusive), in reverse index order.
@@ -266,7 +384,7 @@ pub const HashMutex = struct {
 
     /// Lock all slots in shared (reader) mode (in index order).
     pub fn lockAllShared(self: *HashMutex) void {
-        for (self.slots) |*s| s.lockShared();
+        self.lockAllSharedWithPolicy(null, .blocking) catch unreachable;
     }
 
     /// Unlock all slots (shared), in reverse index order.
@@ -281,58 +399,11 @@ pub const HashMutex = struct {
     // --- multi-key exclusive operations ---
 
     /// Lock the slots for all keys in `data_list` exclusively.
-    ///
-    /// Returns a heap-allocated slice of bucket indices (one per key, in the
-    /// same order as `data_list`).  The caller owns the slice and must free it
-    /// with `allocator.free`.
-    ///
-    /// Internally the method:
-    ///   1. Locks slot 0 as a guard while computing bucket indices.
-    ///   2. Collects the unique slot indices, sorted ascending.
-    ///   3. Locks each slot (except slot 0 which is already held).
-    ///   4. Releases the slot 0 guard if slot 0 is not in the working set.
     pub fn lockMulti(self: *HashMutex, data_list: []const []const u8, allocator: std.mem.Allocator) ![]i64 {
-        const n = data_list.len;
-
-        // Pre-allocate both output slices before acquiring any lock so that
-        // all allocations happen before we enter the critical section.
-        const bucket_indices = try allocator.alloc(i64, n);
-        errdefer allocator.free(bucket_indices);
-
-        const slot_buf = try allocator.alloc(i64, n);
-        defer allocator.free(slot_buf);
-
-        // Acquire slot 0 as a guard while we compute bucket and slot indices.
-        self.slots[0].lock();
-        errdefer self.slots[0].unlock();
-
-        const nb: u64 = @intCast(self.num_buckets.load(.monotonic));
-        const num_slots_i64: i64 = @intCast(self.slots.len);
-
-        for (data_list, 0..) |data, i| {
-            const bucket_index: i64 = @intCast(self.hash_func(data, nb));
-            bucket_indices[i] = bucket_index;
-            slot_buf[i] = @mod(bucket_index, num_slots_i64);
-        }
-
-        // Sort and deduplicate slot indices (mirrors std::set<int32_t>).
-        std.sort.pdq(i64, slot_buf, {}, std.sort.asc(i64));
-        const unique_slots = deduplicateSorted(i64, slot_buf);
-
-        // Lock each unique slot, skipping slot 0 (already held).
-        var has_zero = false;
-        for (unique_slots) |slot_index| {
-            if (slot_index == 0) {
-                has_zero = true;
-            } else {
-                self.slots[@intCast(slot_index)].lock();
-            }
-        }
-
-        // Release the slot 0 guard if it is not part of the working set.
-        if (!has_zero) self.slots[0].unlock();
-
-        return bucket_indices;
+        return self.lockMultiWithPolicy(data_list, allocator, null, .blocking) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => unreachable,
+        };
     }
 
     /// Unlock the slots for the given bucket indices (exclusive).
@@ -364,17 +435,175 @@ pub const HashMutex = struct {
     ///
     /// Same semantics as `lockMulti` but acquires shared locks.
     pub fn lockMultiShared(self: *HashMutex, data_list: []const []const u8, allocator: std.mem.Allocator) ![]i64 {
+        return self.lockMultiSharedWithPolicy(data_list, allocator, null, .blocking) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => unreachable,
+        };
+    }
+
+    // --- policy-aware operations (single code path for blocking/try/timed) ---
+
+    pub fn lockOneWithPolicy(self: *HashMutex, data: []const u8, io: ?std.Io, policy: LockPolicy) LockError!i64 {
+        while (true) {
+            const nb: u64 = @intCast(self.num_buckets.load(.monotonic));
+            const bucket_index: i64 = @intCast(self.hash_func(data, nb));
+            const slot_index = self.slotIndexFor(bucket_index);
+            try self.slots[slot_index].lockWithPolicy(io, policy);
+            if (self.num_buckets.load(.monotonic) == @as(i64, @intCast(nb))) {
+                return bucket_index;
+            }
+            self.slots[slot_index].unlock();
+            switch (policy) {
+                .blocking => {},
+                .try_once => return error.WouldBlock,
+                .deadline_ns => |deadline_ns| {
+                    if (io) |i| {
+                        if (std.Io.Clock.awake.now(i).nanoseconds >= deadline_ns) return error.TimedOut;
+                    }
+                },
+            }
+        }
+    }
+
+    pub fn lockOneByIndexWithPolicy(self: *HashMutex, bucket_index: i64, io: ?std.Io, policy: LockPolicy) LockError!bool {
+        if (bucket_index >= self.num_buckets.load(.monotonic)) return false;
+        const slot_index = self.slotIndexFor(bucket_index);
+        try self.slots[slot_index].lockWithPolicy(io, policy);
+        return true;
+    }
+
+    pub fn lockOneSharedWithPolicy(self: *HashMutex, data: []const u8, io: ?std.Io, policy: LockPolicy) LockError!i64 {
+        while (true) {
+            const nb: u64 = @intCast(self.num_buckets.load(.monotonic));
+            const bucket_index: i64 = @intCast(self.hash_func(data, nb));
+            const slot_index = self.slotIndexFor(bucket_index);
+            try self.slots[slot_index].lockSharedWithPolicy(io, policy);
+            if (self.num_buckets.load(.monotonic) == @as(i64, @intCast(nb))) {
+                return bucket_index;
+            }
+            self.slots[slot_index].unlockShared();
+            switch (policy) {
+                .blocking => {},
+                .try_once => return error.WouldBlock,
+                .deadline_ns => |deadline_ns| {
+                    if (io) |i| {
+                        if (std.Io.Clock.awake.now(i).nanoseconds >= deadline_ns) return error.TimedOut;
+                    }
+                },
+            }
+        }
+    }
+
+    pub fn lockOneSharedByIndexWithPolicy(self: *HashMutex, bucket_index: i64, io: ?std.Io, policy: LockPolicy) LockError!bool {
+        if (bucket_index >= self.num_buckets.load(.monotonic)) return false;
+        const slot_index = self.slotIndexFor(bucket_index);
+        try self.slots[slot_index].lockSharedWithPolicy(io, policy);
+        return true;
+    }
+
+    pub fn lockAllWithPolicy(self: *HashMutex, io: ?std.Io, policy: LockPolicy) LockError!void {
+        var acquired: usize = 0;
+        errdefer {
+            var j: usize = acquired;
+            while (j > 0) {
+                j -= 1;
+                self.slots[j].unlock();
+            }
+        }
+        for (self.slots) |*s| {
+            try s.lockWithPolicy(io, policy);
+            acquired += 1;
+        }
+    }
+
+    pub fn lockAllSharedWithPolicy(self: *HashMutex, io: ?std.Io, policy: LockPolicy) LockError!void {
+        var acquired: usize = 0;
+        errdefer {
+            var j: usize = acquired;
+            while (j > 0) {
+                j -= 1;
+                self.slots[j].unlockShared();
+            }
+        }
+        for (self.slots) |*s| {
+            try s.lockSharedWithPolicy(io, policy);
+            acquired += 1;
+        }
+    }
+
+    pub fn lockMultiWithPolicy(
+        self: *HashMutex,
+        data_list: []const []const u8,
+        allocator: std.mem.Allocator,
+        io: ?std.Io,
+        policy: LockPolicy,
+    ) (LockError || std.mem.Allocator.Error)![]i64 {
         const n = data_list.len;
 
         const bucket_indices = try allocator.alloc(i64, n);
         errdefer allocator.free(bucket_indices);
+        if (n == 0) return bucket_indices;
 
         const slot_buf = try allocator.alloc(i64, n);
         defer allocator.free(slot_buf);
 
-        self.slots[0].lockShared();
-        // No try-able calls follow the lock, so this errdefer is a safety net
-        // for future changes but cannot fire in the current code.
+        // Acquire slot 0 as a guard while we compute bucket and slot indices.
+        try self.slots[0].lockWithPolicy(io, policy);
+        errdefer self.slots[0].unlock();
+
+        const nb: u64 = @intCast(self.num_buckets.load(.monotonic));
+        const num_slots_i64: i64 = @intCast(self.slots.len);
+
+        for (data_list, 0..) |data, i| {
+            const bucket_index: i64 = @intCast(self.hash_func(data, nb));
+            bucket_indices[i] = bucket_index;
+            slot_buf[i] = @mod(bucket_index, num_slots_i64);
+        }
+
+        std.sort.pdq(i64, slot_buf, {}, std.sort.asc(i64));
+        const unique_slots = deduplicateSorted(i64, slot_buf);
+
+        var has_zero = false;
+        var acquired: usize = 0;
+        errdefer {
+            var j: usize = acquired;
+            while (j > 0) {
+                j -= 1;
+                const s = unique_slots[j];
+                if (s != 0) self.slots[@intCast(s)].unlock();
+            }
+        }
+        for (unique_slots) |slot_index| {
+            if (slot_index == 0) {
+                has_zero = true;
+            } else {
+                try self.slots[@intCast(slot_index)].lockWithPolicy(io, policy);
+            }
+            acquired += 1;
+        }
+
+        if (!has_zero) self.slots[0].unlock();
+
+        return bucket_indices;
+    }
+
+    pub fn lockMultiSharedWithPolicy(
+        self: *HashMutex,
+        data_list: []const []const u8,
+        allocator: std.mem.Allocator,
+        io: ?std.Io,
+        policy: LockPolicy,
+    ) (LockError || std.mem.Allocator.Error)![]i64 {
+        const n = data_list.len;
+
+        const bucket_indices = try allocator.alloc(i64, n);
+        errdefer allocator.free(bucket_indices);
+        if (n == 0) return bucket_indices;
+
+        const slot_buf = try allocator.alloc(i64, n);
+        defer allocator.free(slot_buf);
+
+        try self.slots[0].lockSharedWithPolicy(io, policy);
         errdefer self.slots[0].unlockShared();
 
         const nb: u64 = @intCast(self.num_buckets.load(.monotonic));
@@ -390,12 +619,22 @@ pub const HashMutex = struct {
         const unique_slots = deduplicateSorted(i64, slot_buf);
 
         var has_zero = false;
+        var acquired: usize = 0;
+        errdefer {
+            var j: usize = acquired;
+            while (j > 0) {
+                j -= 1;
+                const s = unique_slots[j];
+                if (s != 0) self.slots[@intCast(s)].unlockShared();
+            }
+        }
         for (unique_slots) |slot_index| {
             if (slot_index == 0) {
                 has_zero = true;
             } else {
-                self.slots[@intCast(slot_index)].lockShared();
+                try self.slots[@intCast(slot_index)].lockSharedWithPolicy(io, policy);
             }
+            acquired += 1;
         }
 
         if (!has_zero) self.slots[0].unlockShared();
@@ -688,4 +927,127 @@ test "HashMutex: lockMulti and lockMultiShared hold each key's slot once" {
             try expectSlotStates(&hm, &slotStates(4, &.{}, .free));
         }
     }
+}
+
+test "LockPolicy: acquireRwLock and acquireRwLockShared cover blocking, try_once, and deadline" {
+    const io = std.testing.io;
+    var rw: std.Io.RwLock = .init;
+
+    // Uncontended blocking / try_once / deadline all succeed.
+    try acquireRwLock(&rw, io, .blocking);
+    rw.unlock(io);
+    try acquireRwLock(&rw, io, .try_once);
+    try std.testing.expectError(error.WouldBlock, acquireRwLock(&rw, io, .try_once));
+    try std.testing.expectError(error.WouldBlock, acquireRwLockShared(&rw, io, .try_once));
+    try std.testing.expectError(error.TimedOut, acquireRwLock(&rw, io, LockPolicy.fromTimeoutNs(io, 2_000_000)));
+    try std.testing.expectError(error.TimedOut, acquireRwLockShared(&rw, io, LockPolicy.fromTimeoutNs(io, 2_000_000)));
+    rw.unlock(io);
+
+    // Shared lock allows concurrent shared, rejects exclusive.
+    try acquireRwLockShared(&rw, io, .try_once);
+    try acquireRwLockShared(&rw, io, .try_once);
+    try std.testing.expectError(error.WouldBlock, acquireRwLock(&rw, io, .try_once));
+    rw.unlockShared(io);
+    rw.unlockShared(io);
+
+    // Contended deadline succeeds when holder releases before deadline.
+    rw.lockUncancelable(io);
+    const Releaser = struct {
+        rw: *std.Io.RwLock,
+        io: std.Io,
+        fn run(ctx: *@This()) void {
+            ctx.io.sleep(std.Io.Duration.fromMilliseconds(15), .awake) catch {};
+            ctx.rw.unlock(ctx.io);
+        }
+    };
+    var ctx = Releaser{ .rw = &rw, .io = io };
+    const t = try std.Thread.spawn(.{}, Releaser.run, .{&ctx});
+    defer t.join();
+    try acquireRwLock(&rw, io, LockPolicy.fromTimeoutNs(io, 500_000_000));
+    rw.unlock(io);
+
+    try std.testing.expectEqual(lib_common.Code.INFEASIBLE_ERROR, lockErrorToStatus(error.WouldBlock).code);
+    try std.testing.expectEqual(lib_common.Code.INFEASIBLE_ERROR, lockErrorToStatus(error.TimedOut).code);
+}
+
+test "LockPolicy: HashMutex lockOne/lockOneShared handle contention and rehash timeout" {
+    const io = std.testing.io;
+    var hm = try HashMutex.init(16, 1000, hash_util.primaryHash, std.testing.allocator);
+    defer hm.deinit();
+
+    // "somekey" -> bucket 83 -> slot 3.
+    const b = try hm.lockOneWithPolicy("somekey", io, .try_once);
+    try std.testing.expectEqual(@as(i64, 83), b);
+    try std.testing.expectError(error.WouldBlock, hm.lockOneWithPolicy("somekey", io, .try_once));
+    try std.testing.expectError(error.WouldBlock, hm.lockOneSharedWithPolicy("somekey", io, .try_once));
+    try std.testing.expectError(
+        error.TimedOut,
+        hm.lockOneWithPolicy("somekey", io, LockPolicy.fromTimeoutNs(io, 2_000_000)),
+    );
+    hm.unlockOne(b);
+    try expectSlotStates(&hm, &slotStates(16, &.{}, .free));
+
+    // Shared allows concurrent shared, rejects exclusive.
+    const bs = try hm.lockOneSharedWithPolicy("somekey", io, .try_once);
+    const bs2 = try hm.lockOneSharedWithPolicy("somekey", io, .try_once);
+    try std.testing.expectEqual(bs, bs2);
+    try std.testing.expectError(error.WouldBlock, hm.lockOneWithPolicy("somekey", io, .try_once));
+    hm.unlockOneShared(bs);
+    hm.unlockOneShared(bs2);
+    try expectSlotStates(&hm, &slotStates(16, &.{}, .free));
+}
+
+test "LockPolicy: HashMutex lockAll and lockAllShared roll back earlier slots on contention" {
+    const io = std.testing.io;
+    var hm = try HashMutex.init(8, 500, hash_util.primaryHash, std.testing.allocator);
+    defer hm.deinit();
+
+    // Hold slot 5 exclusively; lockAllWithPolicy acquires 0..4 then fails on 5 and must roll back 0..4.
+    hm.slots[5].lock();
+    try std.testing.expectError(error.WouldBlock, hm.lockAllWithPolicy(io, .try_once));
+    try expectSlotStates(&hm, &slotStates(8, &.{5}, .exclusive));
+
+    try std.testing.expectError(error.TimedOut, hm.lockAllSharedWithPolicy(io, LockPolicy.fromTimeoutNs(io, 2_000_000)));
+    try expectSlotStates(&hm, &slotStates(8, &.{5}, .exclusive));
+    hm.slots[5].unlock();
+    try expectSlotStates(&hm, &slotStates(8, &.{}, .free));
+
+    // Uncontended lockAllWithPolicy / lockAllSharedWithPolicy succeed.
+    try hm.lockAllWithPolicy(io, .try_once);
+    try expectSlotStates(&hm, &slotStates(8, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, .exclusive));
+    hm.unlockAll();
+    try expectSlotStates(&hm, &slotStates(8, &.{}, .free));
+}
+
+test "LockPolicy: HashMutex lockMulti and lockMultiShared roll back slot 0 guard and partial slots" {
+    const io = std.testing.io;
+    // 4 slots, 1000 buckets: "key1" -> slot 2, "key2" -> slot 3, "key0" -> slot 0.
+    var hm = try HashMutex.init(4, 1000, hash_util.primaryHash, std.testing.allocator);
+    defer hm.deinit();
+
+    // Case 1: slot 3 held; lockMulti("key1", "key2") takes slot 0 guard + slot 2, fails on slot 3,
+    // and must release BOTH slot 2 and slot 0 guard (and free allocations).
+    hm.slots[3].lock();
+    try std.testing.expectError(
+        error.WouldBlock,
+        hm.lockMultiWithPolicy(&.{ "key1", "key2" }, std.testing.allocator, io, .try_once),
+    );
+    try expectSlotStates(&hm, &slotStates(4, &.{3}, .exclusive));
+
+    try std.testing.expectError(
+        error.TimedOut,
+        hm.lockMultiSharedWithPolicy(&.{ "key1", "key2" }, std.testing.allocator, io, LockPolicy.fromTimeoutNs(io, 2_000_000)),
+    );
+    try expectSlotStates(&hm, &slotStates(4, &.{3}, .exclusive));
+    hm.slots[3].unlock();
+
+    // Case 2: slot 0 guard itself is held.
+    hm.slots[0].lock();
+    try std.testing.expectError(
+        error.WouldBlock,
+        hm.lockMultiWithPolicy(&.{ "key1", "key2" }, std.testing.allocator, io, .try_once),
+    );
+    try expectSlotStates(&hm, &slotStates(4, &.{0}, .exclusive));
+    hm.slots[0].unlock();
+    try expectSlotStates(&hm, &slotStates(4, &.{}, .free));
 }
