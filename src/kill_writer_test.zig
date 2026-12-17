@@ -10,7 +10,11 @@ const options = @import("kill_writer_options");
 
 const testing = std.testing;
 
-const record_count: usize = 5000;
+/// Enough records for several TreeDBM leaves (8 KiB pages, about 28 bytes
+/// per record) so splits and inner pages are written too. Every mutant of
+/// synchronize tried (no flush at all, no leaf flush, no metadata) fails
+/// at 1 record already; 5000 caught nothing more and took 4x as long.
+const record_count: usize = 1000;
 
 test "TreeDBM: records survive a writer killed after synchronize" {
     const io = testing.io;
