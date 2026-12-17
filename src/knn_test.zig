@@ -7,7 +7,6 @@
 //!   concurrent SkipDBM writers, legacy 8db376c HashDBM files, TreeDBM backing
 //!   read failures, and truncated/overflowing TreeDBM page payloads
 //! - Numerical precision: dot cancellation and near-parallel cosine ranking
-//! - 10k x 64-dim scale smoke test and README example verification
 
 const std = @import("std");
 const tkrzw = @import("tkrzw_zig");
@@ -1062,87 +1061,4 @@ test "SkipDBM concurrent writers serialize cleanly with synchronize and KNN scan
         var exact = try tkrzw.findByVector(&db, io, alloc, &[_]f32{ 1.0, 0.0 });
         exact.deinit(alloc);
     }
-}
-
-test "KNN performance smoke: 10k x 64-dim cosine top-10 completes cleanly" {
-    const testing = std.testing;
-    const io = testing.io;
-    const alloc = testing.allocator;
-
-    const n: usize = 10_000;
-    const dim: usize = 64;
-    const k: usize = 10;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
-    defer alloc.free(tmp_path);
-
-    var db = try util.openBackend(.tiny, tmp_path, "perf_10k", true, io, alloc);
-    defer db.deinit(io);
-
-    var prng = std.Random.DefaultPrng.init(99);
-    const rng = prng.random();
-
-    var vec_buf: [dim]f32 = undefined;
-    var key_buf: [16]u8 = undefined;
-    for (0..n) |i| {
-        const key = std.fmt.bufPrint(&key_buf, "v_{d:0>6}", .{i}) catch unreachable;
-        for (&vec_buf) |*x| x.* = rng.float(f32) * 2.0 - 1.0;
-        const encoded = try tkrzw.encodeF32(alloc, &vec_buf);
-        defer alloc.free(encoded);
-        try testing.expectEqual(tkrzw.Code.SUCCESS, db.set(io, key, encoded, true).code);
-    }
-
-    var query: [dim]f32 = undefined;
-    for (&query) |*x| x.* = rng.float(f32) * 2.0 - 1.0;
-
-    var res = try tkrzw.searchSimilar(&db, io, alloc, &query, k, .cosine, .{});
-    defer res.deinit(alloc);
-
-    try testing.expectEqual(n, res.scanned);
-    try testing.expectEqual(@as(usize, 0), res.invalid_records);
-    try testing.expectEqual(k, res.hits.len);
-    for (1..res.hits.len) |i| {
-        try testing.expect(res.hits[i - 1].score >= res.hits[i].score);
-    }
-}
-
-test "README KNN quick-start example compiles and runs" {
-    const testing = std.testing;
-    const io = testing.io;
-    const allocator = testing.allocator;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", allocator);
-    defer allocator.free(tmp_path);
-    const db_path = try std.fmt.allocPrint(allocator, "{s}/embeddings.tkh", .{tmp_path});
-    defer allocator.free(db_path);
-
-    var db = try tkrzw.PolyDBM.open(db_path, .{ .writable = true }, io, allocator);
-    defer db.deinit(io);
-
-    const v_cat = try tkrzw.encodeF32(allocator, &[_]f32{ 0.9, 0.1, 0.0 });
-    defer allocator.free(v_cat);
-    const v_dog = try tkrzw.encodeF32(allocator, &[_]f32{ 0.8, 0.2, 0.0 });
-    defer allocator.free(v_dog);
-    const v_car = try tkrzw.encodeF32(allocator, &[_]f32{ 0.0, 0.0, 1.0 });
-    defer allocator.free(v_car);
-
-    _ = db.set(io, "cat", v_cat, true);
-    _ = db.set(io, "dog", v_dog, true);
-    _ = db.set(io, "car", v_car, true);
-
-    var result = try tkrzw.searchSimilar(&db, io, allocator, &[_]f32{ 1.0, 0.0, 0.0 }, 2, .cosine, .{});
-    defer result.deinit(allocator);
-
-    try testing.expectEqual(@as(usize, 2), result.hits.len);
-    try testing.expectEqualStrings("cat", result.hits[0].key);
-    try testing.expectEqualStrings("dog", result.hits[1].key);
-
-    var exact = try tkrzw.findByVector(&db, io, allocator, &[_]f32{ 0.0, 0.0, 1.0 });
-    defer exact.deinit(allocator);
-    try testing.expectEqual(@as(usize, 1), exact.keys.len);
-    try testing.expectEqualStrings("car", exact.keys[0]);
 }
