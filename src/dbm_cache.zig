@@ -2688,6 +2688,76 @@ pub const CacheDBM = struct {
 // Tests for CacheDBM
 // ---------------------------------------------------------------------------
 
+/// Returns the keys k000..k(n-1) that are still in the database, joined by
+/// spaces. Reading promotes the record in its slot's LRU chain but evicts
+/// nothing.
+fn survivingKeys(db: *CacheDBM, alloc: std.mem.Allocator, n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var kb: [8]u8 = undefined;
+    for (0..n) |i| {
+        const key = try std.fmt.bufPrint(&kb, "k{d:0>3}", .{i});
+        if (db.get(std.testing.io, key, null).isOk()) {
+            if (out.items.len > 0) try out.append(alloc, ' ');
+            try out.appendSlice(alloc, key);
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "CacheDBM: cap_rec_num evicts the least recently used records" {
+    // Each of the 32 slots holds cap_rec_num / 32 + 1 = 1 record. Upstream
+    // C++ CacheDBM(10) after 100 sets of k000..k099 keeps these 31
+    // (scratch/tq-baby-cache/oracle.cc).
+    // A cap_mem_size case is not tested: mem_usage differs from upstream; see #24.
+    const alloc = std.testing.allocator;
+    var db = try CacheDBM.init(file_mod.NullFile, 10, -1, alloc);
+    defer db.deinit(std.testing.io);
+    var kb: [8]u8 = undefined;
+    for (0..100) |i| {
+        const key = try std.fmt.bufPrint(&kb, "k{d:0>3}", .{i});
+        try std.testing.expect(db.set(std.testing.io, key, "v", true, null).isOk());
+    }
+    try std.testing.expectEqual(@as(i64, 31), db.countSimple(std.testing.io));
+    const got = try survivingKeys(&db, alloc, 100);
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings(
+        "k021 k035 k040 k041 k048 k050 k053 k054 k057 k065 " ++
+        "k067 k069 k073 k074 k078 k080 k084 k085 k086 k087 " ++
+        "k088 k089 k090 k092 k093 k094 k095 k096 k097 k098 " ++
+        "k099",
+        got,
+    );
+}
+
+test "CacheDBM: reading a record moves it to the end of the LRU chain" {
+    // Two records per slot (32 / 32 + 1). Reading k000 after every set keeps
+    // it alive in its slot; upstream C++ CacheDBM(32) keeps these 57, k000
+    // among them and k028 evicted in its place
+    // (scratch/tq-baby-cache/oracle.cc; without the reads it keeps k028).
+    const alloc = std.testing.allocator;
+    var db = try CacheDBM.init(file_mod.NullFile, 32, -1, alloc);
+    defer db.deinit(std.testing.io);
+    var kb: [8]u8 = undefined;
+    for (0..100) |i| {
+        const key = try std.fmt.bufPrint(&kb, "k{d:0>3}", .{i});
+        try std.testing.expect(db.set(std.testing.io, key, "v", true, null).isOk());
+        try std.testing.expect(db.get(std.testing.io, "k000", null).isOk());
+    }
+    try std.testing.expectEqual(@as(i64, 57), db.countSimple(std.testing.io));
+    const got = try survivingKeys(&db, alloc, 100);
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings(
+        "k000 k019 k020 k021 k023 k031 k035 k038 k040 k041 " ++
+        "k043 k044 k046 k047 k048 k050 k053 k054 k055 k057 " ++
+        "k058 k060 k062 k064 k065 k066 k067 k068 k069 k071 " ++
+        "k072 k073 k074 k075 k077 k078 k079 k080 k081 k082 " ++
+        "k083 k084 k085 k086 k087 k088 k089 k090 k091 k092 " ++
+        "k093 k094 k095 k096 k097 k098 k099",
+        got,
+    );
+}
+
 test "CacheDBM.Cursor.last returns NOT_IMPLEMENTED_ERROR" {
     const alloc = std.testing.allocator;
     var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
