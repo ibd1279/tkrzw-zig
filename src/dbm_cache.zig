@@ -3450,6 +3450,119 @@ test "CacheDBM.Iterator: visits every record in upstream's order, then null" {
     try std.testing.expect((try iter.next(std.testing.io)) == null);
 }
 
+test "CacheDBM.Cursor: get, set, remove and step from first()" {
+    // Expected values from upstream C++ on the same records
+    // (scratch/tq-baby-cache/slots.cc). The visiting order is c j b a: c and
+    // j share slot 3, a and b have slots of their own.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
+    defer db.deinit(io);
+    for ([_][]const u8{ "a", "b", "c", "j" }) |k| {
+        var vb: [4]u8 = undefined;
+        _ = db.set(io, k, try std.fmt.bufPrint(&vb, "{s}v", .{k}), true, null);
+    }
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(alloc);
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+    var old_key: std.ArrayList(u8) = .empty;
+    defer old_key.deinit(alloc);
+    var old_val: std.ArrayList(u8) = .empty;
+    defer old_val.deinit(alloc);
+    const Expect = struct {
+        fn get(c: *CacheDBM.Cursor, k: *std.ArrayList(u8), v: *std.ArrayList(u8), want_key: []const u8, want_val: []const u8) !void {
+            try std.testing.expectEqual(Code.SUCCESS, c.get(std.testing.io, k, v).code);
+            try std.testing.expectEqualStrings(want_key, k.items);
+            try std.testing.expectEqualStrings(want_val, v.items);
+        }
+    };
+
+    try std.testing.expect(cur.first(io).isOk());
+    try Expect.get(&cur, &key, &val, "c", "cv");
+
+    // set returns the old record and leaves the cursor on it.
+    try std.testing.expect(cur.set(io, "x", &old_key, &old_val).isOk());
+    try std.testing.expectEqualStrings("c", old_key.items);
+    try std.testing.expectEqualStrings("cv", old_val.items);
+    try Expect.get(&cur, &key, &val, "c", "x");
+
+    // remove returns the old record and moves the cursor to the next one.
+    try std.testing.expect(cur.remove(io, &old_key, &old_val).isOk());
+    try std.testing.expectEqualStrings("c", old_key.items);
+    try std.testing.expectEqualStrings("x", old_val.items);
+    try std.testing.expectEqual(@as(i64, 3), db.countSimple(io));
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "c", null).code);
+    try Expect.get(&cur, &key, &val, "j", "jv");
+
+    try std.testing.expect(cur.next(io).isOk());
+    try Expect.get(&cur, &key, &val, "b", "bv");
+
+    // step returns the current record, then moves on.
+    try std.testing.expect(cur.step(io, &old_key, &old_val).isOk());
+    try std.testing.expectEqualStrings("b", old_key.items);
+    try std.testing.expectEqualStrings("bv", old_val.items);
+    try Expect.get(&cur, &key, &val, "a", "av");
+
+    // Removing the last record leaves the cursor past the end.
+    try std.testing.expect(cur.remove(io, &old_key, &old_val).isOk());
+    try std.testing.expectEqualStrings("a", old_key.items);
+    try std.testing.expectEqualStrings("av", old_val.items);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, &key, &val).code);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.remove(io, null, null).code);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.set(io, "y", null, null).code);
+    try std.testing.expectEqual(@as(i64, 2), db.countSimple(io));
+}
+
+test "CacheDBM.clear removes every record and the database stays usable" {
+    // Upstream C++ on the same steps (scratch/tq-baby-cache/oracle.cc): count
+    // 0, the records and a cursor's position gone, first() on the empty
+    // database succeeds with nothing to get, and a later set counts from
+    // zero with the capacities kept.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try CacheDBM.init(file_mod.NullFile, 1024, 1024 * 1024, alloc);
+    defer db.deinit(io);
+    _ = db.set(io, "a", "1", true, null);
+    _ = db.set(io, "b", "2", true, null);
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try std.testing.expect(cur.first(io).isOk());
+
+    try std.testing.expect(db.clear(io).isOk());
+    try std.testing.expectEqual(@as(i64, 0), db.countSimple(io));
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "a", null).code);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    try std.testing.expect(cur.first(io).isOk());
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+
+    try std.testing.expect(db.set(io, "c", "3", true, null).isOk());
+    try std.testing.expectEqual(@as(i64, 1), db.countSimple(io));
+    const got = try db.getSimple(alloc, io, "c", "");
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings("3", got);
+    var meta = try db.inspect(alloc, io);
+    defer {
+        for (meta.items) |pair| {
+            alloc.free(pair[0]);
+            alloc.free(pair[1]);
+        }
+        meta.deinit(alloc);
+    }
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (meta.items) |pair| {
+        // mem_usage differs from upstream; see #24.
+        if (!std.mem.eql(u8, pair[0], "mem_usage")) try text.print(alloc, "{s}={s} ", .{ pair[0], pair[1] });
+    }
+    try std.testing.expectEqualStrings(
+        "class=CacheDBM num_records=1 eff_data_size=2 cap_rec_num=1024 cap_mem_size=1048576 ",
+        text.items,
+    );
+}
+
 /// The value an increment processor hands back is stored by the database
 /// after the processor call has returned, so it must point into the
 /// processor itself, never into the call's own stack frame.
