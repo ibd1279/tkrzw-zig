@@ -1,6 +1,6 @@
 .{
     .name = .tkrzw_zig,
-    .version = "0.0.0",
+    .version = "0.1.3",
     .fingerprint = 0xf19a3f870cc55dd2,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{},
