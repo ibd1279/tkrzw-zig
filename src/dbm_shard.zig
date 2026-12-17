@@ -1399,6 +1399,46 @@ pub const ShardIterator = struct {
 };
 
 // ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+/// Absolute path of `name` inside a test's tmpDir.
+fn shardTestPath(alloc: std.mem.Allocator, io: std.Io, tmp: anytype, name: []const u8) ![]u8 {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try std.Io.Dir.realPathFile(tmp.dir, io, ".", &buf);
+    return std.fmt.allocPrint(alloc, "{s}/{s}", .{ buf[0..len], name });
+}
+
+/// Two keys per shard with 2 shards. Upstream SecondaryHash(key, 2) gives
+/// "a" -> 0, "key1" -> 0, "b" -> 1, "c" -> 1 (scratch/tq-tiny-shard-poly/oracle.cc).
+const two_shard_keys = [_][]const u8{ "a", "key1", "b", "c" };
+const two_shard_index = [_]usize{ 0, 0, 1, 1 };
+
+/// Opens `path` with 2 shards and stores every two_shard_keys entry with the
+/// value "v-<key>", checking that each key is routed to its upstream shard.
+fn openTwoShards(alloc: std.mem.Allocator, io: std.Io, path: []const u8, options: OpenOptionsPoly) !*ShardDBM {
+    const db = try ShardDBM.init(alloc);
+    errdefer db.deinit(io);
+    try std.testing.expect(db.open(alloc, io, path, 2, true, options).isOk());
+    for (two_shard_keys, two_shard_index) |k, idx| {
+        try std.testing.expectEqual(idx, db.getShardIndex(k));
+        const v = try std.fmt.allocPrint(alloc, "v-{s}", .{k});
+        defer alloc.free(v);
+        try std.testing.expect(db.set(io, k, v, false).isOk());
+    }
+    return db;
+}
+
+/// The record count a HashDBM file header holds (big-endian, offset 24), as
+/// last written by open, synchronize or close.
+fn hashHeaderNumRecords(io: std.Io, tmp: anytype, name: []const u8) !i64 {
+    const data = try tmp.dir.readFileAlloc(io, name, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(data);
+    try std.testing.expect(data.len >= 32);
+    return std.mem.readInt(i64, data[24..32], .big);
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1672,45 +1712,23 @@ test "ShardDBM count sums all shards" {
     try testing.expect(cs.isOk());
 }
 
-test "ShardDBM clear clears all shards" {
-    const testing = std.testing;
-    const io = std.testing.io;
-    const allocator = testing.allocator;
 
+test "ShardDBM clear clears all shards" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const path = try shardTestPath(alloc, io, tmp, "clear.tkh");
+    defer alloc.free(path);
 
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path_len = try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf);
-    const tmp_path = path_buf[0..tmp_path_len];
-
-    const base_path = try std.fmt.allocPrint(allocator, "{s}/clear.tkh", .{tmp_path});
-    defer allocator.free(base_path);
-
-    const db = try ShardDBM.init(allocator);
+    const db = try openTwoShards(alloc, io, path, .{ .num_buckets = 16 });
     defer db.deinit(io);
+    for (db.shards) |*sh| try std.testing.expectEqual(@as(i64, 2), sh.count(io));
 
-    const s = db.open(allocator, io, base_path, 2, true, .{});
-    try testing.expect(s.isOk());
-
-    // Add records to different shards
-    try testing.expect(db.set(std.testing.io, "key1", "value1", false).isOk());
-    try testing.expect(db.set(std.testing.io, "key2", "value2", false).isOk());
-
-    // Verify they exist
-    const count_before = db.count(io);
-    try testing.expect(count_before > 0);
-
-    // Clear all shards
-    const clear_status = db.clear(io);
-    try testing.expect(clear_status.isOk());
-
-    // Count should be 0
-    const count_after = db.count(io);
-    try testing.expectEqual(@as(i64, 0), count_after);
-
-    const cs = db.close(std.testing.io);
-    try testing.expect(cs.isOk());
+    try std.testing.expect(db.clear(io).isOk());
+    for (db.shards) |*sh| try std.testing.expectEqual(@as(i64, 0), sh.count(io));
+    try std.testing.expectEqual(@as(i64, 0), db.count(io));
+    try std.testing.expect(db.close(io).isOk());
 }
 
 // NOTE: processMulti test removed - method not yet implemented
@@ -1775,56 +1793,38 @@ test "ShardDBM clear clears all shards" {
 //     try testing.expect(cs.isOk());
 // }
 
-test "ShardDBM compareExchangeMulti basic functionality" {
-    const testing = std.testing;
-    const io = std.testing.io;
-    const allocator = testing.allocator;
 
+test "ShardDBM compareExchangeMulti basic functionality" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const path = try shardTestPath(alloc, io, tmp, "compareexchange.tkh");
+    defer alloc.free(path);
 
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path_len = try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf);
-    const tmp_path = path_buf[0..tmp_path_len];
-
-    const base_path = try std.fmt.allocPrint(allocator, "{s}/compareexchange.tkh", .{tmp_path});
-    defer allocator.free(base_path);
-
-    const db = try ShardDBM.init(allocator);
+    // "key1" lives on shard 0 and "b" on shard 1.
+    const db = try openTwoShards(alloc, io, path, .{ .num_buckets = 16 });
     defer db.deinit(io);
 
-    const s = db.open(allocator, io, base_path, 2, true, .{});
-    try testing.expect(s.isOk());
-
-    // Set up initial data
-    try testing.expect(db.set(std.testing.io, "key1", "value1", false).isOk());
-    try testing.expect(db.set(std.testing.io, "key2", "value2", false).isOk());
-
-    // Test successful compare-exchange
     var expected = [_]CompareExpectedItem{
-        .{ .key = "key1", .value = .{ .exact = "value1" } },
-        .{ .key = "key2", .value = .{ .exact = "value2" } },
+        .{ .key = "key1", .value = .{ .exact = "v-key1" } },
+        .{ .key = "b", .value = .{ .exact = "v-b" } },
     };
-
     var desired = [_]CompareDesiredItem{
-        .{ .key = "key1", .value = .{ .set = "new_value1" } },
-        .{ .key = "key2", .value = .{ .set = "new_value2" } },
+        .{ .key = "key1", .value = .{ .set = "new-key1" } },
+        .{ .key = "b", .value = .{ .set = "new-b" } },
     };
+    try std.testing.expect(db.compareExchangeMulti(io, &expected, &desired).isOk());
 
-    const status = db.compareExchangeMulti(std.testing.io, &expected, &desired);
-    try testing.expect(status.isOk());
-
-    // Verify changes were applied
-    const got1 = try db.get(allocator, std.testing.io, "key1");
-    defer allocator.free(got1);
-    try testing.expectEqualStrings("new_value1", got1);
-
-    const got2 = try db.get(allocator, std.testing.io, "key2");
-    defer allocator.free(got2);
-    try testing.expectEqualStrings("new_value2", got2);
-
-    const cs = db.close(std.testing.io);
-    try testing.expect(cs.isOk());
+    // Each new value sits in its own key's shard.
+    const got1 = try db.shards[0].get(alloc, io, "key1");
+    defer alloc.free(got1);
+    try std.testing.expectEqualStrings("new-key1", got1);
+    const got2 = try db.shards[1].get(alloc, io, "b");
+    defer alloc.free(got2);
+    try std.testing.expectEqualStrings("new-b", got2);
+    for (db.shards) |*sh| try std.testing.expectEqual(@as(i64, 2), sh.count(io));
+    try std.testing.expect(db.close(io).isOk());
 }
 
 test "ShardDBM compareExchangeMulti fails on condition mismatch" {
@@ -1872,60 +1872,41 @@ test "ShardDBM compareExchangeMulti fails on condition mismatch" {
     try testing.expect(cs.isOk());
 }
 
-test "ShardDBM processEach iterates all records" {
-    const testing = std.testing;
-    const io = std.testing.io;
-    const allocator = testing.allocator;
 
+test "ShardDBM processEach iterates all records" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    // TreeDBM shards, so each shard visits its records in key order.
+    const path = try shardTestPath(alloc, io, tmp, "process_each.tkt");
+    defer alloc.free(path);
 
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path_len = try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf);
-    const tmp_path = path_buf[0..tmp_path_len];
-
-    const base_path = try std.fmt.allocPrint(allocator, "{s}/process_each.tkh", .{tmp_path});
-    defer allocator.free(base_path);
-
-    const db = try ShardDBM.init(allocator);
+    const db = try openTwoShards(alloc, io, path, .{});
     defer db.deinit(io);
 
-    const s = db.open(allocator, io, base_path, 2, true, .{});
-    try testing.expect(s.isOk());
+    const Collector = struct {
+        seen: std.ArrayList(u8) = .empty,
+        failed: bool = false,
 
-    // Set up test data
-    try testing.expect(db.set(std.testing.io, "key1", "value1", false).isOk());
-    try testing.expect(db.set(std.testing.io, "key2", "value2", false).isOk());
-    try testing.expect(db.set(std.testing.io, "key3", "value3", false).isOk());
-
-    // Create a counting processor
-    var count: i32 = 0;
-    const CounterProcessor = struct {
-        const Self = @This();
-        count: *i32,
-
-        pub fn processFull(self: *Self, key: []const u8, value: []const u8) RecordAction {
-            _ = key;
-            _ = value;
-            self.count.* += 1;
+        pub fn processFull(self: *@This(), key: []const u8, value: []const u8) RecordAction {
+            self.seen.print(std.testing.allocator, "{s}={s} ", .{ key, value }) catch {
+                self.failed = true;
+            };
             return .noop;
         }
 
-        pub fn processEmpty(_: *Self, _: []const u8) RecordAction {
+        pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
             return .noop;
         }
     };
-
-    var counter = CounterProcessor{ .count = &count };
-
-    // Process all records
-    _ = try db.processEach(std.testing.io, CounterProcessor, &counter, false);
-
-    // Should have processed 3 records
-    try testing.expectEqual(3, count);
-
-    const cs = db.close(std.testing.io);
-    try testing.expect(cs.isOk());
+    var collector = Collector{};
+    defer collector.seen.deinit(alloc);
+    try std.testing.expect((try db.processEach(io, Collector, &collector, false)).isOk());
+    try std.testing.expect(!collector.failed);
+    // Shard 0 then shard 1; upstream C++ gives this exact sequence.
+    try std.testing.expectEqualStrings("a=v-a key1=v-key1 b=v-b c=v-c ", collector.seen.items);
+    try std.testing.expect(db.close(io).isOk());
 }
 
 // ---------------------------------------------------------------------------
@@ -2008,65 +1989,55 @@ test "ShardDBM isWritable returns correct mode" {
     }
 }
 
-test "ShardDBM isHealthy returns true for healthy shards" {
-    const testing = std.testing;
-    const io = std.testing.io;
-    const allocator = testing.allocator;
 
+test "ShardDBM isHealthy is false when any one shard is not healthy" {
+    // Upstream ShardDBM::IsHealthy is true only while open and every shard
+    // is healthy (tkrzw_dbm_shard.cc:574-584); a closed HashDBM is not.
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const path = try shardTestPath(alloc, io, tmp, "ishealthy.tkh");
+    defer alloc.free(path);
 
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path_len = try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf);
-    const tmp_path = path_buf[0..tmp_path_len];
-
-    const base_path = try std.fmt.allocPrint(allocator, "{s}/ishealthy.tkh", .{tmp_path});
-    defer allocator.free(base_path);
-
-    const db = try ShardDBM.init(allocator);
+    const opts: OpenOptionsPoly = .{ .num_buckets = 16 };
+    const db = try openTwoShards(alloc, io, path, opts);
     defer db.deinit(io);
+    try std.testing.expect(db.isHealthy());
 
-    const s = db.open(allocator, io, base_path, 2, true, .{});
-    try testing.expect(s.isOk());
-
-    // Should be healthy after open
-    try testing.expectEqual(true, db.isHealthy());
-
-    const cs = db.close(std.testing.io);
-    try testing.expect(cs.isOk());
+    for (0..2) |i| {
+        try std.testing.expect(db.shards[i].close(io).isOk());
+        const healthy = db.isHealthy();
+        // Reopen the shard before asserting, so close() below sees it open.
+        db.shards[i].deinit(io);
+        const shard_path = try formatShardPath(alloc, path, i, 2);
+        defer alloc.free(shard_path);
+        var shard_opts = opts;
+        shard_opts.backend = .hash;
+        db.shards[i] = try PolyDBM.open(shard_path, shard_opts, io, alloc);
+        try std.testing.expect(!healthy);
+        try std.testing.expect(db.isHealthy());
+    }
+    try std.testing.expect(db.close(io).isOk());
 }
 
-test "ShardDBM getFileSize sums all shard sizes" {
-    const testing = std.testing;
-    const io = std.testing.io;
-    const allocator = testing.allocator;
 
+test "ShardDBM getFileSize sums all shard sizes" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const path = try shardTestPath(alloc, io, tmp, "filesize.tkh");
+    defer alloc.free(path);
 
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path_len = try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf);
-    const tmp_path = path_buf[0..tmp_path_len];
-
-    const base_path = try std.fmt.allocPrint(allocator, "{s}/filesize.tkh", .{tmp_path});
-    defer allocator.free(base_path);
-
-    const db = try ShardDBM.init(allocator);
+    const db = try openTwoShards(alloc, io, path, .{ .num_buckets = 16 });
     defer db.deinit(io);
 
-    const s = db.open(allocator, io, base_path, 2, true, .{});
-    try testing.expect(s.isOk());
-
-    // Add some data
-    try testing.expect(db.set(std.testing.io, "key1", "value1", false).isOk());
-    try testing.expect(db.set(std.testing.io, "key2", "value2", false).isOk());
-
-    // Get file size - should be greater than 0
-    const file_size = db.getFileSize();
-    try testing.expect(file_size > 0);
-
-    const cs = db.close(std.testing.io);
-    try testing.expect(cs.isOk());
+    const size0 = db.shards[0].getFileSize();
+    const size1 = db.shards[1].getFileSize();
+    try std.testing.expect(size0 > 0 and size1 > 0);
+    try std.testing.expectEqual(size0 + size1, db.getFileSize());
+    try std.testing.expect(db.close(io).isOk());
 }
 
 test "ShardDBM getFilePath returns base path" {
@@ -2158,36 +2129,26 @@ test "ShardDBM shouldBeRebuilt returns false for new database" {
 // Tests for synchronize and rebuild
 // ---------------------------------------------------------------------------
 
-test "ShardDBM synchronize calls all shards" {
-    const testing = std.testing;
-    const io = std.testing.io;
-    const allocator = testing.allocator;
 
+test "ShardDBM synchronize calls all shards" {
+    // A HashDBM header holds the record count as of the last open,
+    // synchronize or close. Upstream C++ with these keys and 16 buckets:
+    // both shard headers say 0 before Synchronize(false) and 2 after.
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const path = try shardTestPath(alloc, io, tmp, "sync.tkh");
+    defer alloc.free(path);
 
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path_len = try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf);
-    const tmp_path = path_buf[0..tmp_path_len];
-
-    const base_path = try std.fmt.allocPrint(allocator, "{s}/sync.tkh", .{tmp_path});
-    defer allocator.free(base_path);
-
-    const db = try ShardDBM.init(allocator);
+    const db = try openTwoShards(alloc, io, path, .{ .num_buckets = 16 });
     defer db.deinit(io);
+    const names = [_][]const u8{ "sync.tkh-00000-of-00002", "sync.tkh-00001-of-00002" };
+    for (names) |n| try std.testing.expectEqual(@as(i64, 0), try hashHeaderNumRecords(io, tmp, n));
 
-    const s = db.open(allocator, io, base_path, 2, true, .{});
-    try testing.expect(s.isOk());
-
-    // Add some data
-    try testing.expect(db.set(std.testing.io, "key1", "value1", false).isOk());
-
-    // Synchronize should succeed
-    const sync_status = db.synchronize(io, false);
-    try testing.expect(sync_status.isOk());
-
-    const cs = db.close(std.testing.io);
-    try testing.expect(cs.isOk());
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    for (names) |n| try std.testing.expectEqual(@as(i64, 2), try hashHeaderNumRecords(io, tmp, n));
+    try std.testing.expect(db.close(io).isOk());
 }
 
 test "ShardDBM rebuild calls all shards" {
@@ -2231,59 +2192,42 @@ test "ShardDBM rebuild calls all shards" {
 // Tests for ShardCursor
 // ---------------------------------------------------------------------------
 
-test "ShardCursor basic functionality" {
-    const testing = std.testing;
-    const io = std.testing.io;
-    const allocator = testing.allocator;
 
+test "ShardCursor merges the shards in key order" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const path = try shardTestPath(alloc, io, tmp, "iterator.tkt");
+    defer alloc.free(path);
 
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path_len = try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf);
-    const tmp_path = path_buf[0..tmp_path_len];
-
-    const base_path = try std.fmt.allocPrint(allocator, "{s}/iterator.tkt", .{tmp_path});
-    defer allocator.free(base_path);
-
-    const db = try ShardDBM.init(allocator);
+    // TreeDBM shards: shard 0 holds a and key1, shard 1 holds b and c, so the
+    // merged order alternates shards. Upstream C++ gives a, b, c, key1, then
+    // NOT_FOUND_ERROR.
+    const db = try openTwoShards(alloc, io, path, .{});
     defer db.deinit(io);
 
-    const s = db.open(allocator, io, base_path, 2, true, .{});
-    try testing.expect(s.isOk());
-
-    // Add some test data
-    try testing.expect(db.set(std.testing.io, "key1", "value1", false).isOk());
-    try testing.expect(db.set(std.testing.io, "key2", "value2", false).isOk());
-    try testing.expect(db.set(std.testing.io, "key3", "value3", false).isOk());
-
-    // Create iterator
-    var iter = try db.iterator(allocator, io);
+    var iter = try db.iterator(alloc, io);
     defer iter.deinit(io);
+    try std.testing.expect(iter.first(io).isOk());
 
-    // Test first()
-    const first_status = iter.first(std.testing.io);
-    try testing.expect(first_status.isOk());
-
-    // Test get() — initialize out-params to empty so test cleanup is safe
-    // regardless of whether get() allocates.
+    const want = [_][]const u8{ "a", "b", "c", "key1" };
+    for (want, 0..) |k, i| {
+        var key: []u8 = &[_]u8{};
+        var value: []u8 = &[_]u8{};
+        try std.testing.expect(iter.get(&key, &value).isOk());
+        defer alloc.free(key);
+        defer alloc.free(value);
+        try std.testing.expectEqualStrings(k, key);
+        try std.testing.expectEqualStrings(k, value[2..]);
+        try std.testing.expectEqualStrings("v-", value[0..2]);
+        const st = iter.next(io);
+        try std.testing.expectEqual(if (i + 1 < want.len) Code.SUCCESS else Code.NOT_FOUND_ERROR, st.code);
+    }
     var key: []u8 = &[_]u8{};
     var value: []u8 = &[_]u8{};
-    const get_status = iter.get(&key, &value);
-    defer allocator.free(key);
-    defer allocator.free(value);
-    try testing.expect(get_status.isOk());
-
-    // Should get the first key in order
-    try testing.expect(key.len > 0);
-    try testing.expect(value.len > 0);
-
-    // Test next()
-    const next_status = iter.next(std.testing.io);
-    try testing.expect(next_status.isOk());
-
-    const cs = db.close(std.testing.io);
-    try testing.expect(cs.isOk());
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, iter.get(&key, &value).code);
+    try std.testing.expect(db.close(io).isOk());
 }
 
 test "ShardCursor handles empty database" {
@@ -2457,35 +2401,33 @@ test "ShardDBM getNumberOfShards returns 0 for non-existent database" {
 }
 
 
+
 test "ShardDBM.iterate() visits all records" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path_len = try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf);
-    const tmp_path = path_buf[0..tmp_path_len];
-    const base_path = try std.fmt.allocPrint(alloc, "{s}/iter.tkt", .{tmp_path});
+    const base_path = try shardTestPath(alloc, io, tmp, "iter.tkt");
     defer alloc.free(base_path);
 
     const db = try ShardDBM.init(alloc);
     defer db.deinit(io);
     try std.testing.expect(db.open(alloc, io, base_path, 2, true, .{}).isOk());
 
-    _ = db.set(std.testing.io, "a", "1", false);
-    _ = db.set(std.testing.io, "b", "2", false);
-    _ = db.set(std.testing.io, "c", "3", false);
+    // "a" is on shard 0, "b" and "c" on shard 1 (upstream SecondaryHash).
+    try std.testing.expect(db.set(io, "a", "1", false).isOk());
+    try std.testing.expect(db.set(io, "b", "2", false).isOk());
+    try std.testing.expect(db.set(io, "c", "3", false).isOk());
 
-    var iter = try db.iterate(alloc, std.testing.io);
+    var iter = try db.iterate(alloc, io);
     defer iter.deinit(io);
 
-    var count: usize = 0;
-    while (try iter.next(std.testing.io)) |entry| {
-        _ = entry.key;
-        _ = entry.value;
-        count += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 3), count);
+    var seen: std.ArrayList(u8) = .empty;
+    defer seen.deinit(alloc);
+    while (try iter.next(io)) |entry| try seen.print(alloc, "{s}={s} ", .{ entry.key, entry.value });
+    try std.testing.expectEqualStrings("a=1 b=2 c=3 ", seen.items);
+    try std.testing.expect(try iter.next(io) == null);
+    try std.testing.expect(db.close(io).isOk());
 }
 
 test "ShardDBM.iterate() empty database" {
