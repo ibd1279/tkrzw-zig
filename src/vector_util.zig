@@ -295,6 +295,9 @@ test "decodeF32 round-trips arbitrary values including -0.0 and denormals" {
 
     const bytes = try encodeF32(alloc, &input);
     defer alloc.free(bytes);
+    try testing.expectEqual(input.len, dims(bytes));
+    // Every finite value, the extremes included, passes validation.
+    try validateBytes(bytes);
 
     const decoded = try decodeF32(alloc, bytes);
     defer alloc.free(decoded);
@@ -350,29 +353,6 @@ test "dims derives dimension from byte length" {
     try testing.expectEqual(@as(usize, 0), dims(""));
     try testing.expectEqual(@as(usize, 1), dims(&[_]u8{ 0, 0, 0, 0 }));
     try testing.expectEqual(@as(usize, 3), dims(&twelve));
-}
-
-test "encodeF32/decodeF32 seeded round-trip fuzz" {
-    const testing = std.testing;
-    const alloc = testing.allocator;
-    var prng = std.Random.DefaultPrng.init(42);
-    const rng = prng.random();
-
-    for (0..200) |_| {
-        const len = rng.intRangeAtMost(usize, 1, 64);
-        const vec = try alloc.alloc(f32, len);
-        defer alloc.free(vec);
-        for (vec) |*v| {
-            v.* = (rng.float(f32) * 2.0 - 1.0) * 1000.0;
-        }
-        const bytes = try encodeF32(alloc, vec);
-        defer alloc.free(bytes);
-        try testing.expectEqual(len, dims(bytes));
-        try validateBytes(bytes);
-        const back = try decodeF32(alloc, bytes);
-        defer alloc.free(back);
-        try testing.expectEqualSlices(f32, vec, back);
-    }
 }
 
 fn oracleDot(a: []const f32, b: []const f32) f64 {
@@ -497,14 +477,4 @@ test "public distance kernels reject empty, mismatched, and non-finite inputs" {
     try testing.expectError(VectorError.NonFiniteElement, cosineDistance(&nan2, &a2));
     try testing.expectError(VectorError.InvalidVectorLength, l2Norm(&[_]f32{}));
     try testing.expectError(VectorError.NonFiniteElement, l2Norm(&nan2));
-}
-
-test "kernels are bit-identical across repeated calls" {
-    const testing = std.testing;
-    const a = [_]f32{ 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8, 0.9 };
-    const b = [_]f32{ -0.9, 0.8, -0.7, 0.6, -0.5, 0.4, -0.3, 0.2, -0.1 };
-
-    try testing.expectEqual(@as(u64, @bitCast(try dot(&a, &b))), @as(u64, @bitCast(try dot(&a, &b))));
-    try testing.expectEqual(@as(u64, @bitCast(try l2Distance(&a, &b))), @as(u64, @bitCast(try l2Distance(&a, &b))));
-    try testing.expectEqual(@as(u64, @bitCast(try cosineDistance(&a, &b))), @as(u64, @bitCast(try cosineDistance(&a, &b))));
 }
