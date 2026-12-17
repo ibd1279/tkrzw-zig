@@ -788,6 +788,31 @@ pub const PolyDBM = struct {
         };
     }
 
+    /// Configure the per-handle lock timeout in nanoseconds on the underlying backend:
+    /// `< 0` blocking (default), `0` try once, `> 0` deadline in nanoseconds.
+    /// Contention/timeout surfaces as `Code.INFEASIBLE_ERROR` / `PolyError.Infeasible`.
+    pub fn setLockTimeoutNs(self: *Self, timeout_ns: i64) void {
+        switch (self.backend) {
+            BackendType.hash => |*db| db.setLockTimeoutNs(timeout_ns),
+            BackendType.tree => |*db| db.setLockTimeoutNs(timeout_ns),
+            BackendType.skip => |*db| db.setLockTimeoutNs(timeout_ns),
+            BackendType.tiny => |*db| db.setLockTimeoutNs(timeout_ns),
+            BackendType.baby => |*db| db.setLockTimeoutNs(timeout_ns),
+            BackendType.cache => |*db| db.setLockTimeoutNs(timeout_ns),
+        }
+    }
+
+    pub fn getLockTimeoutNs(self: *const Self) i64 {
+        return switch (self.backend) {
+            BackendType.hash => |*db| db.getLockTimeoutNs(),
+            BackendType.tree => |*db| db.getLockTimeoutNs(),
+            BackendType.skip => |*db| db.getLockTimeoutNs(),
+            BackendType.tiny => |*db| db.getLockTimeoutNs(),
+            BackendType.baby => |*db| db.getLockTimeoutNs(),
+            BackendType.cache => |*db| db.getLockTimeoutNs(),
+        };
+    }
+
     /// Checks if the database is healthy.
     ///
     /// \return true if healthy, false otherwise
@@ -1546,6 +1571,35 @@ test "PolyDBM over HashDBM: forwarded operations survive close and reopen" {
     try std.testing.expectEqualStrings("v-c", got_c);
     try std.testing.expectError(PolyError.NotFound, db.get(alloc, io, "b"));
     try expectPolyRecords(alloc, io, &db, &.{ "a=v-a", "c=v-c", "d=v-d" });
+    try std.testing.expect(db.close(io).isOk());
+}
+
+test "PolyDBM: setLockTimeoutNs forwards to backend and surfaces Infeasible on contention (#13, #47)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(dir_path);
+    const db_path = try std.fmt.allocPrint(alloc, "{s}/poly_lock.tkmb", .{dir_path});
+    defer alloc.free(db_path);
+
+    var db = try PolyDBM.open(db_path, .{ .writable = true, .file_options = .{ .truncate = true } }, io, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.set(io, "k1", "v1", true).isOk());
+
+    db.setLockTimeoutNs(0);
+    try std.testing.expectEqual(@as(i64, 0), db.getLockTimeoutNs());
+
+    db.backend.baby.impl.mutex.lockUncancelable(io);
+    try std.testing.expectError(PolyError.Infeasible, db.get(alloc, io, "k1"));
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "k2", "v2", true).code);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.clear(io).code);
+    db.backend.baby.impl.mutex.unlock(io);
+
+    const got = try db.get(alloc, io, "k1");
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings("v1", got);
     try std.testing.expect(db.close(io).isOk());
 }
 

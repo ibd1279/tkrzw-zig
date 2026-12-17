@@ -31,7 +31,7 @@ This library provides **six database managers**, a **sharding wrapper**, and a *
 - **No external dependencies** — Pure Zig implementation, no C bindings
 - **Multiple backends** — Choose the right data structure for your workload
 - **Optional persistence** — Write-ahead logging and snapshot file support
-- **Concurrent safe** — Mutex-protected access
+- **Concurrent safe** — Mutex-protected access with optional per-handle lock timeouts (`setLockTimeoutNs` / `tkrzw_set_lock_timeout_ns`; `<0` blocking, `0` try once, `>0` deadline in ns, returning `INFEASIBLE_ERROR` on contention)
 - **Flexible I/O** — Pluggable File interface for custom storage backends
 - **Record processing** — Iterator callbacks for bulk operations
 - **Type erasure** — PolyDBM provides unified API across all backends

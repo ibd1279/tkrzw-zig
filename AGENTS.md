@@ -87,6 +87,7 @@ The port focuses on functional correctness and maintaining the original API surf
 ### Threading Safety
 
 - All DBMs use mutex protection for concurrent access
+- **Lock timeout policy**: Every DBM, `PolyDBM`, `ShardDBM`, `BloomFilter`, `MemIndex`, and the C API (`tkrzw_set_lock_timeout_ns` / `tkrzw_get_lock_timeout_ns`) supports `setLockTimeoutNs(ns)` (`<0` blocking, `0` try once, `>0` monotonic deadline in ns), returning `Code.INFEASIBLE_ERROR` / `PolyError.Infeasible` on contention (see `docs/adr-lock-policy.md`).
 - **Deadlock avoidance**: During import, do not re-acquire global mutex if already held
 - Use `processImplForImport()` pattern when importing records during open
 - Leaf-level locks are acquired after global lock, never before

@@ -823,3 +823,31 @@ test "searchSimilar and findByVector read TinyDBM and SkipDBM records under shar
         try testing.expectEqual(@as(usize, 0), ScanLockProbe.exclusive);
     }
 }
+
+test "dbm_vector: searchSimilar and findByVector return Infeasible when PolyDBM lock times out (#13, #47)" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(dir_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/vec_lock.tkmb", .{dir_path});
+    defer alloc.free(path);
+
+    var db = try PolyDBM.open(path, .{ .writable = true, .file_options = .{ .truncate = true } }, io, alloc);
+    defer db.deinit(io);
+    const v = try vector_util.encodeF32(alloc, &[_]f32{ 1.0, 0.0 });
+    defer alloc.free(v);
+    try testing.expect(db.set(io, "v1", v, true).isOk());
+
+    db.setLockTimeoutNs(0);
+    db.backend.baby.impl.mutex.lockUncancelable(io);
+    try testing.expectError(PolyError.Infeasible, searchSimilar(&db, io, alloc, &[_]f32{ 1.0, 0.0 }, 5, .dot, .{}));
+    try testing.expectError(PolyError.Infeasible, findByVector(&db, io, alloc, &[_]f32{ 1.0, 0.0 }));
+    db.backend.baby.impl.mutex.unlock(io);
+
+    var res = try searchSimilar(&db, io, alloc, &[_]f32{ 1.0, 0.0 }, 5, .dot, .{});
+    defer res.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), res.hits.len);
+}

@@ -138,6 +138,31 @@ pub const ShardDBM = struct {
     writable: bool,
     /// True while shards are open.
     is_open: bool,
+    /// Per-handle lock timeout in nanoseconds (<0 blocking, 0 try_once, >0 deadline).
+    lock_timeout_ns: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1),
+
+    /// Configure lock timeout across all shards (<0 blocking, 0 try_once, >0 deadline in ns).
+    /// Cross-shard operations (clear, synchronize, rebuild) share a single monotonic deadline
+    /// budget across shards when `timeout_ns > 0`.
+    pub fn setLockTimeoutNs(self: *Self, timeout_ns: i64) void {
+        self.lock_timeout_ns.store(timeout_ns, .monotonic);
+        if (self.is_open) {
+            for (self.shards) |*shard| shard.setLockTimeoutNs(timeout_ns);
+        }
+    }
+
+    pub fn getLockTimeoutNs(self: *const Self) i64 {
+        return self.lock_timeout_ns.load(.monotonic);
+    }
+
+    /// Compute the remaining timeout budget (in ns) for a shared cross-shard deadline.
+    fn remainingShardBudget(io: std.Io, base_timeout_ns: i64, deadline_ns: ?i96) i64 {
+        const d = deadline_ns orelse return base_timeout_ns;
+        const now_ns: i96 = std.Io.Clock.awake.now(io).nanoseconds;
+        if (now_ns >= d) return 0; // expired -> try_once
+        const rem = d - now_ns;
+        return @intCast(@min(rem, @as(i96, std.math.maxInt(i64))));
+    }
     /// Returns the shard index for a given key using secondary hash.
     pub fn getShardIndex(self: *const Self, key: []const u8) usize {
         return @intCast(hash_util.secondaryHash(key, self.num_shards));
@@ -254,6 +279,10 @@ pub const ShardDBM = struct {
         self.base_path = base_dup;
         self.writable = writable;
         self.is_open = true;
+        const timeout_ns = self.lock_timeout_ns.load(.monotonic);
+        if (timeout_ns >= 0) {
+            for (self.shards) |*shard| shard.setLockTimeoutNs(timeout_ns);
+        }
 
         return Status.init(.SUCCESS);
     }
@@ -375,15 +404,25 @@ pub const ShardDBM = struct {
     }
 
     /// Clears all records from all shards.
-    ///
-    /// \param io Io instance for sync operations
-    /// \return Status indicating success or failure
+    /// When a positive lock timeout is configured, all shards share one monotonic deadline
+    /// budget; if a later shard times out, earlier cleared shards are not rolled back.
     pub fn clear(self: *Self, io: Io) Status {
         if (!self.is_open) {
             return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
         }
+        const base_timeout = self.lock_timeout_ns.load(.monotonic);
+        const deadline_ns: ?i96 = if (base_timeout > 0)
+            std.Io.Clock.awake.now(io).nanoseconds + @as(i96, base_timeout)
+        else
+            null;
+        defer if (deadline_ns != null) {
+            for (self.shards) |*shard| shard.setLockTimeoutNs(base_timeout);
+        };
         var status = Status.init(.SUCCESS);
         for (self.shards) |*shard| {
+            if (deadline_ns != null) {
+                shard.setLockTimeoutNs(remainingShardBudget(io, base_timeout, deadline_ns));
+            }
             status.mergeFrom(shard.clear(io));
         }
         return status;
@@ -615,32 +654,48 @@ pub const ShardDBM = struct {
     // ---------------------------------------------------------------------------
 
     /// Synchronizes all shards to disk.
-    ///
-    /// \param hard If true, performs a hard sync (fsync). If false, performs a soft sync.
-    /// \param io Io handle for file operations
-    /// \return Status indicating success or failure
+    /// Shares one monotonic deadline budget across shards when `lock_timeout_ns > 0`.
     pub fn synchronize(self: *Self, io: Io, hard: bool) Status {
-
         if (!self.is_open) {
             return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
         }
+        const base_timeout = self.lock_timeout_ns.load(.monotonic);
+        const deadline_ns: ?i96 = if (base_timeout > 0)
+            std.Io.Clock.awake.now(io).nanoseconds + @as(i96, base_timeout)
+        else
+            null;
+        defer if (deadline_ns != null) {
+            for (self.shards) |*shard| shard.setLockTimeoutNs(base_timeout);
+        };
         var status = Status.init(.SUCCESS);
         for (self.shards) |*shard| {
+            if (deadline_ns != null) {
+                shard.setLockTimeoutNs(remainingShardBudget(io, base_timeout, deadline_ns));
+            }
             status.mergeFrom(shard.synchronize(io, hard));
         }
         return status;
     }
 
     /// Rebuilds all shards.
-    ///
-    /// \param io Io handle for file operations
-    /// \return Status indicating success or failure
+    /// Shares one monotonic deadline budget across shards when `lock_timeout_ns > 0`.
     pub fn rebuild(self: *Self, io: Io) Status {
         if (!self.is_open) {
             return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
         }
+        const base_timeout = self.lock_timeout_ns.load(.monotonic);
+        const deadline_ns: ?i96 = if (base_timeout > 0)
+            std.Io.Clock.awake.now(io).nanoseconds + @as(i96, base_timeout)
+        else
+            null;
+        defer if (deadline_ns != null) {
+            for (self.shards) |*shard| shard.setLockTimeoutNs(base_timeout);
+        };
         var status = Status.init(.SUCCESS);
         for (self.shards) |*shard| {
+            if (deadline_ns != null) {
+                shard.setLockTimeoutNs(remainingShardBudget(io, base_timeout, deadline_ns));
+            }
             status.mergeFrom(shard.rebuild(io));
         }
         return status;
@@ -2487,6 +2542,40 @@ test "ShardDBM: #21 parity (getNumberOfShards NotFound, processEach empty calls,
         try std.testing.expectEqual(@as(u64, 3), db_diff.num_shards);
         try std.testing.expect(db_diff.close(io).isOk());
     }
+}
+
+test "ShardDBM: setLockTimeoutNs propagates across shards and shares deadline budget (#13, #47)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(dir_path);
+    const base_path = try std.fmt.allocPrint(alloc, "{s}/shard_lock.tkh", .{dir_path});
+    defer alloc.free(base_path);
+
+    const db = try ShardDBM.init(alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.open(alloc, io, base_path, 4, true, .{ .num_buckets = 16 }).isOk());
+    try std.testing.expect(db.set(io, "alpha", "v1", true).isOk());
+
+    db.setLockTimeoutNs(0);
+    try std.testing.expectEqual(@as(i64, 0), db.getLockTimeoutNs());
+
+    const idx = db.getShardIndex("alpha");
+    db.shards[idx].backend.hash.impl.mutex.lockUncancelable(io);
+    try std.testing.expectError(PolyError.Infeasible, db.get(alloc, io, "alpha"));
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.set(io, "alpha", "v2", true).code);
+    db.setLockTimeoutNs(2_000_000);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.synchronize(io, false).code);
+    db.shards[idx].backend.hash.impl.mutex.unlock(io);
+
+    // Configured timeout restored after shared-deadline op.
+    try std.testing.expectEqual(@as(i64, 2_000_000), db.shards[idx].getLockTimeoutNs());
+    const got = try db.get(alloc, io, "alpha");
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings("v1", got);
+    try std.testing.expect(db.close(io).isOk());
 }
 
 // [DONE:wave.5.1]

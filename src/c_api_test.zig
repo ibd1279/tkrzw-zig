@@ -411,3 +411,34 @@ test "tkrzw_cursor_free deregisters cursor from parent DBM (#38)" {
     try std.testing.expectEqual(@as(usize, 0), poly.backend.baby.impl.iterators.items.len);
     try db.close();
 }
+
+test "tkrzw_set_lock_timeout_ns returns INFEASIBLE_ERROR on contended lock (#13, #47)" {
+    var db = try TestDb.open("lock_timeout.tkmb");
+    defer db.deinit();
+
+    try db.set("k1", "v1");
+    try std.testing.expectEqual(@as(i64, -1), c_api.tkrzw_get_lock_timeout_ns(db.db));
+    try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_set_lock_timeout_ns(db.db, 0));
+    try std.testing.expectEqual(@as(i64, 0), c_api.tkrzw_get_lock_timeout_ns(db.db));
+    try std.testing.expectEqual(@as(i32, 5), c_api.tkrzw_set_lock_timeout_ns(null, 0));
+    try std.testing.expectEqual(@as(i64, -1), c_api.tkrzw_get_lock_timeout_ns(null));
+
+    const tkrzw_mod = @import("tkrzw_zig");
+    const infeasible: i32 = @intFromEnum(tkrzw_mod.Code.INFEASIBLE_ERROR);
+    const poly: *tkrzw_mod.PolyDBM = @ptrCast(@alignCast(db.db));
+    const io = std.testing.io;
+    {
+        poly.backend.baby.impl.mutex.lockUncancelable(io);
+        defer poly.backend.baby.impl.mutex.unlock(io);
+
+        var val_ptr: ?[*]u8 = null;
+        var val_len: usize = 0;
+        const k = "k1";
+        const v = "v2";
+        try std.testing.expectEqual(infeasible, c_api.tkrzw_get(db.db, k.ptr, k.len, &val_ptr, &val_len));
+        try std.testing.expectEqual(infeasible, c_api.tkrzw_set(db.db, k.ptr, k.len, v.ptr, v.len, true));
+    }
+
+    try db.expectValue("k1", "v1");
+    try db.close();
+}

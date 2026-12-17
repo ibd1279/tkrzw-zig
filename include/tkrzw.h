@@ -706,6 +706,26 @@ int32_t tkrzw_process_first(TkrzwDBM *db,
                             void *user_data,
                             bool writable);
 
+/* ===========================================================================
+ * Lock timeout configuration
+ * =========================================================================== */
+
+/**
+ * Configure per-handle lock timeout in nanoseconds:
+ *   timeout_ns < 0  - blocking (default)
+ *   timeout_ns == 0 - non-blocking try once
+ *   timeout_ns > 0  - monotonic deadline relative to call entry
+ *
+ * Contended operations return TKRZW_STATUS_INFEASIBLE_ERROR (9).
+ * Returns TKRZW_STATUS_SUCCESS (0), or TKRZW_STATUS_INVALID_ARGUMENT_ERROR if db is NULL.
+ */
+int32_t tkrzw_set_lock_timeout_ns(TkrzwDBM *db, int64_t timeout_ns);
+
+/**
+ * Return the configured lock timeout in nanoseconds, or -1 if blocking or db is NULL.
+ */
+int64_t tkrzw_get_lock_timeout_ns(const TkrzwDBM *db);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

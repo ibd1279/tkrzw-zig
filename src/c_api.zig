@@ -1428,6 +1428,19 @@ pub export fn tkrzw_process_first(
     return statusCode(poly.processFirst(io, &proc, writable));
 }
 
+/// Configure per-handle lock timeout in nanoseconds (<0 blocking, 0 try_once, >0 deadline).
+pub export fn tkrzw_set_lock_timeout_ns(db: ?*anyopaque, timeout_ns: i64) i32 {
+    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    poly.setLockTimeoutNs(timeout_ns);
+    return @intFromEnum(Code.SUCCESS);
+}
+
+/// Return the handle's configured lock timeout in nanoseconds (-1 if blocking or null handle).
+pub export fn tkrzw_get_lock_timeout_ns(db: ?*anyopaque) i64 {
+    const poly = polyFromHandle(db) orelse return -1;
+    return poly.getLockTimeoutNs();
+}
+
 // ---------------------------------------------------------------------------
 // Force-reference helpers so the compiler doesn't drop them while waves
 // 2-5 are still stubs.
