@@ -2076,7 +2076,9 @@ fn iterFirst(self: *BabyDBMIteratorImpl, io: std.Io) Status {
         leaf = cur.next;
     }
 
-    return Status.init(.NOT_FOUND_ERROR);
+    // C++ BabyDBMIteratorImpl::First (tkrzw_dbm_baby.cc 1157-1162): an empty
+    // database is SUCCESS with the iterator unpositioned.
+    return Status.init(.SUCCESS);
 }
 
 /// Position iterator at the last record in the tree.
@@ -2108,7 +2110,9 @@ fn iterLast(self: *BabyDBMIteratorImpl, io: std.Io) Status {
         leaf = cur.prev;
     }
 
-    return Status.init(.NOT_FOUND_ERROR);
+    // C++ BabyDBMIteratorImpl::Last (tkrzw_dbm_baby.cc 1164-1169): an empty
+    // database is SUCCESS with the iterator unpositioned.
+    return Status.init(.SUCCESS);
 }
 
 /// Position iterator at the given key (or first key >= given key).
@@ -2173,9 +2177,9 @@ fn iterJumpLower(self: *BabyDBMIteratorImpl, io: std.Io, key: []const u8, inclus
 
     // If jump found nothing (empty DB or all keys < search key), try positioning at last.
     if (status.code == .NOT_FOUND_ERROR or (status.isOk() and self.leaf_node == null)) {
-        // iterLast returns NOT_FOUND_ERROR only when DB is empty; propagate lock/other errors.
+        // iterLast is SUCCESS (unpositioned) on an empty DB; propagate lock/other errors.
         const last_st = iterLast(self, io);
-        if (!last_st.isOk() and last_st.code != .NOT_FOUND_ERROR) return last_st;
+        if (!last_st.isOk()) return last_st;
         return Status.init(.SUCCESS);
     }
 
@@ -4549,4 +4553,25 @@ test "BabyDBM.Iterator: a lock timeout is an error, not the end of iteration" {
     defer db.impl.mutex.unlock(io);
     // makeCursor reports the raw LockError, as for every backend.
     try std.testing.expectError(error.WouldBlock, db.iterateFrom(alloc, io, "a"));
+}
+
+// Upstream tkrzw_dbm_test_common.h CommonDBMTest::IteratorBoundTest (1434-1442)
+// and tkrzw_dbm_baby.cc BabyDBMIteratorImpl::First/Last/Jump* (1157-1240): on
+// an empty database the moves return SUCCESS, unpositioned; Get is NOT_FOUND.
+test "BabyDBM: cursor first/last/jump* succeed unpositioned on an empty database (C++ IteratorBoundTest)" {
+    const io = std.testing.io;
+    var db = try BabyDBM.init(file_mod.NullFile, lexicalKeyComparator, std.testing.allocator);
+    defer db.deinit(io);
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try std.testing.expectEqual(Code.SUCCESS, cur.first(io).code);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    try std.testing.expectEqual(Code.SUCCESS, cur.last(io).code);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    try std.testing.expectEqual(Code.SUCCESS, cur.jump(io, "").code);
+    try std.testing.expectEqual(Code.SUCCESS, cur.jumpLower(io, "", true).code);
+    try std.testing.expectEqual(Code.SUCCESS, cur.jumpLower(io, "", false).code);
+    try std.testing.expectEqual(Code.SUCCESS, cur.jumpUpper(io, "", true).code);
+    try std.testing.expectEqual(Code.SUCCESS, cur.jumpUpper(io, "", false).code);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
 }
