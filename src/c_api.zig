@@ -1064,7 +1064,9 @@ pub export fn tkrzw_cursor_free(cursor: ?*anyopaque) void {
 }
 
 /// Position the cursor at the first record.
-/// Returns NOT_FOUND_ERROR(7) if the database is empty.
+/// As upstream tkrzw_dbm_iter_first (tkrzw_langc.cc 1540-1550), the backend
+/// status passes through: an empty database is SUCCESS(0) with the cursor
+/// unpositioned, and the next tkrzw_cursor_get returns NOT_FOUND_ERROR(7).
 /// Returns INVALID_ARGUMENT_ERROR(5) if `cursor` is null.
 pub export fn tkrzw_cursor_first(cursor: ?*anyopaque) i32 {
     const cur = cursorFromHandle(cursor) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
@@ -1073,7 +1075,7 @@ pub export fn tkrzw_cursor_first(cursor: ?*anyopaque) i32 {
 }
 
 /// Position the cursor at the last record (ordered backends only).
-/// Returns NOT_FOUND_ERROR(7) if the database is empty.
+/// An empty database is SUCCESS(0) with the cursor unpositioned, as upstream.
 /// Returns INVALID_ARGUMENT_ERROR(5) if `cursor` is null.
 pub export fn tkrzw_cursor_last(cursor: ?*anyopaque) i32 {
     const cur = cursorFromHandle(cursor) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);

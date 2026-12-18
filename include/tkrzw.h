@@ -611,10 +611,17 @@ TkrzwCursor *tkrzw_cursor_make(TkrzwDBM *db);
  */
 void tkrzw_cursor_free(TkrzwCursor *cur);
 
-/** Position at the first record. */
+/**
+ * Position at the first record. As upstream tkrzw_dbm_iter_first, an empty
+ * database is SUCCESS with the cursor unpositioned; the next
+ * tkrzw_cursor_get returns NOT_FOUND_ERROR.
+ */
 int32_t tkrzw_cursor_first(TkrzwCursor *cur);
 
-/** Position at the last record (ordered backends only). */
+/**
+ * Position at the last record (ordered backends only). An empty database is
+ * SUCCESS with the cursor unpositioned.
+ */
 int32_t tkrzw_cursor_last(TkrzwCursor *cur);
 
 /** Move forward. Returns NOT_FOUND_ERROR when past the last record. */
@@ -623,14 +630,19 @@ int32_t tkrzw_cursor_next(TkrzwCursor *cur);
 /** Move backward (ordered backends only). */
 int32_t tkrzw_cursor_previous(TkrzwCursor *cur);
 
-/** Position at the first record whose key >= `key`. */
+/**
+ * Position at the first record whose key >= `key`. On ordered backends no
+ * such record is SUCCESS with the cursor unpositioned; on hash backends
+ * (as upstream HashDBM/TinyDBM/CacheDBM Jump) a missing key is
+ * NOT_FOUND_ERROR.
+ */
 int32_t tkrzw_cursor_jump(TkrzwCursor *cur,
                           const char *key, size_t key_len);
 
 /**
  * Position at the last record whose key <= `key`.
  *   inclusive - if false, requires strict < key.
- * Ordered backends only.
+ * Ordered backends only. No such record is SUCCESS, cursor unpositioned.
  */
 int32_t tkrzw_cursor_jump_lower(TkrzwCursor *cur,
                                 const char *key, size_t key_len,
@@ -639,7 +651,7 @@ int32_t tkrzw_cursor_jump_lower(TkrzwCursor *cur,
 /**
  * Position at the first record whose key >= `key`.
  *   inclusive - if false, requires strict > key.
- * Ordered backends only.
+ * Ordered backends only. No such record is SUCCESS, cursor unpositioned.
  */
 int32_t tkrzw_cursor_jump_upper(TkrzwCursor *cur,
                                 const char *key, size_t key_len,

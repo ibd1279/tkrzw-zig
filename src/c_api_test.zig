@@ -457,3 +457,34 @@ test "tkrzw_set_lock_timeout_ns returns INFEASIBLE_ERROR on contended lock (#13,
     try db.expectValue("k1", "v1");
     try db.close();
 }
+
+test "cursor first/last/jump on an empty database follow upstream (IteratorBoundTest)" {
+    // Upstream tkrzw_dbm_test_common.h IteratorBoundTest (1434-1442) through
+    // tkrzw_langc.cc tkrzw_dbm_iter_first (1540-1550): First on an empty
+    // database is SUCCESS and the next Get is NOT_FOUND. Last/JumpLower/
+    // JumpUpper and an empty-key Jump are SUCCESS on ordered backends; hash
+    // backends do not support Last (NOT_IMPLEMENTED) and their Jump on a
+    // missing key is NOT_FOUND (upstream HashDBMIteratorImpl::Jump 2308-2333).
+    const names = [_][]const u8{ "eb.tkt", "eb.tks", "eb.tkmb", "eb.tkh", "eb.tkmt", "eb.tkmc" };
+    for (names, 0..) |name, i| {
+        const ordered = i < 3;
+        var db = try TestDb.open(name);
+        defer db.deinit();
+        const cur = c_api.tkrzw_cursor_make(db.db);
+        try std.testing.expect(cur != null);
+        defer c_api.tkrzw_cursor_free(cur);
+        var key_out: [*c]u8 = null;
+        var key_len: usize = 0;
+        try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_cursor_first(cur));
+        try std.testing.expectEqual(@as(i32, 7), c_api.tkrzw_cursor_get(cur, &key_out, &key_len, null, null));
+        if (ordered) {
+            try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_cursor_last(cur));
+            try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_cursor_jump(cur, null, 0));
+            try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_cursor_jump_lower(cur, null, 0, true));
+            try std.testing.expectEqual(@as(i32, 0), c_api.tkrzw_cursor_jump_upper(cur, null, 0, false));
+            try std.testing.expectEqual(@as(i32, 7), c_api.tkrzw_cursor_get(cur, &key_out, &key_len, null, null));
+        } else {
+            try std.testing.expectEqual(@as(i32, 7), c_api.tkrzw_cursor_jump(cur, "x", 1));
+        }
+    }
+}
