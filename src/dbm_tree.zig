@@ -818,11 +818,19 @@ const TreeDBMImpl = struct {
         const leaf_cap = @max(@as(usize, 1), max_cached - inner_cap);
         const leaf_per_slot = @max(@as(usize, 1), leaf_cap / NUM_PAGE_SLOTS);
         const inner_per_slot = @max(@as(usize, 1), inner_cap / NUM_PAGE_SLOTS);
+        // Replacing a slot's cache frees the old one and any page left in it,
+        // as C++ InitializePageCache's unique_ptr reset: on a reopen of this
+        // instance the old map/LRU storage would otherwise leak. Runs under
+        // the exclusive database lock with no page referenced.
         for (&self.leaf_slots) |*slot| {
+            while (slot.cache.removeLRU(self.allocator)) |node| node.deinit();
+            slot.cache.deinit(self.allocator);
             slot.cache = SimpleCache(TreeLeafNode).init(leaf_per_slot);
             slot.mutex = .init;
         }
         for (&self.inner_slots) |*slot| {
+            while (slot.cache.removeLRU(self.allocator)) |node| node.deinit();
+            slot.cache.deinit(self.allocator);
             slot.cache = SimpleCache(TreeInnerNode).init(inner_per_slot);
             slot.mutex = .init;
         }
@@ -2305,6 +2313,12 @@ const TreeDBMImpl = struct {
         self.auto_restored = self.hash_dbm.isAutoRestored();
         const is_new = self.hash_dbm.countInternal() == 0;
         if (is_new) {
+            // As C++ Open on an empty file.
+            self.num_records.store(0, .release);
+            self.eff_data_size.store(0, .release);
+            self.num_inner_nodes = 0;
+            self.tree_level = 0;
+            self.mini_opaque.clearRetainingCapacity();
             const root_id = LEAF_NODE_ID_BASE;
             const root_leaf = self.newLeafNode(root_id) catch {
                 _ = self.hash_dbm.close(io);
@@ -2366,7 +2380,30 @@ const TreeDBMImpl = struct {
             self.discardInnerCache(io);
         }
         st.mergeFrom(self.hash_dbm.close(io));
+        // As C++ TreeDBMImpl::Close: forget the closed file entirely so a
+        // reopen (or a new file) on this instance starts from defaults.
+        // key_comparator is kept, as C++ keeps key_comparator_ (a custom
+        // comparator must survive reopening a file that records code 255).
         self.open = false;
+        self.writable = false;
+        self.healthy = false;
+        self.auto_restored = false;
+        self.path.clearRetainingCapacity();
+        self.num_records.store(0, .release);
+        self.eff_data_size.store(0, .release);
+        self.root_id = 0;
+        self.first_id = 0;
+        self.last_id = 0;
+        self.num_leaf_nodes = 0;
+        self.num_inner_nodes = 0;
+        self.tree_level = 0;
+        self.max_page_size = DEFAULT_MAX_PAGE_SIZE;
+        self.max_branches = DEFAULT_MAX_BRANCHES;
+        self.max_cached_pages = DEFAULT_MAX_CACHED_PAGES;
+        self.page_update_mode = .default;
+        self.mini_opaque.clearRetainingCapacity();
+        self.reorg_ids.clear(self.allocator);
+        self.proc_clock.store(0, .release);
         return st;
     }
 
@@ -2789,9 +2826,9 @@ pub const TreeDBM = struct {
             .num_leaf_nodes = 0,
             .num_inner_nodes = 0,
             .tree_level = 0,
-            .max_page_size = 8130,
-            .max_branches = 256,
-            .max_cached_pages = 10000,
+            .max_page_size = DEFAULT_MAX_PAGE_SIZE,
+            .max_branches = DEFAULT_MAX_BRANCHES,
+            .max_cached_pages = DEFAULT_MAX_CACHED_PAGES,
             .page_update_mode = .default,
             .key_comparator = lib_common.lexicalKeyComparator,
             .update_logger = null,
@@ -6249,5 +6286,76 @@ test "TreeDBM: iterate() continues past a record removed under the cursor" {
         if (e.key[0] == 'a') try testing.expect(db.remove(io, "b").isOk());
     }
     try testing.expectEqualStrings("ac", seen[0..n]);
+    try testing.expect(db.close(io).isOk());
+}
+
+test "TreeDBM: reopening the same instance frees the previous page caches" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "reopen.tkt");
+    var db = try openTestDB(path, .{});
+    defer db.deinit(io);
+    var kb: [16]u8 = undefined;
+    for (0..50) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d}", .{i});
+        try testing.expect(db.set(io, k, "v", true, null).isOk());
+    }
+    try testing.expect(db.close(io).isOk());
+    try testing.expect(db.open(io, path, true, .{}).isOk());
+    try testing.expectEqual(@as(i64, 50), db.countSimple());
+    try testing.expect(db.close(io).isOk());
+    // testing.allocator reports any leaked cache map/LRU storage.
+}
+
+test "TreeDBM: close resets counters, metadata and tuning as C++ Close" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "reset.tkt");
+    var pb2: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path2 = try tmpDbPath(&tmp, &pb2, "reset2.tkt");
+    var db = try openTestDB(path, .{ .max_page_size = 64, .max_branches = 4, .max_cached_pages = 50 });
+    defer db.deinit(io);
+    var kb: [16]u8 = undefined;
+    for (0..300) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>4}", .{i});
+        try testing.expect(db.set(io, k, "vvvvvvvvvv", true, null).isOk());
+    }
+    try testing.expect(db.setOpaqueMetadata("opaque").isOk());
+    try testing.expect(db.impl.tree_level > 0);
+    try testing.expect(db.close(io).isOk());
+
+    const impl = db.impl;
+    try testing.expectEqual(@as(i64, 0), impl.num_records.load(.acquire));
+    try testing.expectEqual(@as(i64, 0), impl.eff_data_size.load(.acquire));
+    try testing.expectEqual(@as(i64, 0), impl.root_id);
+    try testing.expectEqual(@as(i64, 0), impl.first_id);
+    try testing.expectEqual(@as(i64, 0), impl.last_id);
+    try testing.expectEqual(@as(i64, 0), impl.num_leaf_nodes);
+    try testing.expectEqual(@as(i64, 0), impl.num_inner_nodes);
+    try testing.expectEqual(@as(i32, 0), impl.tree_level);
+    try testing.expectEqual(@as(usize, 0), impl.mini_opaque.items.len);
+    try testing.expectEqual(@as(usize, 0), impl.reorg_ids.count());
+    try testing.expectEqual(@as(usize, 0), impl.path.items.len);
+    try testing.expectEqual(@as(i32, 8130), impl.max_page_size);
+    try testing.expectEqual(@as(i32, 256), impl.max_branches);
+    try testing.expectEqual(@as(i32, 10000), impl.max_cached_pages);
+    try testing.expect(!impl.writable and !impl.healthy and !impl.auto_restored);
+
+    // Truncating reopen of the same file starts from zero.
+    try testing.expect(db.open(io, path, true, .{ .truncate = true }).isOk());
+    try testing.expectEqual(@as(i64, 0), db.countSimple());
+    try testing.expectEqual(@as(i64, 0), db.getEffectiveDataSize());
+    try testing.expectEqual(@as(usize, 0), db.getOpaqueMetadata().len);
+    try testing.expect(db.close(io).isOk());
+
+    // A fresh file opened on the same instance does not inherit tuning.
+    try testing.expect(db.open(io, path2, true, .{ .truncate = true }).isOk());
+    try testing.expectEqual(@as(i32, 8130), db.impl.max_page_size);
+    try testing.expectEqual(@as(i32, 256), db.impl.max_branches);
+    try testing.expectEqual(@as(i32, 0), db.impl.tree_level);
     try testing.expect(db.close(io).isOk());
 }
