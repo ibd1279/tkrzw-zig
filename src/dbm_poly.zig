@@ -1693,3 +1693,27 @@ test "PolyDBM.count returns -1 (CountSimple) when the backend cannot count, not 
     try std.testing.expectEqual(@as(i64, 1), db.count(io));
     try std.testing.expect(db.close(io).isOk());
 }
+
+// Upstream IteratorBoundTest (tkrzw_dbm_test_common.h 1434-1442): First and
+// Jump on an empty database are SUCCESS with the cursor unpositioned (hash
+// Jump on a missing key is NOT_FOUND); either way iterate/iterateFrom yield
+// nothing without an error, on every backend.
+test "PolyDBM.iterate()/iterateFrom() on an empty database yield nothing on all backends" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const names = [_][]const u8{ "e.tkh", "e.tkt", "e.tks", "e.tkmt", "e.tkmb", "e.tkmc" };
+    for (names) |name| {
+        const db_path = try polyTestPath(alloc, io, tmp, name);
+        defer alloc.free(db_path);
+        var db = try PolyDBM.open(db_path, .{ .writable = true }, io, alloc);
+        defer db.deinit(io);
+        var iter = try db.iterate(alloc, io);
+        defer iter.deinit(io);
+        try std.testing.expect(try iter.next(io) == null);
+        var iter2 = try db.iterateFrom(alloc, io, "k");
+        defer iter2.deinit(io);
+        try std.testing.expect(try iter2.next(io) == null);
+    }
+}
