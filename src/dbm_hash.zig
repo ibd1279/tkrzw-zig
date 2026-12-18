@@ -2203,17 +2203,60 @@ const HashDBMImpl = struct {
             offset += whole_size;
         }
 
-        self.cancelIterators();
+        // As C++ HashDBMImpl::RebuildImpl (tkrzw_dbm_hash.cc:1656-1830): write
+        // the rebuilt database to "<path>.tmp.rebuild" and rename it over the
+        // database file, so an error or a crash before the rename leaves the
+        // original file intact. appendRecord/writeBucket/saveMetadata write
+        // through self.file, so it points at the temporary file while the new
+        // file is built, and is restored (then reopened on the renamed file)
+        // afterwards.
+        const tmp_path = std.fmt.allocPrint(self.allocator, "{s}.tmp.rebuild", .{self.path.items}) catch
+            return Status.init(.SYSTEM_ERROR);
+        defer self.allocator.free(tmp_path);
+        _ = file_mod.removeFile(tmp_path);
+        const tmp_sf = file_mod.StdFile.create(self.allocator) catch return Status.init(.SYSTEM_ERROR);
+        var tmp_file = tmp_sf.asFile();
+        defer tmp_file.deinit(self.allocator);
+        // The temporary path is private to this rebuild, so it is not locked;
+        // the database file stays open (and locked) until after the rename.
+        const st_tmp_open = tmp_file.open(io, tmp_path, true, .{ .truncate = true, .no_lock = true });
+        if (!st_tmp_open.isOk()) return st_tmp_open;
+        var tmp_open = true;
+        var renamed = false;
+        defer {
+            if (tmp_open) _ = tmp_file.close(io);
+            if (!renamed) _ = file_mod.removeFile(tmp_path);
+        }
 
-        // Zero bucket array + reserved gap in fixed 64 KiB chunks (O(1) memory, never OOMs),
-        // then write FBP and TkrzwREC header before committing new in-memory geometry.
-        // Once the on-disk file is modified, any subsequent error marks self.healthy = false
-        // so close() never writes a clean-closure header onto a half-rebuilt file.
-        const new_rb = recordBaseOffset(new_nb, new_ow, new_ap);
-        var rebuild_ok = false;
-        defer if (!rebuild_ok) {
-            self.healthy = false;
+        // Everything below changes these; until the rename commits the new
+        // file, a failure restores them, leaving the handle as it was.
+        const orig_file = self.file;
+        const old_sf = self.static_flags;
+        const old_nb = self.num_buckets;
+        const old_nr = self.num_records.load(.acquire);
+        const old_eds = self.eff_data_size.load(.acquire);
+        const old_fs = self.file_size;
+        const old_cm = self.cyclic_magic;
+        var committed = false;
+        defer if (!committed) {
+            self.file = orig_file;
+            self.static_flags = old_sf;
+            self.crc_width = old_cw;
+            self.offset_width = old_ow;
+            self.align_pow = old_ap;
+            self.num_buckets = old_nb;
+            self.record_base = old_rb;
+            self.record_mutex.rehash(old_nb);
+            self.num_records.store(old_nr, .release);
+            self.eff_data_size.store(old_eds, .release);
+            self.file_size = old_fs;
+            self.cyclic_magic = old_cm;
         };
+        self.file = tmp_file;
+
+        // Bucket array + reserved gap (zeros), FBP and TkrzwREC header, in the
+        // new geometry.
+        const new_rb = recordBaseOffset(new_nb, new_ow, new_ap);
         const st_zero = zeroFileRange(self.file, io, BUCKET_BASE_OFFSET, new_rb);
         if (!st_zero.isOk()) return st_zero;
 
@@ -2229,7 +2272,7 @@ const HashDBMImpl = struct {
         const st_rhdr = self.file.write(io, new_rb - RECORD_HEADER_SECTION_SIZE, &rec_hdr);
         if (!st_rhdr.isOk()) return st_rhdr;
 
-        // Truncate to new_rb and commit new tuning parameters.
+        // Set the logical size to new_rb so records are appended after it.
         const st_trunc = self.file.truncate(io, new_rb);
         if (!st_trunc.isOk()) return st_trunc;
 
@@ -2289,19 +2332,44 @@ const HashDBMImpl = struct {
         );
         self.cyclic_magic = cm;
         if (!st_meta.isOk()) return st_meta;
+        // As C++: with sync_hard the rebuilt file reaches the device before it
+        // replaces the database file.
         if (sync_hard) {
             const st_sync = self.file.synchronize(io, true);
             if (!st_sync.isOk()) return st_sync;
         }
-        rebuild_ok = true;
-        // As C++ HashDBMImpl::RebuildImpl (tkrzw_dbm_hash.cc:1802-1811): a
-        // hard rebuild also synchronizes the parent directory. Upstream needs
-        // it for the rename of the rebuilt file; this port rewrites the file
-        // in place, so it is kept for parity (and for TreeDBM, which rebuilds
-        // through here as C++ tkrzw_dbm_tree.cc:907). The rebuild is
-        // complete, so a failure is reported without marking it unhealthy.
-        if (sync_hard) return file_mod.syncParentDirectory(io, self.path.items);
-        return Status.init(.SUCCESS);
+
+        // Commit. POSIX rename keeps the old file valid while it is still open,
+        // so the original stays usable if the rename fails.
+        const st_tmp_close = tmp_file.close(io);
+        tmp_open = false;
+        if (!st_tmp_close.isOk()) return st_tmp_close;
+        self.file = orig_file;
+        const st_ren = file_mod.renameFile(tmp_path, self.path.items);
+        if (!st_ren.isOk()) return st_ren;
+        renamed = true;
+        committed = true;
+        self.cancelIterators();
+
+        // Reopen the handle's own File on the renamed file. The open options are
+        // reused for locking, but truncate must not be applied again.
+        var status = self.file.close(io);
+        var reopen_options = self.open_options;
+        reopen_options.truncate = false;
+        const st_reopen = self.file.open(io, self.path.items, true, reopen_options);
+        if (!st_reopen.isOk()) {
+            self.open = false;
+            self.writable = false;
+            self.healthy = false;
+            return st_reopen;
+        }
+        self.file_size = self.file.getSizeSimple();
+        // As C++ (tkrzw_dbm_hash.cc:1802-1811): a hard rebuild also syncs the
+        // parent directory so the rename survives a crash. TreeDBM rebuilds
+        // through here, as C++ tkrzw_dbm_tree.cc:907. The rebuild has already
+        // been committed, so a failure here is reported but not undone.
+        if (sync_hard) status.mergeFrom(file_mod.syncParentDirectory(io, self.path.items));
+        return status;
     }
 
     fn checkZeroRegion(self: *HashDBMImpl, io: std.Io, start_off: i64, end_off: i64) Status {
@@ -6793,5 +6861,68 @@ test "HashDBM: hard rebuild synchronizes the parent directory, as C++ RebuildImp
     try std.testing.expect(db.get(io, "k2", &val).isOk());
     try std.testing.expectEqualStrings("v2", val.items);
     try std.testing.expectEqual(@as(i64, 2), db.countSimple());
+    try std.testing.expect(db.close(io).isOk());
+}
+
+test "HashDBM.rebuild writes a temporary file and renames it, leaving the original intact on failure (upstream RebuildImpl)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(dir_path);
+    const db_path = try std.fmt.allocPrint(alloc, "{s}/rebuild_tmp.tkh", .{dir_path});
+    defer alloc.free(db_path);
+    const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp.rebuild", .{db_path});
+    defer alloc.free(tmp_path);
+
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try HashDBM.init(sf.asFile(), 31, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, db_path, true, .{ .truncate = true }).isOk());
+    var i: usize = 0;
+    var kb: [16]u8 = undefined;
+    while (i < 50) : (i += 1) {
+        const k = try std.fmt.bufPrint(&kb, "key{d:0>3}", .{i});
+        try std.testing.expect(db.set(io, k, k, true, null).isOk());
+    }
+    try std.testing.expect(db.remove(io, "key007").isOk());
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    const size_before = db.impl.file.getSizeSimple();
+
+    // 1. A rebuild that cannot create its temporary file fails without touching
+    //    the database: put a directory where the temp file must go.
+    try std.Io.Dir.cwd().createDirPath(io, tmp_path);
+    try std.testing.expect(!db.rebuildAdvanced(io, .{ .num_buckets = 101 }, false, false).isOk());
+    try std.Io.Dir.cwd().deleteTree(io, tmp_path);
+    try std.testing.expect(db.isHealthy());
+    try std.testing.expectEqual(size_before, db.impl.file.getSizeSimple());
+    try std.testing.expectEqual(@as(i64, 31), db.impl.num_buckets);
+    var c: i64 = 0;
+    try std.testing.expect(db.count(&c).isOk());
+    try std.testing.expectEqual(@as(i64, 49), c);
+    var v: std.ArrayList(u8) = .empty;
+    defer v.deinit(alloc);
+    try std.testing.expect(db.get(io, "key042", &v).isOk());
+    try std.testing.expectEqualStrings("key042", v.items);
+
+    // 2. A successful rebuild replaces the file via rename: the temp file is
+    //    gone, the new geometry is in effect, and every record survives the
+    //    handle's reopen of the renamed file and a full close/reopen.
+    try std.testing.expect(db.rebuildAdvanced(io, .{ .num_buckets = 101 }, false, true).isOk());
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, tmp_path, .{}));
+    try std.testing.expect(db.impl.num_buckets != 31);
+    try std.testing.expect(db.isHealthy());
+    try std.testing.expect(db.count(&c).isOk());
+    try std.testing.expectEqual(@as(i64, 49), c);
+    try std.testing.expect(db.set(io, "after", "rebuild", true, null).isOk());
+    try std.testing.expect(db.close(io).isOk());
+    try std.testing.expect(db.open(io, db_path, false, .{}).isOk());
+    try std.testing.expect(db.count(&c).isOk());
+    try std.testing.expectEqual(@as(i64, 50), c);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "key007", &v).code);
+    try std.testing.expect(db.get(io, "after", &v).isOk());
+    try std.testing.expectEqualStrings("rebuild", v.items);
+    try std.testing.expect(db.validateRecords(io, -1, -1).isOk());
     try std.testing.expect(db.close(io).isOk());
 }
