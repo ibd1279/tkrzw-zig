@@ -94,8 +94,13 @@ zig build
 ## Testing
 
 ```bash
-zig build test
+zig build test --summary all --test-timeout 30s          # default suite (deterministic, ~6 s warm)
+zig build test-stress --summary all --test-timeout 60s   # multi-threaded stress suite (~30 s)
 ```
+
+`--test-timeout` is per test; the tests have no internal timeout, so without
+it a deadlock hangs the run. `zig build test` does not run the stress suite
+(`src/dbm_stress_test.zig`); CI runs both.
 
 ## API Overview
 

@@ -143,4 +143,19 @@ pub fn build(b: *std.Build) void {
     common_dbm_test_mod.addImport("tkrzw_zig", mod);
     const common_dbm_tests = b.addTest(.{ .root_module = common_dbm_test_mod });
     test_step.dependOn(&b.addRunArtifact(common_dbm_tests).step);
+
+    // Multi-threaded stress suite: four threads per DBM, ~30 s in Debug, so
+    // it is its own step and `zig build test` does not run it. Its test
+    // binary does not include the common suite's tests: only the root
+    // module's tests are run, and dbm_test_common is an imported module.
+    const stress_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/dbm_stress_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    stress_test_mod.addImport("tkrzw_zig", mod);
+    stress_test_mod.addImport("dbm_test_common", common_dbm_test_mod);
+    const stress_tests = b.addTest(.{ .root_module = stress_test_mod });
+    const stress_step = b.step("test-stress", "Run the multi-threaded stress tests");
+    stress_step.dependOn(&b.addRunArtifact(stress_tests).step);
 }
