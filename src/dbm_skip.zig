@@ -3656,6 +3656,13 @@ pub const SkipDBM = struct {
             }
         }
 
+        // As C++ SkipDBMImpl::ProcessMulti: state is checked under the lock.
+        if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
+        if (writable) {
+            if (!self.impl.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
+            if (!self.impl.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy");
+        }
+
         for (keys, procs) |key, proc| {
             var rec = SkipRecord.init(self.impl.file, self.impl.offset_width, self.impl.step_unit, self.impl.max_level, self.impl.allocator);
             defer rec.deinit();
@@ -3680,16 +3687,16 @@ pub const SkipDBM = struct {
                 continue;
             }
 
-            const body_status = rec.readBody(io);
-            if (!body_status.isOk()) {
-                return body_status;
+            if (rec.value_ptr == null) {
+                const body_status = rec.readBody(io);
+                if (!body_status.isOk()) {
+                    return body_status;
+                }
             }
 
-            const value_slice = rec.value_ptr orelse "";
-            const action = if (value_slice.len > 0)
-                proc.processFull(key, value_slice)
-            else
-                proc.processEmpty(key);
+            // C++ ProcessImpl calls ProcessFull whenever the record exists,
+            // including when its value is empty.
+            const action = proc.processFull(key, rec.value_ptr orelse "");
 
             if (writable) {
                 switch (action) {
@@ -7057,4 +7064,87 @@ test "SkipDBM: a record with an empty value survives synchronize" {
     try std.testing.expectEqualStrings("", v.items);
     try std.testing.expect(db.get(io, "a", &v).isOk());
     try std.testing.expectEqualStrings("1", v.items);
+}
+
+test "SkipDBM: processMulti passes an existing empty value to processFull" {
+    // C++ ProcessImpl calls ProcessFull whenever the search finds the record,
+    // whatever the length of its value.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p = try skipTestPath(alloc, &tmp, "multi_empty.tks");
+    defer alloc.free(p);
+    var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, p, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.set(io, "k", "", true, null).isOk());
+    try std.testing.expect(db.synchronize(io, false).isOk());
+
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.compareExchange(io, "k", .absent, .{ .set = "y" }, null, null).code);
+    var found = false;
+    try std.testing.expectEqual(Code.SUCCESS, db.compareExchange(io, "k", .{ .exact = "" }, .{ .set = "x" }, null, &found).code);
+    try std.testing.expect(found);
+    // Without a reducer both records of "k" are kept (as upstream); keep the last.
+    try std.testing.expect(db.synchronizeAdvanced(io, false, reduceToLast).isOk());
+    var v: std.ArrayList(u8) = .empty;
+    defer v.deinit(alloc);
+    try std.testing.expect(db.get(io, "k", &v).isOk());
+    try std.testing.expectEqualStrings("x", v.items);
+}
+
+test "SkipDBM: processMulti refuses writes to a read-only database" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p = try skipTestPath(alloc, &tmp, "multi_ro.tks");
+    defer alloc.free(p);
+    {
+        var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expect(db.open(io, p, true, .{ .truncate = true }).isOk());
+        try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+        try std.testing.expect(db.close(io).isOk());
+    }
+    var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, p, false, .{}).isOk());
+    var cur: i64 = 0;
+    try std.testing.expectEqual(Code.PRECONDITION_ERROR, db.increment(io, "c", 5, &cur, 0).code);
+    try std.testing.expectEqual(Code.PRECONDITION_ERROR, db.compareExchange(io, "d", .absent, .{ .set = "v" }, null, null).code);
+    // Reads through processMulti still work on a read-only database.
+    const Reader = struct {
+        full: usize = 0,
+        empty: usize = 0,
+        pub fn processFull(r: *@This(), _: []const u8, _: []const u8) RecordAction {
+            r.full += 1;
+            return .noop;
+        }
+        pub fn processEmpty(r: *@This(), _: []const u8) RecordAction {
+            r.empty += 1;
+            return .noop;
+        }
+    };
+    var reader: Reader = .{};
+    try std.testing.expect(db.processMulti(io, Reader, &[_][]const u8{ "a", "zz" }, &[_]*Reader{ &reader, &reader }, false).isOk());
+    try std.testing.expectEqual(@as(usize, 1), reader.full);
+    try std.testing.expectEqual(@as(usize, 1), reader.empty);
+    try std.testing.expect(db.close(io).isOk());
+}
+
+test "SkipDBM: processMulti on a closed database is a precondition error" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p = try skipTestPath(alloc, &tmp, "multi_closed.tks");
+    defer alloc.free(p);
+    var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, p, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.close(io).isOk());
+    var cur: i64 = 0;
+    try std.testing.expectEqual(Code.PRECONDITION_ERROR, db.increment(io, "c", 5, &cur, 0).code);
+    try std.testing.expectEqual(Code.PRECONDITION_ERROR, db.compareExchange(io, "d", .absent, .{ .set = "v" }, null, null).code);
 }
