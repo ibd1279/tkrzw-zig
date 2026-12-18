@@ -1958,36 +1958,24 @@ const TreeDBMImpl = struct {
             defer if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
             if (leaf.records.items.len > 0) {
                 found = true;
-                const rec = leaf.records.items[0];
-                const rec_key = rec.key;
-                const action = proc.processFull(rec.key, rec.value);
-                if (writable) {
-                    switch (action) {
-                        .noop => {},
-                        .remove => {
-                            leaf.page_size -= @intCast(rec.getSerializedSize());
-                            _ = self.num_records.fetchSub(1, .acq_rel);
-                            _ = self.eff_data_size.fetchSub(@intCast(rec.key.len + rec.value.len), .acq_rel);
-                            _ = leaf.records.orderedRemove(0);
-                            leaf.dirty = true;
-                            if (self.checkLeafNodeToMerge(leaf)) {
-                                // The removed record's key still leads to this leaf.
-                                const first_key = if (leaf.records.items.len > 0) leaf.records.items[0].key else rec_key;
-                                self.queueReorg(leaf.id, first_key);
-                            }
-                            rec.deinit(self.allocator);
-                        },
-                        .set => |new_val| {
-                            const old_sz: i32 = @intCast(rec.getSerializedSize());
-                            const old_val_len: i64 = @intCast(rec.value.len);
-                            rec.modifyValue(new_val, self.allocator) catch return Status.init(.SYSTEM_ERROR);
-                            leaf.page_size += @as(i32, @intCast(rec.getSerializedSize())) - old_sz;
-                            _ = self.eff_data_size.fetchAdd(@as(i64, @intCast(rec.value.len)) - old_val_len, .acq_rel);
-                            leaf.dirty = true;
-                            if (self.checkLeafNodeToDivide(leaf)) self.queueReorg(leaf.id, rec.key);
-                        },
-                    }
-                }
+                // As C++ ProcessFirst: copy the first key, then run the shared
+                // record processing (processLeaf, C++ ProcessImpl) so a write
+                // is logged to the UpdateLogger and queues a reorganisation
+                // the same way as any other write. The copy outlives a
+                // removal, which frees the record's own key.
+                var key_stack: [ITER_BUFFER_SIZE]u8 = undefined;
+                const first_key = leaf.records.items[0].key;
+                const key_heap: ?[]u8 = if (first_key.len > key_stack.len)
+                    (self.allocator.dupe(u8, first_key) catch return Status.init(.SYSTEM_ERROR))
+                else
+                    null;
+                defer if (key_heap) |h| self.allocator.free(h);
+                const key = key_heap orelse blk: {
+                    @memcpy(key_stack[0..first_key.len], first_key);
+                    break :blk key_stack[0..first_key.len];
+                };
+                const st = self.processLeaf(leaf, key, proc, writable);
+                if (!st.isOk()) return st;
             }
             if (found) return Status.init(.SUCCESS);
             node_id = leaf.next_id;
@@ -6382,4 +6370,37 @@ test "TreeDBM: SimpleCache.add leaves no entry behind when it runs out of memory
         try testing.expect(cache.get(5, true) == &x);
         try testing.expectEqual(@as(usize, 1), cache.lru.items.len);
     }
+}
+
+test "TreeDBM: writing processFirst and popFirst write to the UpdateLogger (C++ ProcessFirst)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "poplog.tkt");
+    var db = try openTestDB(path, .{});
+    defer db.deinit(io);
+    try testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try testing.expect(db.set(io, "b", "2", true, null).isOk());
+    var mock_ctx: TreeMockLoggerCtx = .{};
+    var mock_logger: UpdateLogger = .{
+        .ctx = @ptrCast(@alignCast(&mock_ctx)),
+        .vtable = &.{ .writeSet = treeMockWriteSet, .writeRemove = treeMockWriteRemove, .writeClear = treeMockWriteClear },
+    };
+    db.setUpdateLogger(&mock_logger);
+    const SetFirst = struct {
+        pub fn processFull(_: *@This(), _: []const u8, _: []const u8) RecordAction {
+            return .{ .set = "x" };
+        }
+        pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+    };
+    var set_first: SetFirst = .{};
+    try testing.expect(db.processFirst(io, &set_first, true).isOk());
+    try testing.expect(db.popFirst(io, null, null).isOk());
+    try testing.expectEqual(@as(i64, 1), db.countSimple());
+    try testing.expectEqualStrings("set(a,x);remove(a);", mock_ctx.calls());
+    db.setUpdateLogger(null);
+    try testing.expect(db.close(io).isOk());
 }
