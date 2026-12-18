@@ -371,7 +371,9 @@ int32_t tkrzw_append(TkrzwDBM *db,
  *   tkrzw_should_rebuild -> false
  * =========================================================================== */
 
-/** Number of records currently in the database. */
+/** Number of records currently in the database, or -1 if it cannot be
+ *  determined (database not opened, or a lock timeout configured with
+ *  tkrzw_set_lock_timeout_ns expired). Returns 0 for a NULL handle. */
 int64_t tkrzw_count(TkrzwDBM *db);
 
 /** Total file size in bytes (0 for in-memory backends). */

@@ -446,10 +446,11 @@ pub const PolyDBM = struct {
 
     /// Gets the number of records in the database.
     ///
-    /// \return The record count
+    /// Returns the record count, or -1 when the backend cannot report it (not
+    /// opened, or a lock timeout under setLockTimeoutNs), as C++ DBM::CountSimple.
     pub fn count(self: *Self, io: Io) i64 {
         var out: i64 = 0;
-        _ = switch (self.backend) {
+        const st = switch (self.backend) {
             BackendType.hash => |*db| db.count(&out),
             BackendType.tree => |*db| db.count(&out),
             BackendType.skip => |*db| db.count(&out),
@@ -457,6 +458,7 @@ pub const PolyDBM = struct {
             BackendType.baby => |*db| db.count(&out),
             BackendType.cache => |*db| db.count(io, &out),
         };
+        if (!st.isOk()) return -1;
         return out;
     }
 
@@ -1667,4 +1669,27 @@ fn hashHeaderNumRecords(io: Io, tmp: anytype, name: []const u8) !i64 {
     defer std.testing.allocator.free(data);
     try std.testing.expect(data.len >= 32);
     return std.mem.readInt(i64, data[24..32], .big);
+}
+
+test "PolyDBM.count returns -1 (CountSimple) when the backend cannot count, not 0" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(dir_path);
+    const db_path = try std.fmt.allocPrint(alloc, "{s}/count_busy.tkmc", .{dir_path});
+    defer alloc.free(db_path);
+
+    var db = try PolyDBM.open(db_path, .{ .writable = true, .file_options = .{ .truncate = true } }, io, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.set(io, "k1", "v1", true).isOk());
+    try std.testing.expectEqual(@as(i64, 1), db.count(io));
+
+    db.setLockTimeoutNs(0);
+    db.backend.cache.impl.mutex.lockUncancelable(io);
+    try std.testing.expectEqual(@as(i64, -1), db.count(io));
+    db.backend.cache.impl.mutex.unlock(io);
+    try std.testing.expectEqual(@as(i64, 1), db.count(io));
+    try std.testing.expect(db.close(io).isOk());
 }

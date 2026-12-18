@@ -1241,15 +1241,32 @@ const CacheDBMImpl = struct {
         return Status.init(.SUCCESS);
     }
 
+    /// Blocking count, as C++ CountSimple on an always-succeeding Count.
     fn count(self: *CacheDBMImpl, io: std.Io) i64 {
-        self.mutex.lockSharedUncancelable(io);
+        var total: i64 = 0;
+        _ = self.countWithPolicy(io, .blocking, &total);
+        return total;
+    }
+
+    /// As C++ CacheDBMImpl::Count: shared DB lock plus each slot's lock around
+    /// the slot's num_records read (CacheSlot::Count). The slot lock is needed
+    /// because writers update num_records under the slot lock with only the
+    /// shared DB lock held.
+    fn countWithPolicy(self: *CacheDBMImpl, io: std.Io, policy: thread_util.LockPolicy, out: *i64) Status {
+        thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
+            return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
 
         var total: i64 = 0;
         for (0..NUM_CACHE_SLOTS) |i| {
-            total += self.slots[i].count();
+            const slot = &self.slots[i];
+            slot.lockWithPolicy(io, policy) catch |err|
+                return thread_util.lockErrorToStatus(err);
+            total += slot.count();
+            slot.unlock(io);
         }
-        return total;
+        out.* = total;
+        return Status.init(.SUCCESS);
     }
 
     // Lock-free variant — caller must already hold self.mutex exclusively.
@@ -2170,18 +2187,10 @@ pub const CacheDBM = struct {
     }
 
     /// Fills `out` with the number of records.
+    /// As C++ CacheDBMImpl::Count: shared DB lock, then each slot's lock around
+    /// its num_records read (writers update it under the slot lock).
     pub fn count(self: *CacheDBM, io: std.Io, out: *i64) Status {
-        // Exclusive DB lock matches getEffectiveDataSize/getMemoryUsage and avoids
-        // racing with writers that hold self.impl.mutex shared while updating slot.num_records.
-        thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
-            return thread_util.lockErrorToStatus(err);
-        defer self.impl.mutex.unlock(io);
-        var total: i64 = 0;
-        for (0..NUM_CACHE_SLOTS) |i| {
-            total += self.impl.slots[i].count();
-        }
-        out.* = total;
-        return Status.init(.SUCCESS);
+        return self.impl.countWithPolicy(io, self.impl.lockPolicy(io), out);
     }
 
     /// Fills `out` with the file size. Returns PRECONDITION_ERROR if not open.
@@ -3620,4 +3629,33 @@ test "CacheDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB and slot loc
     db.setLockTimeoutNs(0);
     try std.testing.expect(db.get(io, "k1", &val).isOk());
     try std.testing.expectEqualStrings("v1", val.items);
+}
+
+test "CacheDBM.count: concurrent readers do not block it, slot lock is honored (upstream Count parity)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try CacheDBM.init(file_mod.NullFile, 1000, 1_000_000, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+    try std.testing.expect(db.set(io, "k2", "v2", true, null).isOk());
+    db.setLockTimeoutNs(0);
+
+    // A shared DB lock holder (any in-flight get/set) must not make count fail,
+    // as C++ CacheDBMImpl::Count takes the DB lock shared.
+    db.impl.mutex.lockSharedUncancelable(io);
+    var n: i64 = -1;
+    try std.testing.expectEqual(Code.SUCCESS, db.count(io, &n).code);
+    try std.testing.expectEqual(@as(i64, 2), n);
+    db.impl.mutex.unlockShared(io);
+
+    // A held slot lock (a writer mid-update of num_records) is waited for.
+    db.impl.slots[0].lock(io);
+    n = -1;
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, db.count(io, &n).code);
+    try std.testing.expectEqual(@as(i64, -1), n);
+    db.impl.slots[0].unlock(io);
+
+    n = -1;
+    try std.testing.expect(db.count(io, &n).isOk());
+    try std.testing.expectEqual(@as(i64, 2), n);
 }

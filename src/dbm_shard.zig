@@ -397,7 +397,11 @@ pub const ShardDBM = struct {
         }
         var total: i64 = 0;
         for (self.shards) |*shard| {
-            total += shard.count(io);
+            const n = shard.count(io);
+            // As C++ ShardDBM::Count: a shard that cannot report its count
+            // fails the whole count (CountSimple -> -1) rather than undercounting.
+            if (n < 0) return -1;
+            total += n;
         }
         return total;
     }
