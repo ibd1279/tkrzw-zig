@@ -97,6 +97,12 @@ pub const File = struct {
 // StdFile — concrete File implementation backed by a POSIX file descriptor
 // ---------------------------------------------------------------------------
 
+/// Test hook, null outside tests. Fired by StdFile.vtAppend after it has
+/// reserved [position, position + len) and before it writes the data, so a
+/// test can run a second append (or a read of the reserved region) at exactly
+/// that point instead of relying on thread interleaving.
+var append_reserved_hook: ?*const fn (self: *StdFile, position: i64, len: usize) void = null;
+
 pub const StdFile = struct {
     /// `null` means closed.
     file: ?std.Io.File = null,
@@ -277,6 +283,9 @@ pub const StdFile = struct {
         const len: i64 = @intCast(data.len);
         const position = self.logical_size.fetchAdd(len, .acq_rel);
         if (off) |p| p.* = position;
+        if (@import("builtin").is_test) {
+            if (append_reserved_hook) |hook| hook(self, position, data.len);
+        }
 
         self.file.?.writePositionalAll(io, data, @intCast(position)) catch
             return Status.initMsg(.SYSTEM_ERROR, "short append write");
@@ -806,57 +815,69 @@ test "StdFile read beyond EOF fails" {
     try std.testing.expectEqualStrings("hi", &two);
 }
 
-test "StdFile append reserves disjoint offsets across threads; reserved-but-unwritten bytes read as zeros" {
+test "StdFile append: a nested append between reserve and write gets a disjoint offset; the reserved region reads as zeros" {
+    // Deterministic form of the concurrent-append race: the hook runs a second
+    // append (and a read of the first append's region) after the first append
+    // has reserved its offset and before it has written, the exact point where
+    // two unsynchronised appenders used to collide.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path_len = try std.Io.Dir.realPathFile(tmp.dir, std.testing.io, ".", &path_buf);
-    const file_name = try std.fmt.allocPrint(std.testing.allocator, "{s}/append_mt.bin", .{path_buf[0..path_len]});
+    const file_name = try std.fmt.allocPrint(std.testing.allocator, "{s}/append_hook.bin", .{path_buf[0..path_len]});
     defer std.testing.allocator.free(file_name);
 
     const sf = try StdFile.create(std.testing.allocator);
     var f = sf.asFile();
     defer f.deinit(std.testing.allocator);
     try std.testing.expect(f.open(std.testing.io, file_name, true, .{}).isOk());
+    try std.testing.expect(f.append(std.testing.io, "head", null).isOk());
 
-    // As C++ PositionalParallelFileImpl::Append, each append owns a distinct
-    // region: N threads x M appends of 8 bytes cover [0, N*M*8) exactly once.
-    const N = 4;
-    const M = 200;
-    const Worker = struct {
-        fn run(file: File, tag: u8, offs: *[M]i64) void {
-            var rec: [8]u8 = @splat(tag);
-            for (offs) |*o| {
-                if (!file.append(std.testing.io, &rec, o).isOk()) o.* = -1;
-            }
+    const Hook = struct {
+        var fired: usize = 0;
+        var outer_position: i64 = -1;
+        var inner_off: i64 = -1;
+        var inner_code: StatusCode = .UNKNOWN_ERROR;
+        var reserved_code: StatusCode = .UNKNOWN_ERROR;
+        var reserved: [8]u8 = @splat(0xff);
+
+        fn run(self: *StdFile, position: i64, len: usize) void {
+            fired += 1;
+            if (fired != 1) return; // the nested append below fires it again
+            outer_position = position;
+            const file = self.asFile();
+            // Reserved but not yet written: below the logical size, so zeros
+            // rather than "excessive size".
+            reserved_code = file.read(std.testing.io, position, reserved[0..len]).code;
+            inner_code = file.append(std.testing.io, "BBBBBBBB", &inner_off).code;
         }
     };
-    var offs: [N][M]i64 = undefined;
-    var threads: [N]std.Thread = undefined;
-    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Worker.run, .{ f, @as(u8, @intCast('a' + i)), &offs[i] });
-    for (threads) |t| t.join();
+    append_reserved_hook = Hook.run;
+    defer append_reserved_hook = null;
 
-    try std.testing.expectEqual(@as(i64, N * M * 8), f.getSizeSimple());
-    var seen: [N * M]bool = @splat(false);
-    for (offs, 0..) |row, i| for (row) |o| {
-        try std.testing.expect(o >= 0 and @rem(o, 8) == 0);
-        const slot: usize = @intCast(@divExact(o, 8));
-        try std.testing.expect(!seen[slot]);
-        seen[slot] = true;
-        var got: [8]u8 = undefined;
-        try std.testing.expect(f.read(std.testing.io, o, &got).isOk());
-        try std.testing.expectEqualSlices(u8, &(@as([8]u8, @splat(@as(u8, @intCast('a' + i))))), &got);
-    };
+    var outer_off: i64 = -1;
+    try std.testing.expect(f.append(std.testing.io, "AAAAAAAA", &outer_off).isOk());
 
-    // A region inside the logical size but past the bytes on disk (an append
-    // reserved and not yet written) reads as zeros; past the logical size it is
-    // "excessive", as in upstream ReadImpl.
-    sf.logical_size.store(N * M * 8 + 16, .release);
-    var tail: [16]u8 = @splat(0xff);
-    try std.testing.expect(f.read(std.testing.io, N * M * 8, &tail).isOk());
-    try std.testing.expectEqualSlices(u8, &(@as([16]u8, @splat(0))), &tail);
+    try std.testing.expectEqual(@as(usize, 2), Hook.fired);
+    try std.testing.expectEqual(@as(i64, 4), Hook.outer_position);
+    try std.testing.expectEqual(StatusCode.SUCCESS, Hook.inner_code);
+    try std.testing.expectEqual(@as(i64, 4), outer_off);
+    try std.testing.expect(Hook.inner_off != outer_off);
+    try std.testing.expectEqual(@as(i64, 12), Hook.inner_off);
+    try std.testing.expectEqual(StatusCode.SUCCESS, Hook.reserved_code);
+    try std.testing.expectEqualSlices(u8, &(@as([8]u8, @splat(0))), &Hook.reserved);
+    try std.testing.expectEqual(@as(i64, 20), f.getSizeSimple());
+
+    var got: [8]u8 = undefined;
+    try std.testing.expect(f.read(std.testing.io, outer_off, &got).isOk());
+    try std.testing.expectEqualStrings("AAAAAAAA", &got);
+    try std.testing.expect(f.read(std.testing.io, Hook.inner_off, &got).isOk());
+    try std.testing.expectEqualStrings("BBBBBBBB", &got);
+    var all: [20]u8 = undefined;
+    try std.testing.expect(f.read(std.testing.io, 0, &all).isOk());
+    try std.testing.expectEqualStrings("headAAAAAAAABBBBBBBB", &all);
+    // Past the logical size a short read is "excessive", as in upstream ReadImpl.
     var past: [1]u8 = undefined;
-    try std.testing.expectEqual(StatusCode.INFEASIBLE_ERROR, f.read(std.testing.io, N * M * 8 + 16, &past).code);
-    sf.logical_size.store(N * M * 8, .release);
+    try std.testing.expectEqual(StatusCode.INFEASIBLE_ERROR, f.read(std.testing.io, 20, &past).code);
     try std.testing.expect(f.close(std.testing.io).isOk());
 }

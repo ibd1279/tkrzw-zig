@@ -465,3 +465,55 @@ test "concurrent DBM suite: PolyDBM .tkt (1 ms lock timeout)" {
 test "concurrent DBM suite: PolyDBM .tks (1 ms lock timeout)" {
     try runConcurrentPoly(conc_caps.poly[5], true);
 }
+
+// ---------------------------------------------------------------------------
+// StdFile concurrent appends. The deterministic, hook-driven form of this
+// race (a second append between reserve and write) is in src/file.zig; this
+// is the free-running thread version.
+// ---------------------------------------------------------------------------
+
+test "StdFile append reserves disjoint offsets across threads" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(dir_path);
+    const file_name = try std.fmt.allocPrint(alloc, "{s}/append_mt.bin", .{dir_path});
+    defer alloc.free(file_name);
+
+    const sf = try tkrzw.StdFile.create(alloc);
+    var f = sf.asFile();
+    defer f.deinit(alloc);
+    try testing.expect(f.open(io, file_name, true, .{}).isOk());
+
+    // As C++ PositionalParallelFileImpl::Append, each append owns a distinct
+    // region: N threads x M appends of 8 bytes cover [0, N*M*8) exactly once.
+    const N = 4;
+    const M = 200;
+    const Worker = struct {
+        fn run(file: tkrzw.File, tag: u8, offs: *[M]i64) void {
+            var rec: [8]u8 = @splat(tag);
+            for (offs) |*o| {
+                if (!file.append(testing.io, &rec, o).isOk()) o.* = -1;
+            }
+        }
+    };
+    var offs: [N][M]i64 = undefined;
+    var threads: [N]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Worker.run, .{ f, @as(u8, @intCast('a' + i)), &offs[i] });
+    for (threads) |t| t.join();
+
+    try testing.expectEqual(@as(i64, N * M * 8), f.getSizeSimple());
+    var seen: [N * M]bool = @splat(false);
+    for (offs, 0..) |row, i| for (row) |o| {
+        try testing.expect(o >= 0 and @rem(o, 8) == 0);
+        const slot: usize = @intCast(@divExact(o, 8));
+        try testing.expect(!seen[slot]);
+        seen[slot] = true;
+        var got: [8]u8 = undefined;
+        try testing.expect(f.read(io, o, &got).isOk());
+        try testing.expectEqualSlices(u8, &(@as([8]u8, @splat(@as(u8, @intCast('a' + i))))), &got);
+    };
+    try testing.expect(f.close(io).isOk());
+}
