@@ -2,13 +2,11 @@
 # Format: <ext> <scenario> <idx>  # <tag>: <op> upstream <result> / port <result>
 # The test fails if a step not listed here differs, or if a listed step now
 # matches upstream (delete the line). Tags (see README.md):
-#   TREE-10  first/last/jump* on an empty DB or past the end return
-#            NOT_FOUND_ERROR (upstream SUCCESS); being fixed on another branch.
 #   NEW-HASH-CURSOR-INVALIDATED  HashDBM cursor returns PRECONDITION_ERROR
 #            for every verb after rebuild()/clear() (upstream keeps working).
-#   NEW-SKIP-CURSOR-BROKEN-DATA  SkipDBM cursor get/step/next at the end, or
-#            unpositioned after a failed first, return BROKEN_DATA_ERROR
-#            (upstream NOT_FOUND_ERROR).
+#   NEW-SKIP-CURSOR-BROKEN-DATA  SkipDBM cursor next past the end returns
+#            BROKEN_DATA_ERROR (upstream NOT_FOUND_ERROR).
+# (TREE-10, empty-DB / past-end first/last/jump*, is fixed: all 50 entries removed.)
 
 tkh rebuild_reads 13  # NEW-HASH-CURSOR-INVALIDATED: cur_first upstream SUCCESS / port PRECONDITION_ERROR
 tkh rebuild_reads 14  # NEW-HASH-CURSOR-INVALIDATED: cur_step upstream SUCCESS hex:6b33 hex:7633 / port PRECONDITION_ERROR
@@ -21,83 +19,6 @@ tkh clear_then_use 4  # NEW-HASH-CURSOR-INVALIDATED: cur_get upstream NOT_FOUND_
 tkh clear_then_use 5  # NEW-HASH-CURSOR-INVALIDATED: cur_next upstream NOT_FOUND_ERROR / port PRECONDITION_ERROR
 tkh clear_then_use 8  # NEW-HASH-CURSOR-INVALIDATED: cur_first upstream SUCCESS / port PRECONDITION_ERROR
 tkh clear_then_use 9  # NEW-HASH-CURSOR-INVALIDATED: cur_get upstream SUCCESS hex:63 hex:33 / port PRECONDITION_ERROR
-tkt empty_cursor 0  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR
-tkt empty_cursor 5  # TREE-10: cur_last upstream SUCCESS / port NOT_FOUND_ERROR
-tkt empty_cursor 7  # TREE-10: cur_jump upstream SUCCESS / port NOT_FOUND_ERROR
-tkt empty_cursor_lower_upper 0  # TREE-10: cur_jump_lower upstream SUCCESS / port NOT_FOUND_ERROR
-tkt empty_cursor_lower_upper 2  # TREE-10: cur_jump_upper upstream SUCCESS / port NOT_FOUND_ERROR
-tkt empty_cursor_lower_upper 4  # TREE-10: cur_jump_lower upstream SUCCESS / port NOT_FOUND_ERROR
-tkt empty_cursor_lower_upper 6  # TREE-10: cur_jump_upper upstream SUCCESS / port NOT_FOUND_ERROR
-tkt jump_past_end 2  # TREE-10: cur_jump upstream SUCCESS / port NOT_FOUND_ERROR
-tkt jump_lower_upper 7  # TREE-10: cur_jump_lower upstream SUCCESS / port NOT_FOUND_ERROR
-tkt jump_lower_upper 13  # TREE-10: cur_jump_upper upstream SUCCESS / port NOT_FOUND_ERROR
-tkt rebuild_empty 2  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR
-tks empty_cursor 0  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR
-tks empty_cursor 1  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_get upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks empty_cursor 2  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
 tks empty_cursor 3  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_next upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks empty_cursor 5  # TREE-10: cur_last upstream SUCCESS / port NOT_FOUND_ERROR
-tks empty_cursor 7  # TREE-10: cur_jump upstream SUCCESS / port NOT_FOUND_ERROR
-tks empty_cursor_lower_upper 0  # TREE-10: cur_jump_lower upstream SUCCESS / port NOT_FOUND_ERROR
-tks empty_cursor_lower_upper 2  # TREE-10: cur_jump_upper upstream SUCCESS / port NOT_FOUND_ERROR
-tks empty_cursor_lower_upper 4  # TREE-10: cur_jump_lower upstream SUCCESS / port NOT_FOUND_ERROR
-tks empty_cursor_lower_upper 6  # TREE-10: cur_jump_upper upstream SUCCESS / port NOT_FOUND_ERROR
-tks empty_key 2  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR
-tks empty_key 3  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_get upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks binary_keys 5  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR
-tks binary_keys 6  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks binary_keys 7  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks binary_keys 8  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks binary_keys 9  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks jump_past_end 2  # TREE-10: cur_jump upstream SUCCESS / port NOT_FOUND_ERROR
-tks jump_past_end 6  # TREE-10: cur_jump upstream SUCCESS / port NOT_FOUND_ERROR
-tks jump_past_end 11  # TREE-10: cur_last upstream SUCCESS / port NOT_FOUND_ERROR
-tks jump_lower_upper 3  # TREE-10: cur_jump_lower upstream SUCCESS / port NOT_FOUND_ERROR
-tks jump_lower_upper 5  # TREE-10: cur_jump_lower upstream SUCCESS / port NOT_FOUND_ERROR
-tks jump_lower_upper 7  # TREE-10: cur_jump_lower upstream SUCCESS / port NOT_FOUND_ERROR
-tks jump_lower_upper 9  # TREE-10: cur_jump_upper upstream SUCCESS / port NOT_FOUND_ERROR
-tks jump_lower_upper 11  # TREE-10: cur_jump_upper upstream SUCCESS / port NOT_FOUND_ERROR
-tks jump_lower_upper 13  # TREE-10: cur_jump_upper upstream SUCCESS / port NOT_FOUND_ERROR
-tks jump_lower_upper 15  # TREE-10: cur_jump_lower upstream SUCCESS / port NOT_FOUND_ERROR
-tks jump_lower_upper 17  # TREE-10: cur_jump_upper upstream SUCCESS / port NOT_FOUND_ERROR
-tks jump_lower_upper 19  # TREE-10: cur_jump upstream SUCCESS / port NOT_FOUND_ERROR
-tks cursor_after_db_remove 3  # TREE-10: cur_jump upstream SUCCESS / port NOT_FOUND_ERROR
-tks cursor_after_db_remove_last 2  # TREE-10: cur_jump upstream SUCCESS / port NOT_FOUND_ERROR
-tks cursor_remove_after_db_remove 3  # TREE-10: cur_jump upstream SUCCESS / port NOT_FOUND_ERROR
-tks cursor_remove_loop 5  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR
-tks cursor_remove_loop 12  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_get upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_remove_then_moves 4  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR
-tks cursor_remove_then_moves 5  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_get upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_remove_then_moves 7  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_get upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
 tks cursor_remove_then_moves 8  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_next upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_remove_then_moves 9  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_get upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_step_full 3  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR
-tks cursor_step_full 4  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_step_full 5  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_step_full 6  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_step_full 7  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_step_full 8  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_get upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_reverse_walk 3  # TREE-10: cur_last upstream SUCCESS / port NOT_FOUND_ERROR
-tks cursor_set_values 2  # TREE-10: cur_jump upstream SUCCESS / port NOT_FOUND_ERROR
-tks cursor_ops_past_end 1  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR
 tks cursor_ops_past_end 2  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_next upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_ops_past_end 3  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_get upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_ops_past_end 6  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_sees_new_records 2  # TREE-10: cur_jump upstream SUCCESS / port NOT_FOUND_ERROR
-tks rebuild_empty 2  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR
-tks rebuild_empty 3  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_get upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks clear_then_use 2  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR
-tks clear_then_use 8  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR
-tks clear_then_use 9  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_get upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks iteration_after_removals 10  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR
-tks iteration_after_removals 11  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks iteration_after_removals 12  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks iteration_after_removals 13  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks iteration_after_removals 14  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks iteration_after_removals 15  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_step upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks iteration_after_removals 16  # TREE-10: cur_last upstream SUCCESS / port NOT_FOUND_ERROR
-tks iteration_after_removals 17  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_get upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_after_sync 28  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_get upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tkmb empty_cursor 0  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR
-tkmb empty_cursor 5  # TREE-10: cur_last upstream SUCCESS / port NOT_FOUND_ERROR
-tkmb rebuild_empty 2  # TREE-10: cur_first upstream SUCCESS / port NOT_FOUND_ERROR

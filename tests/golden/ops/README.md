@@ -66,21 +66,16 @@ see only this suite:
 
 ## Current divergence tags
 
-- **TREE-10**: On an empty database or past the end, `first`, `last`, `jump`,
-  `jump_lower` and `jump_upper` return `NOT_FOUND_ERROR`. Upstream returns
-  `SUCCESS`, and the following `Get` reports `NOT_FOUND_ERROR`. This affects
-  the TreeDBM, SkipDBM and BabyDBM cursors. A separate branch is fixing it,
-  but `ShardCursor` and the C API document the current behaviour, so they
-  must change with it.
+- **TREE-10** (fixed): empty-DB / past-end `first`/`last`/`jump*` now return
+  `SUCCESS` unpositioned on every backend, as upstream; its 50 allowlist
+  entries were removed when the fix landed (and 27 SkipDBM BROKEN_DATA entries
+  that shared the same root cause).
 - **NEW-HASH-CURSOR-INVALIDATED**: In HashDBM, `clear()` and `rebuild()` orphan
   every live cursor (`iter.dbm = null` in `clearImplWithPolicy`, and the same
   in rebuild). After that, every verb on the cursor, including `first`,
   returns `PRECONDITION_ERROR`. Upstream keeps the cursor usable: after a
   clear or rebuild, `First`/`Get` work on the new content.
-- **NEW-SKIP-CURSOR-BROKEN-DATA**: In SkipDBM, `first()` on an empty file (or
-  one whose records are not yet synchronized) sets `record_offset =
-  METADATA_SIZE` and then returns `NOT_FOUND_ERROR`. It should leave the
-  cursor unpositioned. The next `get`, `step` or `next` then reads a record at
-  EOF and returns `BROKEN_DATA_ERROR`; upstream returns `NOT_FOUND_ERROR`.
-  The same happens after a cursor removes the last record (`cursor_after_sync`
-  step 28).
+- **NEW-SKIP-CURSOR-BROKEN-DATA**: In SkipDBM, `next` on a cursor that is
+  unpositioned or at the end returns `BROKEN_DATA_ERROR`; upstream returns
+  `NOT_FOUND_ERROR` (`empty_cursor` 3, `cursor_remove_then_moves` 8,
+  `cursor_ops_past_end` 2).
