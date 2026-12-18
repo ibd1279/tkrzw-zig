@@ -1309,12 +1309,17 @@ const SkipDBMIteratorImpl = struct {
         self.record_index = 0;
         self.record_size = 0;
 
-        const file_size = self.dbm.?.file.getSizeSimple();
-        if (file_size > METADATA_SIZE) {
-            return Status.init(.SUCCESS);
-        } else {
-            return Status.init(.NOT_FOUND_ERROR);
-        }
+        // C++ SkipDBMIteratorImpl::First (tkrzw_dbm_skip.cc 1490-1499): always
+        // SUCCESS; on an empty database the position is the end of the file,
+        // so Get/Process return NOT_FOUND.
+        return Status.init(.SUCCESS);
+    }
+
+    /// Unposition the iterator, as C++ SkipDBMIteratorImpl::ClearPosition.
+    fn clearPosition(self: *SkipDBMIteratorImpl) void {
+        self.record_offset = -1;
+        self.record_index = -1;
+        self.record_size = 0;
     }
 
     fn last(self: *SkipDBMIteratorImpl, io: std.Io) Status {
@@ -1322,8 +1327,11 @@ const SkipDBMIteratorImpl = struct {
             return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         }
 
+        // C++ SkipDBMIteratorImpl::Last (tkrzw_dbm_skip.cc 1501-1521): an
+        // empty database is SUCCESS with no record at the position.
         if (self.dbm.?.num_records == 0) {
-            return Status.init(.NOT_FOUND_ERROR);
+            self.clearPosition();
+            return Status.init(.SUCCESS);
         }
 
         var rec = SkipRecord.init(self.dbm.?.file, self.dbm.?.offset_width, self.dbm.?.step_unit, self.dbm.?.max_level, self.allocator);
@@ -1357,8 +1365,10 @@ const SkipDBMIteratorImpl = struct {
             return Status.init(.SUCCESS);
         }
 
-        self.record_offset = -1;
-        self.record_index = -1;
+        // C++ SkipDBMIteratorImpl::Jump (tkrzw_dbm_skip.cc 1523-1541): past the
+        // end is SUCCESS, unpositioned.
+        self.clearPosition();
+        if (status.code == .NOT_FOUND_ERROR) return Status.init(.SUCCESS);
         return status;
     }
 
@@ -1370,22 +1380,42 @@ const SkipDBMIteratorImpl = struct {
         var rec = SkipRecord.init(self.dbm.?.file, self.dbm.?.offset_width, self.dbm.?.step_unit, self.dbm.?.max_level, self.allocator);
         defer rec.deinit();
 
-        const status = rec.search(io, METADATA_SIZE, self.dbm.?.cache, key, true);
-        if (!status.isOk()) {
+        // C++ SkipDBMIteratorImpl::JumpLower (tkrzw_dbm_skip.cc 1543-1587):
+        // no record at or after the key means the last record; no record
+        // before the key is SUCCESS, unpositioned.
+        var status = rec.search(io, METADATA_SIZE, self.dbm.?.cache, key, true);
+        if (status.code == .NOT_FOUND_ERROR) {
+            if (self.dbm.?.num_records < 1) {
+                self.clearPosition();
+                return Status.init(.SUCCESS);
+            }
+            status = rec.searchByIndex(io, METADATA_SIZE, self.dbm.?.cache, self.dbm.?.num_records - 1);
+            if (!status.isOk()) return status;
+        } else if (!status.isOk()) {
+            self.clearPosition();
             return status;
         }
 
-        // Always set iterator position to the found record first.
-        // previous() uses self.record_index to step back one position.
         self.record_offset = rec.offset;
         self.record_index = rec.index;
         self.record_size = 0;
-
-        if (inclusive and std.mem.eql(u8, rec.key_ptr, key)) {
-            return Status.init(.SUCCESS);
+        while (true) {
+            const ord = std.mem.order(u8, rec.key_ptr, key);
+            if (ord == .lt or (inclusive and ord == .eq)) return Status.init(.SUCCESS);
+            if (self.record_index == 0) {
+                self.clearPosition();
+                return Status.init(.SUCCESS);
+            }
+            const prev_index = self.record_index - 1;
+            status = rec.searchByIndex(io, METADATA_SIZE, self.dbm.?.cache, prev_index);
+            if (!status.isOk()) {
+                self.clearPosition();
+                return status;
+            }
+            self.record_offset = rec.offset;
+            self.record_index = prev_index;
+            self.record_size = 0;
         }
-
-        return self.previous(io);
     }
 
     fn jumpUpper(self: *SkipDBMIteratorImpl, io: std.Io, key: []const u8, inclusive: bool) Status {
@@ -1396,19 +1426,26 @@ const SkipDBMIteratorImpl = struct {
         var rec = SkipRecord.init(self.dbm.?.file, self.dbm.?.offset_width, self.dbm.?.step_unit, self.dbm.?.max_level, self.allocator);
         defer rec.deinit();
 
+        // C++ SkipDBMIteratorImpl::JumpUpper (tkrzw_dbm_skip.cc 1589-1628): no
+        // record after the key is SUCCESS, unpositioned.
         const status = rec.search(io, METADATA_SIZE, self.dbm.?.cache, key, true);
         if (!status.isOk()) {
+            self.clearPosition();
+            if (status.code == .NOT_FOUND_ERROR) return Status.init(.SUCCESS);
             return status;
         }
 
-        // Always set iterator position to the found record first.
-        // next() uses self.record_offset / self.record_index to advance.
         self.record_offset = rec.offset;
         self.record_index = rec.index;
         self.record_size = 0;
 
         if (!inclusive and std.mem.eql(u8, rec.key_ptr, key)) {
-            return self.next(io);
+            const next_st = self.next(io);
+            if (next_st.code == .NOT_FOUND_ERROR) {
+                self.clearPosition();
+                return Status.init(.SUCCESS);
+            }
+            return next_st;
         }
 
         return Status.init(.SUCCESS);
@@ -1467,7 +1504,11 @@ const SkipDBMIteratorImpl = struct {
     }
 
     fn get(self: *SkipDBMIteratorImpl, io: std.Io, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
-        if (self.record_offset < 0 or self.record_index < 0) {
+        // As C++ SkipDBMIteratorImpl::Process: an offset at or past the end
+        // of the file (First on an empty database) is NOT_FOUND.
+        if (self.record_offset < 0 or self.record_index < 0 or
+            self.record_offset >= self.dbm.?.file.getSizeSimple())
+        {
             return Status.init(.NOT_FOUND_ERROR);
         }
 
@@ -7809,5 +7850,63 @@ test "SkipDBM: hard rebuild synchronizes the parent directory, as C++ Rebuild" {
     try std.testing.expect(db.get(io, "b", &v).isOk());
     try std.testing.expectEqualStrings("2", v.items);
     try std.testing.expectEqual(@as(i64, 2), db.countSimple());
+    try std.testing.expect(db.close(io).isOk());
+}
+
+// Upstream tkrzw_dbm_test_common.h CommonDBMTest::IteratorBoundTest (1434-1442)
+// and tkrzw_dbm_skip.cc SkipDBMIteratorImpl::First/Last/Jump/JumpLower/JumpUpper
+// (1490-1628): on an empty database or past either end the move returns
+// SUCCESS and leaves no record at the cursor; Get then returns NOT_FOUND.
+test "SkipDBM: cursor first/last/jump* succeed unpositioned on an empty database and past the ends (C++ IteratorBoundTest)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p = try skipTestPath(alloc, &tmp, "itbound.tks");
+    defer alloc.free(p);
+    var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, p, true, .{ .truncate = true }).isOk());
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    const NF = Code.NOT_FOUND_ERROR;
+    const OK = Code.SUCCESS;
+    try std.testing.expectEqual(OK, cur.first(io).code);
+    try std.testing.expectEqual(NF, cur.get(io, null, null).code);
+    try std.testing.expectEqual(OK, cur.last(io).code);
+    try std.testing.expectEqual(NF, cur.get(io, null, null).code);
+    try std.testing.expectEqual(OK, cur.jump(io, "").code);
+    try std.testing.expectEqual(NF, cur.get(io, null, null).code);
+    try std.testing.expectEqual(OK, cur.jumpLower(io, "", true).code);
+    try std.testing.expectEqual(OK, cur.jumpLower(io, "", false).code);
+    try std.testing.expectEqual(OK, cur.jumpUpper(io, "", true).code);
+    try std.testing.expectEqual(OK, cur.jumpUpper(io, "", false).code);
+    try std.testing.expectEqual(NF, cur.get(io, null, null).code);
+    var kb: [4]u8 = undefined;
+    for (1..9) |i| {
+        const k = try std.fmt.bufPrint(&kb, "{d}", .{i});
+        try std.testing.expect(db.set(io, k, k, false, null).isOk());
+    }
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(alloc);
+    try std.testing.expectEqual(OK, cur.jump(io, "9").code);
+    try std.testing.expectEqual(NF, cur.get(io, null, null).code);
+    try std.testing.expectEqual(OK, cur.jumpUpper(io, "8", false).code);
+    try std.testing.expectEqual(NF, cur.get(io, null, null).code);
+    try std.testing.expectEqual(OK, cur.jumpLower(io, "1", false).code);
+    try std.testing.expectEqual(NF, cur.get(io, null, null).code);
+    try std.testing.expectEqual(OK, cur.jumpLower(io, "0", true).code);
+    try std.testing.expectEqual(NF, cur.get(io, null, null).code);
+    // No record at or after the key: JumpLower lands on the last record.
+    try std.testing.expectEqual(OK, cur.jumpLower(io, "9", true).code);
+    try std.testing.expect(cur.get(io, &key, null).isOk());
+    try std.testing.expectEqualStrings("8", key.items);
+    try std.testing.expectEqual(OK, cur.jumpLower(io, "5", false).code);
+    try std.testing.expect(cur.get(io, &key, null).isOk());
+    try std.testing.expectEqualStrings("4", key.items);
+    try std.testing.expectEqual(OK, cur.jumpUpper(io, "8", true).code);
+    try std.testing.expect(cur.get(io, &key, null).isOk());
+    try std.testing.expectEqualStrings("8", key.items);
     try std.testing.expect(db.close(io).isOk());
 }
