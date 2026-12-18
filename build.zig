@@ -75,6 +75,17 @@ pub fn build(b: *std.Build) void {
     const golden_tests = b.addTest(.{ .root_module = golden_test_mod });
     test_step.dependOn(&b.addRunArtifact(golden_tests).step);
 
+    // Behavioural golden: replay tests/golden/ops/spec.txt against the port and
+    // compare with the upstream-recorded expected.txt (see record_ops.py).
+    const golden_ops_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/golden_ops_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    golden_ops_test_mod.addImport("tkrzw_zig", mod);
+    const golden_ops_tests = b.addTest(.{ .root_module = golden_ops_test_mod });
+    test_step.dependOn(&b.addRunArtifact(golden_ops_tests).step);
+
     // Exact KNN vector search test harness (oracle + 6-backend matrix).
     const knn_test_mod = b.createModule(.{
         .root_source_file = b.path("src/knn_test.zig"),
