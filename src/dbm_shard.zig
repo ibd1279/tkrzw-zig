@@ -2564,6 +2564,25 @@ test "ShardDBM: setLockTimeoutNs propagates across shards and shares deadline bu
     const got = try db.get(alloc, io, "alpha");
     defer alloc.free(got);
     try std.testing.expectEqualStrings("v1", got);
+
+    // Shared deadline budget: hold every shard's lock and time synchronize
+    // with timeout T. One deadline computed up front expires once (~T total,
+    // later shards see an already-passed deadline). A fresh per-shard budget
+    // would take ~num_shards * T. The 2.5 * T bound sits between the two with
+    // margin for scheduler noise on either side.
+    const budget_ns: i64 = 50_000_000;
+    db.setLockTimeoutNs(budget_ns);
+    for (db.shards) |*shard| shard.backend.hash.impl.mutex.lockUncancelable(io);
+    const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    const sync_st = db.synchronize(io, false);
+    const elapsed: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds - t0);
+    for (db.shards) |*shard| shard.backend.hash.impl.mutex.unlock(io);
+    try std.testing.expectEqual(Code.INFEASIBLE_ERROR, sync_st.code);
+    try std.testing.expect(db.shards.len >= 4);
+    try std.testing.expect(elapsed >= budget_ns);
+    try std.testing.expect(elapsed < @divTrunc(budget_ns * 5, 2));
+    for (db.shards) |*shard| try std.testing.expectEqual(budget_ns, shard.getLockTimeoutNs());
+
     try std.testing.expect(db.close(io).isOk());
 }
 
