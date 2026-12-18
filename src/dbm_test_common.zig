@@ -200,11 +200,9 @@ fn runCoreSuite(comptime Backend: type, comptime caps: Capabilities) !void {
             // Upstream SkipDBM::Remove(key, nullptr) inserts a tombstone without
             // looking the key up, so a miss still reports SUCCESS.
             try testing.expect(removeKey(&db, io, "k1").isOk());
-            // TODO(TEST-2): upstream SkipDBM::Remove(key, &old_value) falls back to
-            // DBM::Remove and returns NOT_FOUND_ERROR on a miss, but
-            // SkipDBM.remove(io, key, &old) here ignores the lookup result and
-            // returns SUCCESS. Re-enable once the library matches upstream:
-            //   try testing.expectEqual(Code.NOT_FOUND_ERROR, db.remove(io, "k1", &buf).code);
+            // Upstream SkipDBM::Remove(key, &old_value) falls back to DBM::Remove,
+            // which reports NOT_FOUND_ERROR on a miss.
+            try testing.expectEqual(Code.NOT_FOUND_ERROR, db.remove(io, "k1", &buf).code);
         } else {
             try testing.expectEqual(Code.NOT_FOUND_ERROR, removeKey(&db, io, "k1").code);
         }
@@ -559,11 +557,16 @@ test "common DBM suite: ShardDBM (HashDBM and TreeDBM, 4 shards)" {
 // ---------------------------------------------------------------------------
 
 const conc_threads = 4;
-/// Operations per thread. SkipDBM rebuilds its file on every synchronize
-/// (needed between read-modify-writes), so it gets a smaller budget to stay
-/// well under the per-test timeout in Debug builds.
+/// Operations per thread. File-backed backends do real I/O on every write and
+/// SkipDBM rebuilds its file on every synchronize (needed between
+/// read-modify-writes), so they get smaller budgets: the suite runs in
+/// parallel with the rest of `zig build test`, and each test must stay well
+/// under the 30 s per-test timeout in Debug builds (HashDBM at 160 ops took
+/// 25-28 s under load).
 fn concIters(comptime caps: Capabilities) usize {
-    return if (caps.sync_before_read) 48 else 160;
+    if (caps.sync_before_read) return 48;
+    if (caps.file_backed) return 64;
+    return 160;
 }
 const conc_overlap_keys = 8;
 const conc_max_retries = 100_000;
@@ -867,97 +870,7 @@ fn runConcurrentOn(comptime Backend: type, comptime caps: Capabilities, db: *Bac
     try testing.expectEqual(@as(usize, @intCast(expected)), seen);
 }
 
-/// TODO(TEST-1, HASH-APPEND-RACE): HashDBM writers on different buckets hold
-/// the DB lock shared and append records through `StdFile.append`, which
-/// reads and advances `logical_size` without synchronization (src/file.zig
-/// vtAppend). Two threads can therefore write records at the same offset, and
-/// a later `get` of a key this thread just set returns SYSTEM_ERROR. Confirmed
-/// by serializing `append` in a wrapper File (all invariants then hold).
-/// Until StdFile.append reserves its offset atomically (upstream
-/// PositionalParallelFile uses an atomic fetch_add on the file size):
-///   - the concrete HashDBM run uses `AppendSerializedFile` so HashDBM's own
-///     lock ordering is still exercised;
-///   - the PolyDBM `.tkh` run (which owns a raw StdFile) is skipped.
-/// Set this to false to run both against a raw StdFile again.
-const hash_append_race_open = true;
-
-/// File wrapper that serializes `append`; everything else is forwarded.
-/// Only used for the HASH-APPEND-RACE workaround above.
-const AppendSerializedFile = struct {
-    inner: tkrzw.file.File,
-    mutex: std.atomic.Mutex = .unlocked,
-
-    fn make(alloc: std.mem.Allocator, inner: tkrzw.file.File) !tkrzw.file.File {
-        const self = try alloc.create(AppendSerializedFile);
-        self.* = .{ .inner = inner };
-        return .{ .ctx = self, .vtable = &vtable };
-    }
-    fn cast(ctx: *anyopaque) *AppendSerializedFile {
-        return @ptrCast(@alignCast(ctx));
-    }
-    fn open(ctx: *anyopaque, io: std.Io, p: []const u8, w: bool, o: tkrzw.file.OpenOptions) Status {
-        return cast(ctx).inner.open(io, p, w, o);
-    }
-    fn close(ctx: *anyopaque, io: std.Io) Status {
-        return cast(ctx).inner.close(io);
-    }
-    fn read(ctx: *anyopaque, io: std.Io, off: i64, b: []u8) Status {
-        return cast(ctx).inner.read(io, off, b);
-    }
-    fn write(ctx: *anyopaque, io: std.Io, off: i64, b: []const u8) Status {
-        return cast(ctx).inner.write(io, off, b);
-    }
-    fn append(ctx: *anyopaque, io: std.Io, b: []const u8, off: ?*i64) Status {
-        const self = cast(ctx);
-        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
-        defer self.mutex.unlock();
-        return self.inner.append(io, b, off);
-    }
-    fn truncate(ctx: *anyopaque, io: std.Io, size: i64) Status {
-        return cast(ctx).inner.truncate(io, size);
-    }
-    fn synchronize(ctx: *anyopaque, io: std.Io, hard: bool) Status {
-        return cast(ctx).inner.synchronize(io, hard);
-    }
-    fn getSize(ctx: *anyopaque, out: *i64) Status {
-        return cast(ctx).inner.getSize(out);
-    }
-    fn makeFile(ctx: *anyopaque, a: std.mem.Allocator) std.mem.Allocator.Error!*tkrzw.file.File {
-        return cast(ctx).inner.makeFile(a);
-    }
-    fn deinit(ctx: *anyopaque, a: std.mem.Allocator) void {
-        const self = cast(ctx);
-        self.inner.deinit(a);
-        a.destroy(self);
-    }
-    const vtable = tkrzw.file.File.VTable{
-        .open = open,
-        .close = close,
-        .read = read,
-        .write = write,
-        .append = append,
-        .truncate = truncate,
-        .synchronize = synchronize,
-        .getSize = getSize,
-        .makeFile = makeFile,
-        .deinit = deinit,
-    };
-};
-
 fn openConcBackend(comptime Backend: type, comptime caps: Capabilities, io: std.Io, alloc: std.mem.Allocator, dir_path: []const u8) !Backend {
-    if (Backend == tkrzw.HashDBM and hash_append_race_open) {
-        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buf, "{s}/conc{s}", .{ dir_path, caps.ext });
-        const sf = try tkrzw.StdFile.create(alloc);
-        const f = AppendSerializedFile.make(alloc, sf.asFile()) catch |e| {
-            sf.asFile().deinit(alloc);
-            return e;
-        };
-        var db = try tkrzw.HashDBM.init(f, 31, alloc);
-        errdefer db.deinit(io);
-        try testing.expect(db.open(io, path, true, .{ .truncate = true }).isOk());
-        return db;
-    }
     return openBackend(Backend, caps, io, alloc, dir_path, "conc");
 }
 
@@ -976,8 +889,6 @@ fn runConcurrentSuite(comptime Backend: type, comptime caps: Capabilities, timeo
 }
 
 fn runConcurrentPoly(comptime caps: Capabilities, timeout_mode: bool) !void {
-    // See hash_append_race_open: PolyDBM owns a raw StdFile for .tkh.
-    if (comptime hash_append_race_open and std.mem.eql(u8, caps.ext, ".tkh")) return;
     const io = testing.io;
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -1051,9 +962,24 @@ test "concurrent DBM suite: PolyDBM in-memory (blocking)" {
 test "concurrent DBM suite: PolyDBM in-memory (1 ms lock timeout)" {
     inline for (conc_caps.poly[0..3]) |caps| try runConcurrentPoly(caps, true);
 }
-test "concurrent DBM suite: PolyDBM file-backed (blocking)" {
-    inline for (conc_caps.poly[3..]) |caps| try runConcurrentPoly(caps, false);
+// One test per file-backed extension: each runs a full multi-threaded workload
+// with real file I/O, so bundling them would push one test past the 30 s
+// per-test timeout under load.
+test "concurrent DBM suite: PolyDBM .tkh (blocking)" {
+    try runConcurrentPoly(conc_caps.poly[3], false);
 }
-test "concurrent DBM suite: PolyDBM file-backed (1 ms lock timeout)" {
-    inline for (conc_caps.poly[3..]) |caps| try runConcurrentPoly(caps, true);
+test "concurrent DBM suite: PolyDBM .tkt (blocking)" {
+    try runConcurrentPoly(conc_caps.poly[4], false);
+}
+test "concurrent DBM suite: PolyDBM .tks (blocking)" {
+    try runConcurrentPoly(conc_caps.poly[5], false);
+}
+test "concurrent DBM suite: PolyDBM .tkh (1 ms lock timeout)" {
+    try runConcurrentPoly(conc_caps.poly[3], true);
+}
+test "concurrent DBM suite: PolyDBM .tkt (1 ms lock timeout)" {
+    try runConcurrentPoly(conc_caps.poly[4], true);
+}
+test "concurrent DBM suite: PolyDBM .tks (1 ms lock timeout)" {
+    try runConcurrentPoly(conc_caps.poly[5], true);
 }
