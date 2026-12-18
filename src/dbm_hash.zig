@@ -2645,17 +2645,23 @@ const HashDBMImpl = struct {
         const bucket_index: i64 = @intCast(hash_util.primaryHash(first_key, @intCast(self.num_buckets)));
 
         // Wrap the user proc to observe whether the record was removed,
-        // mirroring the official ProcWrapper.
+        // mirroring the official ProcWrapper: only ProcessFull is forwarded,
+        // and a record that vanished since the batch was read (ProcessFull
+        // never called) yields NOT_FOUND_ERROR.
         const Wrapper = struct {
             inner: @TypeOf(proc),
             removed: bool = false,
+            full_called: bool = false,
             fn processFull(w: *@This(), key: []const u8, value: []const u8) RecordAction {
+                w.full_called = true;
                 const action = w.inner.processFull(key, value);
                 if (action == .remove) w.removed = true;
                 return action;
             }
             fn processEmpty(w: *@This(), key: []const u8) RecordAction {
-                return w.inner.processEmpty(key);
+                _ = w;
+                _ = key;
+                return .noop;
             }
         };
         var wrapper = Wrapper{ .inner = proc };
@@ -2676,6 +2682,7 @@ const HashDBMImpl = struct {
             self.record_mutex.unlockOneShared(bucket_index);
         }
         if (!pst.isOk()) return pst;
+        if (!wrapper.full_called) return Status.init(.NOT_FOUND_ERROR);
 
         if (wrapper.removed) {
             // The current record was removed; drop its key from the batch
@@ -6686,5 +6693,51 @@ test "HashDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB and bucket lo
     try std.testing.expect(db.isHealthy());
     try std.testing.expect(db.get(io, "k1", &val).isOk());
     try std.testing.expectEqualStrings("v1", val.items);
+    try std.testing.expect(db.close(io).isOk());
+}
+
+test "HashDBM.Cursor.process on a record removed since the cursor read it returns NOT_FOUND" {
+    // As C++ HashDBMIteratorImpl::Process: ProcWrapper only forwards ProcessFull,
+    // and a missing record yields NOT_FOUND_ERROR without calling the user's ProcessEmpty.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(dir_path);
+    const db_path = try std.fmt.allocPrint(alloc, "{s}/cursor_removed.tkh", .{dir_path});
+    defer alloc.free(db_path);
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try HashDBM.init(sf.asFile(), 31, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, db_path, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try std.testing.expect(cur.first(io).isOk());
+    var kb: std.ArrayList(u8) = .empty;
+    defer kb.deinit(alloc);
+    try std.testing.expect(cur.get(io, &kb, null).isOk());
+    try std.testing.expect(db.remove(io, "a").isOk());
+
+    const P = struct {
+        full: usize = 0,
+        empty: usize = 0,
+        pub fn processFull(p: *@This(), _: []const u8, _: []const u8) RecordAction {
+            p.full += 1;
+            return .noop;
+        }
+        pub fn processEmpty(p: *@This(), _: []const u8) RecordAction {
+            p.empty += 1;
+            return .{ .set = "resurrected" };
+        }
+    };
+    var p = P{};
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.process(io, &p, true).code);
+    try std.testing.expectEqual(@as(usize, 0), p.full);
+    try std.testing.expectEqual(@as(usize, 0), p.empty);
+    // A writable processEmpty must not have re-created the record.
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "a", null).code);
     try std.testing.expect(db.close(io).isOk());
 }
