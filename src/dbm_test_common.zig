@@ -16,16 +16,15 @@ const Capabilities = struct {
     file_backed: bool,
     /// SkipDBM buffers writes until synchronize() before reads/cursors see them.
     sync_before_read: bool = false,
-    /// SkipDBM does not support compareExchangeMulti (returns NOT_IMPLEMENTED_ERROR).
-    has_compare_exchange_multi: bool = true,
+    /// SkipDBM.remove(key) without old_value is a blind tombstone insert
+    /// (upstream SkipDBM::Remove), so removing a missing key returns SUCCESS.
+    blind_remove: bool = false,
     /// Some backends expose countSimple(io) vs countSimple().
     count_takes_io: bool = false,
     /// CacheDBM.setUpdateLogger/getUpdateLogger take `io`.
     logger_takes_io: bool = false,
     /// TinyDBM/BabyDBM/CacheDBM popFirst returns `!Status` instead of `Status`.
     pop_returns_err: bool = false,
-    /// SkipDBM supports set/remove/compareExchange/increment via synchronized storage.
-    supports_live_atomic_ops: bool = true,
     /// Filename extension for file-backed DBMs.
     ext: []const u8 = "",
 };
@@ -115,8 +114,22 @@ fn openBackend(
 
 fn maybeSync(comptime caps: Capabilities, db: anytype, io: std.Io) !void {
     if (caps.sync_before_read) {
-        try testing.expect(db.synchronize(io, false).isOk());
+        if (@TypeOf(db.*) == tkrzw.SkipDBM) {
+            // Plain synchronize keeps duplicated keys (upstream semantics), so
+            // overwrite/append/increment results would read the older value.
+            // reduceToLast gives the overwrite semantics the suite asserts.
+            try testing.expect(db.synchronizeAdvanced(io, false, tkrzw.dbm_skip.reduceToLast).isOk());
+        } else {
+            try testing.expect(db.synchronize(io, false).isOk());
+        }
     }
+}
+
+/// SkipDBM.remove takes an extra `old_value` out-param; adapt it to the
+/// common `remove(io, key)` shape used by every other backend.
+fn removeKey(db: anytype, io: std.Io, key: []const u8) Status {
+    if (@TypeOf(db.*) == tkrzw.SkipDBM) return db.remove(io, key, null);
+    return db.remove(io, key);
 }
 
 fn countOf(comptime caps: Capabilities, db: anytype, io: std.Io) i64 {
@@ -167,35 +180,56 @@ fn runCoreSuite(comptime Backend: type, comptime caps: Capabilities) !void {
     try testing.expect(db.get(io, "bin\x00key", &buf).isOk());
     try testing.expectEqualStrings("bin\x00val\xff", buf.items);
 
-    if (caps.supports_live_atomic_ops) {
+    // Read-modify-write operations on SkipDBM observe only synchronized
+    // records (as upstream SkipDBM::Process), so each mutation is followed by
+    // maybeSync before anything that reads it back.
+    {
         // overwrite = false rejects duplicate, captures old value, preserves existing.
         try testing.expectEqual(Code.DUPLICATION_ERROR, db.set(io, "k1", "v2", false, &buf).code);
         try testing.expectEqualStrings("v1", buf.items);
         try testing.expect(db.set(io, "k1", "v2", true, &buf).isOk());
         try testing.expectEqualStrings("v1", buf.items);
+        try maybeSync(caps, &db, io);
         try testing.expect(db.get(io, "k1", &buf).isOk());
         try testing.expectEqualStrings("v2", buf.items);
 
         // remove hit & miss.
-        try testing.expect(db.remove(io, "k1").isOk());
-        try testing.expectEqual(Code.NOT_FOUND_ERROR, db.remove(io, "k1").code);
+        try testing.expect(removeKey(&db, io, "k1").isOk());
+        try maybeSync(caps, &db, io);
+        if (caps.blind_remove) {
+            // Upstream SkipDBM::Remove(key, nullptr) inserts a tombstone without
+            // looking the key up, so a miss still reports SUCCESS.
+            try testing.expect(removeKey(&db, io, "k1").isOk());
+            // TODO(TEST-2): upstream SkipDBM::Remove(key, &old_value) falls back to
+            // DBM::Remove and returns NOT_FOUND_ERROR on a miss, but
+            // SkipDBM.remove(io, key, &old) here ignores the lookup result and
+            // returns SUCCESS. Re-enable once the library matches upstream:
+            //   try testing.expectEqual(Code.NOT_FOUND_ERROR, db.remove(io, "k1", &buf).code);
+        } else {
+            try testing.expectEqual(Code.NOT_FOUND_ERROR, removeKey(&db, io, "k1").code);
+        }
+        try maybeSync(caps, &db, io);
         try testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "k1", &buf).code);
     }
 
     // 2. Append (missing + existing, empty and non-empty delimiter).
-    if (caps.supports_live_atomic_ops) {
+    {
         try testing.expect(db.append(io, "app", "one", ",").isOk());
+        try maybeSync(caps, &db, io);
         try testing.expect(db.append(io, "app", "two", ",").isOk());
+        try maybeSync(caps, &db, io);
         try testing.expect(db.append(io, "app", "three", "").isOk());
+        try maybeSync(caps, &db, io);
         try testing.expect(db.get(io, "app", &buf).isOk());
         try testing.expectEqualStrings("one,twothree", buf.items);
     }
 
     // 3. CompareExchange (absent -> set, mismatch -> INFEASIBLE + actual_out, exact -> remove).
-    if (caps.supports_live_atomic_ops) {
+    {
         var found = true;
         try buf.appendSlice(alloc, "stale");
         try testing.expect(db.compareExchange(io, "cas", .absent, .{ .set = "init" }, &buf, &found).isOk());
+        try maybeSync(caps, &db, io);
         try testing.expect(!found);
         try testing.expectEqualStrings("", buf.items);
 
@@ -209,11 +243,12 @@ fn runCoreSuite(comptime Backend: type, comptime caps: Capabilities) !void {
         try testing.expect(db.compareExchange(io, "cas", .{ .exact = "init" }, .remove, &buf, &found).isOk());
         try testing.expect(found);
         try testing.expectEqualStrings("init", buf.items);
+        try maybeSync(caps, &db, io);
         try testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "cas", &buf).code);
     }
 
     // 4. CompareExchangeMulti (atomic commit & atomic rollback).
-    if (caps.has_compare_exchange_multi) {
+    {
         const exp_ok = [_]tkrzw.CompareExpectedEntry{
             .{ .key = "mx1", .value = .absent },
             .{ .key = "mx2", .value = .absent },
@@ -223,6 +258,7 @@ fn runCoreSuite(comptime Backend: type, comptime caps: Capabilities) !void {
             .{ .key = "mx2", .value = .{ .set = "b" } },
         };
         try testing.expect(db.compareExchangeMulti(io, &exp_ok, &des_ok).isOk());
+        try maybeSync(caps, &db, io);
 
         const exp_fail = [_]tkrzw.CompareExpectedEntry{
             .{ .key = "mx1", .value = .{ .exact = "a" } },
@@ -233,22 +269,28 @@ fn runCoreSuite(comptime Backend: type, comptime caps: Capabilities) !void {
             .{ .key = "mx2", .value = .{ .set = "mutated" } },
         };
         try testing.expectEqual(Code.INFEASIBLE_ERROR, db.compareExchangeMulti(io, &exp_fail, &des_fail).code);
+        try maybeSync(caps, &db, io);
         try testing.expect(db.get(io, "mx1", &buf).isOk());
         try testing.expectEqualStrings("a", buf.items);
+        try testing.expect(db.get(io, "mx2", &buf).isOk());
+        try testing.expectEqualStrings("b", buf.items);
     }
 
     // 5. Increment (fresh, existing, negative delta, INT64MIN read-only probe).
-    if (caps.supports_live_atomic_ops) {
+    {
         var cur: i64 = 0;
         try testing.expect(db.increment(io, "cnt", 5, &cur, 100).isOk());
         try testing.expectEqual(@as(i64, 105), cur);
+        try maybeSync(caps, &db, io);
         try testing.expect(db.increment(io, "cnt", -10, &cur, 0).isOk());
+        try maybeSync(caps, &db, io);
         try testing.expectEqual(@as(i64, 95), cur);
         try testing.expect(db.increment(io, "cnt", tkrzw.lib_common.INT64MIN, &cur, 0).isOk());
         try testing.expectEqual(@as(i64, 95), cur);
         // Probe on missing key does not create it.
         try testing.expect(db.increment(io, "cnt_missing", tkrzw.lib_common.INT64MIN, &cur, 42).isOk());
         try testing.expectEqual(@as(i64, 42), cur);
+        try maybeSync(caps, &db, io);
         try testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "cnt_missing", &buf).code);
     }
 
@@ -259,18 +301,20 @@ fn runCoreSuite(comptime Backend: type, comptime caps: Capabilities) !void {
     try testing.expect(spy.sets >= 4);
     try testing.expect(spy.clears >= 1);
 
-    if (caps.supports_live_atomic_ops) {
+    {
         const empty_pop = if (caps.pop_returns_err) try db.popFirst(io, &kbuf, &buf) else db.popFirst(io, &kbuf, &buf);
         try testing.expectEqual(Code.NOT_FOUND_ERROR, empty_pop.code);
         try testing.expect(db.pushLast(io, "first-msg", 1.0, &kbuf).isOk());
         try testing.expectEqual(@as(usize, 8), kbuf.items.len);
         try testing.expect(db.pushLast(io, "second-msg", 2.0, null).isOk());
+        try maybeSync(caps, &db, io);
         const pop_st = if (caps.pop_returns_err) try db.popFirst(io, &kbuf, &buf) else db.popFirst(io, &kbuf, &buf);
         try testing.expect(pop_st.isOk());
         if (caps.ordered) {
             try testing.expectEqualStrings("first-msg", buf.items);
         }
         try testing.expect(db.clear(io).isOk());
+        try maybeSync(caps, &db, io);
     }
 
     // Populate sorted keys for cursor + processEach + rebuild checks.
@@ -403,8 +447,7 @@ test "common DBM suite: SkipDBM" {
         .ordered = true,
         .file_backed = true,
         .sync_before_read = true,
-        .has_compare_exchange_multi = false,
-        .supports_live_atomic_ops = false,
+        .blind_remove = true,
         .ext = ".tks",
     });
 }
