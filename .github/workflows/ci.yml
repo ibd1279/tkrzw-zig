@@ -19,8 +19,11 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
+      # mlugg/setup-zig v2 (latest, v2.2.1) still declares node20; GitHub runs
+      # it on Node 24. Actions cannot use node26 until the runner supports it
+      # (actions/runner#4871).
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
