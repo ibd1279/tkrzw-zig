@@ -70,11 +70,9 @@ see only this suite:
   `SUCCESS` unpositioned on every backend, as upstream; its 50 allowlist
   entries were removed when the fix landed (and 27 SkipDBM BROKEN_DATA entries
   that shared the same root cause).
-- **NEW-HASH-CURSOR-INVALIDATED**: In HashDBM, `clear()` and `rebuild()` orphan
-  every live cursor (`iter.dbm = null` in `clearImplWithPolicy`, and the same
-  in rebuild). After that, every verb on the cursor, including `first`,
-  returns `PRECONDITION_ERROR`. Upstream keeps the cursor usable: after a
-  clear or rebuild, `First`/`Get` work on the new content.
+- **NEW-HASH-CURSOR-INVALIDATED** (fixed): HashDBM `clear()`, `rebuild()` and
+  `close()` now unposition live cursors and keep them registered, as upstream
+  `HashDBMImpl::CancelIterators`, so `First`/`Get` work on the new content.
 - **NEW-SKIP-CURSOR-BROKEN-DATA** (fixed): SkipDBM `next` on an unpositioned
   cursor or at the end now returns `NOT_FOUND_ERROR` before reading, as
   upstream `SkipDBMIteratorImpl::Next`.

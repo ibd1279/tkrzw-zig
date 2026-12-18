@@ -703,6 +703,16 @@ const HashDBMImpl = struct {
         return self;
     }
 
+    /// As C++ HashDBMImpl::CancelIterators: unposition every live cursor but keep
+    /// it registered, so it stays usable (first/jump) after clear, rebuild or a
+    /// close followed by a reopen. Only deinit, which frees the DBM, orphans them.
+    fn cancelIterators(self: *HashDBMImpl) void {
+        for (self.iterators.items) |iter| {
+            iter.bucket_index = -1;
+            iter.clearKeys();
+        }
+    }
+
     fn deinit(self: *HashDBMImpl, io: std.Io) void {
         if (self.open) {
             _ = self.closeImplWithPolicy(io, .blocking);
@@ -1159,11 +1169,7 @@ const HashDBMImpl = struct {
 
         status.mergeFrom(self.file.close(io));
 
-        // Orphan iterators.
-        for (self.iterators.items) |iter| {
-            iter.dbm = null;
-        }
-        self.iterators.clearRetainingCapacity();
+        self.cancelIterators();
 
         self.open = false;
         self.writable = false;
@@ -1924,9 +1930,7 @@ const HashDBMImpl = struct {
             _ = ul.writeClear();
         }
 
-        // Orphan iterators.
-        for (self.iterators.items) |iter| iter.dbm = null;
-        self.iterators.clearRetainingCapacity();
+        self.cancelIterators();
 
         // Zero bucket array in fixed 64 KiB chunks.
         const st = zeroFileRange(self.file, io, BUCKET_BASE_OFFSET, BUCKET_BASE_OFFSET + self.num_buckets * @as(i64, self.offset_width));
@@ -2199,9 +2203,7 @@ const HashDBMImpl = struct {
             offset += whole_size;
         }
 
-        // Orphan iterators.
-        for (self.iterators.items) |iter| iter.dbm = null;
-        self.iterators.clearRetainingCapacity();
+        self.cancelIterators();
 
         // Zero bucket array + reserved gap in fixed 64 KiB chunks (O(1) memory, never OOMs),
         // then write FBP and TkrzwREC header before committing new in-memory geometry.
@@ -4738,7 +4740,7 @@ test "HashDBM.Cursor: jump to key" {
     try std.testing.expect(db.close(std.testing.io).isOk());
 }
 
-test "HashDBM.Cursor: orphan on close" {
+test "HashDBM.Cursor: close cancels, reopen reuses (upstream CancelIterators)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -4750,12 +4752,23 @@ test "HashDBM.Cursor: orphan on close" {
     var db = try HashDBM.init(std_file.asFile(), 1024, std.testing.allocator);
     defer db.deinit(std.testing.io);
     try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
+    try std.testing.expect(db.set(std.testing.io, "k", "v", true, null).isOk());
 
     var iter = try db.makeCursor(std.testing.io);
     defer iter.deinit(std.testing.io);
+    try std.testing.expect(iter.first(std.testing.io).isOk());
     try std.testing.expect(db.close(std.testing.io).isOk());
-    // After close, iterator is orphaned — operations return PRECONDITION_ERROR.
+    // Closed: cursor verbs report PRECONDITION_ERROR (upstream checks open_).
     try std.testing.expect(iter.first(std.testing.io).code == .PRECONDITION_ERROR);
+    // As C++ HashDBMImpl::CancelIterators, close only unpositions the cursor;
+    // after a reopen the same cursor works again.
+    try std.testing.expect(db.open(std.testing.io, full_path, true, .{}).isOk());
+    try std.testing.expect(iter.first(std.testing.io).isOk());
+    var k: std.ArrayList(u8) = .empty;
+    defer k.deinit(std.testing.allocator);
+    try std.testing.expect(iter.get(std.testing.io, &k, null).isOk());
+    try std.testing.expectEqualStrings("k", k.items);
+    try std.testing.expect(db.close(std.testing.io).isOk());
 }
 
 test "HashDBM.compareExchange: success and mismatch" {

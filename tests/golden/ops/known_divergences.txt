@@ -1,19 +1,6 @@
 # Steps of spec.txt where the port currently differs from upstream tkrzw.
 # Format: <ext> <scenario> <idx>  # <tag>: <op> upstream <result> / port <result>
 # The test fails if a step not listed here differs, or if a listed step now
-# matches upstream (delete the line). Tags (see README.md):
-#   NEW-HASH-CURSOR-INVALIDATED  HashDBM cursor returns PRECONDITION_ERROR
-#            for every verb after rebuild()/clear() (upstream keeps working).
-# (TREE-10, empty-DB / past-end first/last/jump*, is fixed: all 50 entries removed.)
+# matches upstream (delete the line). Tags (see README.md).
+# Currently empty: every recorded step matches upstream tkrzw 1.0.34.
 
-tkh rebuild_reads 13  # NEW-HASH-CURSOR-INVALIDATED: cur_first upstream SUCCESS / port PRECONDITION_ERROR
-tkh rebuild_reads 14  # NEW-HASH-CURSOR-INVALIDATED: cur_step upstream SUCCESS hex:6b33 hex:7633 / port PRECONDITION_ERROR
-tkh rebuild_reads 15  # NEW-HASH-CURSOR-INVALIDATED: cur_step upstream SUCCESS hex:6b31 hex:76312d75706461746564 / port PRECONDITION_ERROR
-tkh rebuild_reads 16  # NEW-HASH-CURSOR-INVALIDATED: cur_step upstream SUCCESS hex:6b35 hex:7635 / port PRECONDITION_ERROR
-tkh rebuild_reads 17  # NEW-HASH-CURSOR-INVALIDATED: cur_step upstream NOT_FOUND_ERROR / port PRECONDITION_ERROR
-tkh rebuild_empty 2  # NEW-HASH-CURSOR-INVALIDATED: cur_first upstream SUCCESS / port PRECONDITION_ERROR
-tkh rebuild_empty 3  # NEW-HASH-CURSOR-INVALIDATED: cur_get upstream NOT_FOUND_ERROR / port PRECONDITION_ERROR
-tkh clear_then_use 4  # NEW-HASH-CURSOR-INVALIDATED: cur_get upstream NOT_FOUND_ERROR / port PRECONDITION_ERROR
-tkh clear_then_use 5  # NEW-HASH-CURSOR-INVALIDATED: cur_next upstream NOT_FOUND_ERROR / port PRECONDITION_ERROR
-tkh clear_then_use 8  # NEW-HASH-CURSOR-INVALIDATED: cur_first upstream SUCCESS / port PRECONDITION_ERROR
-tkh clear_then_use 9  # NEW-HASH-CURSOR-INVALIDATED: cur_get upstream SUCCESS hex:63 hex:33 / port PRECONDITION_ERROR
