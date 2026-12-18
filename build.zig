@@ -84,7 +84,14 @@ pub fn build(b: *std.Build) void {
     });
     golden_ops_test_mod.addImport("tkrzw_zig", mod);
     const golden_ops_tests = b.addTest(.{ .root_module = golden_ops_test_mod });
-    test_step.dependOn(&b.addRunArtifact(golden_ops_tests).step);
+    const golden_ops_run = b.addRunArtifact(golden_ops_tests);
+    // The test reads these at run time; declare them so editing the recorded
+    // expectations or the allowlist re-runs the test instead of reusing a
+    // cached pass.
+    golden_ops_run.addFileInput(b.path("tests/golden/ops/spec.txt"));
+    golden_ops_run.addFileInput(b.path("tests/golden/ops/expected.txt"));
+    golden_ops_run.addFileInput(b.path("tests/golden/ops/known_divergences.txt"));
+    test_step.dependOn(&golden_ops_run.step);
 
     // Exact KNN vector search test harness (oracle + 6-backend matrix).
     const knn_test_mod = b.createModule(.{
