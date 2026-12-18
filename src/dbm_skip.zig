@@ -3062,7 +3062,13 @@ pub const SkipDBM = struct {
         thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
-        if (old_value != null) _ = getImpl(self.impl, io, key, old_value);
+        // As C++ SkipDBM::Remove: without old_value, insert a tombstone blindly;
+        // with old_value, fall back to DBM::Remove, which looks the record up and
+        // returns NOT_FOUND_ERROR (writing nothing) when it is absent.
+        if (old_value != null) {
+            const get_st = getImpl(self.impl, io, key, old_value);
+            if (!get_st.isOk()) return get_st;
+        }
         return removeImpl(self.impl, io, key);
     }
 
