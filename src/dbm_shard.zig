@@ -331,7 +331,6 @@ pub const ShardDBM = struct {
     /// \param allocator Allocator for the result value
     /// \return The value (caller must free) or error
     pub fn get(self: *Self, allocator: std.mem.Allocator, io: std.Io, key: []const u8) PolyError![]const u8 {
-
         if (!self.is_open) {
             return PolyError.PreconditionError;
         }
@@ -346,7 +345,6 @@ pub const ShardDBM = struct {
     /// \param overwrite If true, overwrite existing records. If false, return DUPLICATION_ERROR.
     /// \return Status indicating success or failure
     pub fn set(self: *Self, io: std.Io, key: []const u8, value: []const u8, overwrite: bool) Status {
-
         if (!self.is_open) {
             return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
         }
@@ -359,7 +357,6 @@ pub const ShardDBM = struct {
     /// \param key The key to remove
     /// \return Status indicating success or failure
     pub fn remove(self: *Self, io: std.Io, key: []const u8) Status {
-
         if (!self.is_open) {
             return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
         }
@@ -374,7 +371,6 @@ pub const ShardDBM = struct {
     /// \param delim Delimiter to insert between existing and new value
     /// \return Status indicating success or failure
     pub fn append(self: *Self, io: std.Io, key: []const u8, value: []const u8, delim: []const u8) Status {
-
         if (!self.is_open) {
             return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
         }
@@ -389,7 +385,6 @@ pub const ShardDBM = struct {
     /// \param writable Whether to allow writes
     /// \return Status indicating success or failure
     pub fn process(self: *Self, io: std.Io, comptime P: type, key: []const u8, proc: *P, writable: bool) Status {
-
         if (!self.is_open) {
             return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
         }
@@ -547,7 +542,6 @@ pub const ShardDBM = struct {
     /// \param writable Whether to allow writes
     /// \return Status indicating success or failure
     pub fn processEach(self: *Self, io: std.Io, comptime P: type, proc: *P, writable: bool) !Status {
-
         if (!self.is_open) {
             return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
         }
@@ -710,7 +704,6 @@ pub const ShardDBM = struct {
     /// \param io Io handle for file operations
     /// \return Status indicating success or failure
     pub fn copyFileData(self: *Self, io: Io, dest_path: []const u8, sync_hard: bool) Status {
-
         if (!self.is_open) {
             return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
         }
@@ -879,7 +872,7 @@ pub const ShardDBM = struct {
     pub fn makeCursor(self: *Self, allocator: std.mem.Allocator, io: std.Io) !ShardCursor {
         return self.iterator(allocator, io);
     }
-    
+
     pub fn iterator(self: *Self, allocator: std.mem.Allocator, io: std.Io) !ShardCursor {
         return ShardCursor.init(self, allocator, io);
     }
@@ -906,10 +899,8 @@ pub const ShardDBM = struct {
     /// iteration always starts from the global minimum. Use an ordered backend
     /// (e.g. BabyDBM/TreeDBM via PolyDBM) if you need ordered iterateFrom.
     pub fn iterateFrom(self: *Self, alloc: std.mem.Allocator, io: std.Io, _: []const u8) !ShardIterator {
-
         return self.iterate(alloc, io);
     }
-
 };
 
 // ---------------------------------------------------------------------------
@@ -952,7 +943,7 @@ pub const ShardCursor = struct {
     const Self = @This();
 
     slots: []ShardSlot,
-    heap: []usize,  // heap of slot indices
+    heap: []usize, // heap of slot indices
     comp: KeyComparator,
     asc: bool,
     allocator: std.mem.Allocator,
@@ -1165,7 +1156,6 @@ pub const ShardCursor = struct {
 
     /// Sets the current record's value.
     pub fn set(self: *Self, io: std.Io, value: []const u8, old_key: ?*[]u8, old_value: ?*[]u8) Status {
-
         if (self.heap.len == 0) {
             return Status.init(.NOT_FOUND_ERROR);
         }
@@ -1200,7 +1190,6 @@ pub const ShardCursor = struct {
 
     /// Removes the current record.
     pub fn remove(self: *Self, io: std.Io, old_key: ?*[]u8, old_value: ?*[]u8) Status {
-
         if (self.heap.len == 0) {
             return Status.init(.NOT_FOUND_ERROR);
         }
@@ -1258,8 +1247,6 @@ pub const ShardCursor = struct {
 
     /// Processes the current record with a custom processor.
     pub fn process(comptime P: type, self: *Self, io: std.Io, proc: *P, writable: bool) Status {
-
-
         if (self.heap.len == 0) {
             return Status.init(.NOT_FOUND_ERROR);
         }
@@ -1380,8 +1367,6 @@ pub const ShardCursor = struct {
     }
 };
 
-
-
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -1456,7 +1441,6 @@ pub const ShardIterator = struct {
 
         // Advance cursor
         if (!try dbm_mod.iteratorStep(self.cursor.next(io))) self.done = true;
-
 
         return Entry{
             .key = self.key_buf.items,
@@ -1755,7 +1739,6 @@ test "ShardDBM count sums all shards" {
     try testing.expect(cs.isOk());
 }
 
-
 test "ShardDBM clear clears all shards" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
@@ -1836,7 +1819,6 @@ test "ShardDBM clear clears all shards" {
 //     try testing.expect(cs.isOk());
 // }
 
-
 test "ShardDBM compareExchangeMulti basic functionality" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
@@ -1914,7 +1896,6 @@ test "ShardDBM compareExchangeMulti fails on condition mismatch" {
     const cs = db.close(std.testing.io);
     try testing.expect(cs.isOk());
 }
-
 
 test "ShardDBM processEach iterates all records" {
     const io = std.testing.io;
@@ -2032,7 +2013,6 @@ test "ShardDBM isWritable returns correct mode" {
     }
 }
 
-
 test "ShardDBM isHealthy is false when any one shard is not healthy" {
     // Upstream ShardDBM::IsHealthy is true only while open and every shard
     // is healthy (tkrzw_dbm_shard.cc:574-584); a closed HashDBM is not.
@@ -2063,7 +2043,6 @@ test "ShardDBM isHealthy is false when any one shard is not healthy" {
     }
     try std.testing.expect(db.close(io).isOk());
 }
-
 
 test "ShardDBM getFileSize sums all shard sizes" {
     const io = std.testing.io;
@@ -2173,7 +2152,6 @@ test "ShardDBM shouldBeRebuilt returns false for new database" {
 // Tests for synchronize and rebuild
 // ---------------------------------------------------------------------------
 
-
 test "ShardDBM synchronize calls all shards" {
     // A HashDBM header holds the record count as of the last open,
     // synchronize or close. Upstream C++ with these keys and 16 buckets:
@@ -2240,11 +2218,9 @@ test "ShardDBM rebuild compacts every shard" {
 // Tests for copyFileData
 // ---------------------------------------------------------------------------
 
-
 // ---------------------------------------------------------------------------
 // Tests for ShardCursor
 // ---------------------------------------------------------------------------
-
 
 test "ShardCursor merges the shards in key order" {
     const io = std.testing.io;
@@ -2435,8 +2411,6 @@ test "ShardDBM getNumberOfShards detects existing shards" {
 
 // getNumberOfShards on a path with no shard files (0 here, no error):
 // Upstream differs; see #21.
-
-
 
 test "ShardDBM.iterate() visits all records" {
     const alloc = std.testing.allocator;

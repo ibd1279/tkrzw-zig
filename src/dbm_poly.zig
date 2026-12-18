@@ -352,7 +352,6 @@ pub const PolyDBM = struct {
     /// \param key The key to remove
     /// \return Status indicating success or failure
     pub fn remove(self: *Self, io: Io, key: []const u8) Status {
-
         return switch (self.backend) {
             BackendType.hash => |*db| db.remove(io, key),
             BackendType.tree => |*db| db.remove(io, key),
@@ -433,7 +432,6 @@ pub const PolyDBM = struct {
     /// \param keys Array of keys to remove
     /// \return Status indicating success or failure
     pub fn removeMulti(self: *Self, io: Io, keys: []const []const u8) Status {
-
         return switch (self.backend) {
             BackendType.hash => |*db| db.removeMulti(io, keys),
             BackendType.tree => |*db| db.removeMulti(io, keys),
@@ -483,7 +481,6 @@ pub const PolyDBM = struct {
     /// \param io Io instance for async operations
     /// \return Status indicating success or failure
     pub fn synchronize(self: *Self, io: Io, hard: bool) Status {
-
         return switch (self.backend) {
             BackendType.hash => |*db| db.synchronize(io, hard),
             BackendType.tree => |*db| db.synchronize(io, hard),
@@ -710,7 +707,6 @@ pub const PolyDBM = struct {
 
     /// Exports all records into another DBM-like destination.
     pub fn export_(self: *Self, io: Io, dest: anytype) Status {
-
         return switch (self.backend) {
             BackendType.hash => |*db| db.export_(io, dest),
             BackendType.tree => |*db| db.export_(io, dest),
@@ -978,7 +974,6 @@ pub const PolyDBM = struct {
     /// \param io Io instance for file operations
     /// \return Status indicating success or failure
     pub fn copyFileData(self: *Self, io: Io, dest_path: []const u8, sync_hard: bool) Status {
-
         return switch (self.backend) {
             BackendType.hash => |*db| db.copyFileData(io, dest_path, sync_hard),
             BackendType.tree => |*db| db.copyFileData(io, dest_path, sync_hard),
@@ -1005,7 +1000,7 @@ pub const PolyDBM = struct {
         const backend = backendFromExtension(old_path) catch {
             return Status.init(.SYSTEM_ERROR);
         };
-        
+
         return switch (backend) {
             BackendType.hash => dbm_hash_mod.HashDBM.restoreDatabase(io, old_path, new_path),
             BackendType.tree => dbm_tree_mod.TreeDBM.restoreDatabase(io, old_path, new_path),
@@ -1028,7 +1023,7 @@ pub const PolyDBM = struct {
         const backend = backendFromExtension(old_path) catch {
             return Status.init(.SYSTEM_ERROR);
         };
-        
+
         return switch (backend) {
             BackendType.hash => dbm_hash_mod.HashDBM.renameDatabase(io, old_path, new_path),
             BackendType.tree => dbm_tree_mod.TreeDBM.renameDatabase(io, old_path, new_path),
@@ -1154,7 +1149,6 @@ pub const PolyCursor = struct {
 
     /// Moves to the first record >= key.
     pub fn jump(self: *Self, io: Io, key: []const u8) Status {
-
         return switch (self.backend) {
             BackendType.hash => |*iter| iter.jump(io, key),
             BackendType.tree => |*iter| iter.jump(io, key),
@@ -1167,7 +1161,6 @@ pub const PolyCursor = struct {
 
     /// Moves to the last record <= key (ordered DBMs only).
     pub fn jumpLower(self: *Self, io: Io, key: []const u8, inclusive: bool) Status {
-
         return switch (self.backend) {
             BackendType.hash => |*iter| iter.jumpLower(io, key, inclusive),
             BackendType.tree => |*iter| iter.jumpLower(io, key, inclusive),
@@ -1180,7 +1173,6 @@ pub const PolyCursor = struct {
 
     /// Moves to the first record >= key (ordered DBMs only).
     pub fn jumpUpper(self: *Self, io: Io, key: []const u8, inclusive: bool) Status {
-
         return switch (self.backend) {
             BackendType.hash => |*iter| iter.jumpUpper(io, key, inclusive),
             BackendType.tree => |*iter| iter.jumpUpper(io, key, inclusive),

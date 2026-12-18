@@ -105,7 +105,7 @@ fn writeOutSlice(s: []const u8, out_ptr: *[*c]u8, out_len: *usize) bool {
 /// Convert a tkrzw `Status` into the i32 status code returned across the
 /// C ABI.
 fn statusCode(s: Status) i32 {
-    return @intFromEnum(s.code);
+    return @backingInt(s.code);
 }
 
 /// Return `g_io` if `tkrzw_init` has been called (ref count > 0), otherwise
@@ -127,21 +127,21 @@ fn requireIo() ?std.Io {
 /// which is not re-exported from the `tkrzw_zig` module root.
 fn polyErrorToCode(err: anyerror) i32 {
     return switch (err) {
-        error.OutOfMemory => @intFromEnum(Code.SYSTEM_ERROR),
-        error.UnknownError => @intFromEnum(Code.UNKNOWN_ERROR),
-        error.SystemError => @intFromEnum(Code.SYSTEM_ERROR),
-        error.NotImplemented => @intFromEnum(Code.NOT_IMPLEMENTED_ERROR),
-        error.PreconditionError => @intFromEnum(Code.PRECONDITION_ERROR),
-        error.InvalidArgument => @intFromEnum(Code.INVALID_ARGUMENT_ERROR),
-        error.Canceled => @intFromEnum(Code.CANCELED_ERROR),
-        error.NotFound => @intFromEnum(Code.NOT_FOUND_ERROR),
-        error.PermissionError => @intFromEnum(Code.PERMISSION_ERROR),
-        error.Infeasible => @intFromEnum(Code.INFEASIBLE_ERROR),
-        error.Duplication => @intFromEnum(Code.DUPLICATION_ERROR),
-        error.BrokenData => @intFromEnum(Code.BROKEN_DATA_ERROR),
-        error.NetworkError => @intFromEnum(Code.NETWORK_ERROR),
-        error.ApplicationError => @intFromEnum(Code.APPLICATION_ERROR),
-        else => @intFromEnum(Code.UNKNOWN_ERROR),
+        error.OutOfMemory => @backingInt(Code.SYSTEM_ERROR),
+        error.UnknownError => @backingInt(Code.UNKNOWN_ERROR),
+        error.SystemError => @backingInt(Code.SYSTEM_ERROR),
+        error.NotImplemented => @backingInt(Code.NOT_IMPLEMENTED_ERROR),
+        error.PreconditionError => @backingInt(Code.PRECONDITION_ERROR),
+        error.InvalidArgument => @backingInt(Code.INVALID_ARGUMENT_ERROR),
+        error.Canceled => @backingInt(Code.CANCELED_ERROR),
+        error.NotFound => @backingInt(Code.NOT_FOUND_ERROR),
+        error.PermissionError => @backingInt(Code.PERMISSION_ERROR),
+        error.Infeasible => @backingInt(Code.INFEASIBLE_ERROR),
+        error.Duplication => @backingInt(Code.DUPLICATION_ERROR),
+        error.BrokenData => @backingInt(Code.BROKEN_DATA_ERROR),
+        error.NetworkError => @backingInt(Code.NETWORK_ERROR),
+        error.ApplicationError => @backingInt(Code.APPLICATION_ERROR),
+        else => @backingInt(Code.UNKNOWN_ERROR),
     };
 }
 
@@ -167,7 +167,7 @@ pub export fn tkrzw_init() i32 {
         g_io = g_threaded.io();
     }
     g_ref_count += 1;
-    return @intFromEnum(Code.SUCCESS);
+    return @backingInt(Code.SUCCESS);
 }
 
 /// Decrement the executor ref count and tear it down on the last release.
@@ -200,7 +200,7 @@ pub export fn tkrzw_status_name(code: i32) [*:0]const u8 {
         if (v == code) break true;
     } else false;
     if (!is_valid) return "UNKNOWN";
-    const c: Code = @enumFromInt(code);
+    const c: Code = @fromBackingInt(@intCast(code));
     return switch (c) {
         .SUCCESS => "SUCCESS",
         .UNKNOWN_ERROR => "UNKNOWN_ERROR",
@@ -261,8 +261,8 @@ pub export fn tkrzw_open(path: [*c]const u8, options: ?*const TkrzwOpenOptions) 
 /// `INVALID_ARGUMENT_ERROR` if `db` is null.
 pub export fn tkrzw_close(db: ?*anyopaque) i32 {
     const poly = polyFromHandle(db) orelse
-        return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+        return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     // tkrzw_close unconditionally destroys the handle, so close must run blocking
     // rather than failing with INFEASIBLE_ERROR and freeing `db` out from under the caller.
     poly.setLockTimeoutNs(-1);
@@ -287,12 +287,12 @@ pub export fn tkrzw_get(
     value_out: ?*[*c]u8,
     value_len_out: ?*usize,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (key == null) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const vout = value_out orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const lout = value_len_out orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (key == null) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const vout = value_out orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const lout = value_len_out orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
 
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     // Pass c_allocator so the returned slice is already malloc-backed;
     // no extra copy is needed — just transfer ownership to the caller.
     const slice = poly.get(c_allocator, io, key[0..key_len]) catch |err| {
@@ -302,7 +302,7 @@ pub export fn tkrzw_get(
     };
     vout.* = @constCast(slice.ptr);
     lout.* = slice.len;
-    return @intFromEnum(Code.SUCCESS);
+    return @backingInt(Code.SUCCESS);
 }
 
 /// Store a record.
@@ -318,11 +318,11 @@ pub export fn tkrzw_set(
     value_len: usize,
     overwrite: bool,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (key == null) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (value == null) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (key == null) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (value == null) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
 
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const status = poly.set(io, key[0..key_len], value[0..value_len], overwrite);
     return statusCode(status);
 }
@@ -336,10 +336,10 @@ pub export fn tkrzw_remove(
     key: [*c]const u8,
     key_len: usize,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (key == null) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (key == null) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
 
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const status = poly.remove(io, key[0..key_len]);
     return statusCode(status);
 }
@@ -360,13 +360,13 @@ pub export fn tkrzw_append(
     delim: [*c]const u8,
     delim_len: usize,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (key == null) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (value == null) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (key == null) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (value == null) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
     // null delim is only valid when delim_len == 0 (empty delimiter).
-    if (delim == null and delim_len != 0) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    if (delim == null and delim_len != 0) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
 
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const delim_slice: []const u8 = if (delim != null) delim[0..delim_len] else &.{};
     const status = poly.append(io, key[0..key_len], value[0..value_len], delim_slice);
     return statusCode(status);
@@ -427,24 +427,24 @@ pub export fn tkrzw_should_rebuild(db: ?*anyopaque) bool {
 
 /// Remove all records from the database. Returns a status code.
 pub export fn tkrzw_clear(db: ?*anyopaque) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     return statusCode(poly.clear(io));
 }
 
 /// Synchronise the database to persistent storage.
 /// `hard` forces a full flush (fsync-equivalent) rather than a soft sync.
 pub export fn tkrzw_synchronize(db: ?*anyopaque, hard: bool) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     return statusCode(poly.synchronize(io, hard));
 }
 
 /// Rebuild the database to free fragmented space and apply any pending
 /// structural changes. Returns a status code.
 pub export fn tkrzw_rebuild(db: ?*anyopaque) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     return statusCode(poly.rebuild(io));
 }
 
@@ -457,9 +457,9 @@ pub export fn tkrzw_copy_file(
     dest_path_len: usize,
     sync_hard: bool,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (dest_path == null) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (dest_path == null) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const path_slice = dest_path[0..dest_path_len];
     return statusCode(poly.copyFileData(io, path_slice, sync_hard));
 }
@@ -493,9 +493,9 @@ pub export fn tkrzw_get_multi(
     values_out: [*c][*c]u8,
     value_lens_out: [*c]usize,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
     if (keys_c == null or key_lens == null or values_out == null or value_lens_out == null) {
-        return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+        return @backingInt(Code.INVALID_ARGUMENT_ERROR);
     }
 
     // Zero-init outputs so partial-hit cases leave a defined state.
@@ -504,17 +504,17 @@ pub export fn tkrzw_get_multi(
         value_lens_out[i] = 0;
     }
 
-    if (count == 0) return @intFromEnum(Code.SUCCESS);
+    if (count == 0) return @backingInt(Code.SUCCESS);
 
     // Build a []const []const u8 view of the input keys.
     const keys = c_allocator.alloc([]const u8, count) catch {
-        return @intFromEnum(Code.SYSTEM_ERROR);
+        return @backingInt(Code.SYSTEM_ERROR);
     };
     defer c_allocator.free(keys);
     for (0..count) |i| {
         const kp = keys_c[i];
         if (kp == null and key_lens[i] != 0) {
-            return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+            return @backingInt(Code.INVALID_ARGUMENT_ERROR);
         }
         keys[i] = if (kp != null) kp[0..key_lens[i]] else &.{};
     }
@@ -538,7 +538,7 @@ pub export fn tkrzw_get_multi(
         records.deinit();
     }
 
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const status = poly.getMulti(io, keys, &records);
 
     for (0..count) |i| {
@@ -566,28 +566,28 @@ pub export fn tkrzw_set_multi(
     count: usize,
     overwrite: bool,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
     if (keys_c == null or key_lens == null or values_c == null or value_lens == null) {
-        return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+        return @backingInt(Code.INVALID_ARGUMENT_ERROR);
     }
-    if (count == 0) return @intFromEnum(Code.SUCCESS);
+    if (count == 0) return @backingInt(Code.SUCCESS);
 
     const records = c_allocator.alloc([2][]const u8, count) catch {
-        return @intFromEnum(Code.SYSTEM_ERROR);
+        return @backingInt(Code.SYSTEM_ERROR);
     };
     defer c_allocator.free(records);
     for (0..count) |i| {
         const kp = keys_c[i];
         const vp = values_c[i];
         if ((kp == null and key_lens[i] != 0) or (vp == null and value_lens[i] != 0)) {
-            return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+            return @backingInt(Code.INVALID_ARGUMENT_ERROR);
         }
         const key_slice: []const u8 = if (kp != null) kp[0..key_lens[i]] else &.{};
         const val_slice: []const u8 = if (vp != null) vp[0..value_lens[i]] else &.{};
         records[i] = .{ key_slice, val_slice };
     }
 
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     return statusCode(poly.setMulti(io, records, overwrite));
 }
 
@@ -602,25 +602,25 @@ pub export fn tkrzw_remove_multi(
     key_lens: [*c]const usize,
     count: usize,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
     if (keys_c == null or key_lens == null) {
-        return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+        return @backingInt(Code.INVALID_ARGUMENT_ERROR);
     }
-    if (count == 0) return @intFromEnum(Code.SUCCESS);
+    if (count == 0) return @backingInt(Code.SUCCESS);
 
     const keys = c_allocator.alloc([]const u8, count) catch {
-        return @intFromEnum(Code.SYSTEM_ERROR);
+        return @backingInt(Code.SYSTEM_ERROR);
     };
     defer c_allocator.free(keys);
     for (0..count) |i| {
         const kp = keys_c[i];
         if (kp == null and key_lens[i] != 0) {
-            return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+            return @backingInt(Code.INVALID_ARGUMENT_ERROR);
         }
         keys[i] = if (kp != null) kp[0..key_lens[i]] else &.{};
     }
 
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     return statusCode(poly.removeMulti(io, keys));
 }
 
@@ -639,31 +639,31 @@ pub export fn tkrzw_append_multi(
     delim: [*c]const u8,
     delim_len: usize,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
     if (keys_c == null or key_lens == null or values_c == null or value_lens == null) {
-        return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+        return @backingInt(Code.INVALID_ARGUMENT_ERROR);
     }
     if (delim == null and delim_len != 0) {
-        return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+        return @backingInt(Code.INVALID_ARGUMENT_ERROR);
     }
-    if (count == 0) return @intFromEnum(Code.SUCCESS);
+    if (count == 0) return @backingInt(Code.SUCCESS);
 
     const records = c_allocator.alloc([2][]const u8, count) catch {
-        return @intFromEnum(Code.SYSTEM_ERROR);
+        return @backingInt(Code.SYSTEM_ERROR);
     };
     defer c_allocator.free(records);
     for (0..count) |i| {
         const kp = keys_c[i];
         const vp = values_c[i];
         if ((kp == null and key_lens[i] != 0) or (vp == null and value_lens[i] != 0)) {
-            return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+            return @backingInt(Code.INVALID_ARGUMENT_ERROR);
         }
         const key_slice: []const u8 = if (kp != null) kp[0..key_lens[i]] else &.{};
         const val_slice: []const u8 = if (vp != null) vp[0..value_lens[i]] else &.{};
         records[i] = .{ key_slice, val_slice };
     }
 
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const delim_slice: []const u8 = if (delim != null) delim[0..delim_len] else &.{};
     return statusCode(poly.appendMulti(io, records, delim_slice));
 }
@@ -680,9 +680,9 @@ pub export fn tkrzw_increment(
     initial: i64,
     current_out: ?*i64,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (key == null) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (key == null) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const status = poly.increment(io, key[0..key_len], delta, current_out, initial);
     return statusCode(status);
 }
@@ -702,10 +702,10 @@ pub export fn tkrzw_rekey(
     overwrite: bool,
     copying: bool,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (old_key == null) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (new_key == null) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (old_key == null) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (new_key == null) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const status = poly.rekey(io, old_key[0..old_key_len], new_key[0..new_key_len], overwrite, copying);
     return statusCode(status);
 }
@@ -725,7 +725,7 @@ pub export fn tkrzw_pop_first(
     value_out: ?*[*c]u8,
     value_len_out: ?*usize,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
 
     // Use unmanaged ArrayLists (Zig 0.16 pattern: no stored allocator).
     // The backend appends to these using self.allocator, which equals
@@ -740,7 +740,7 @@ pub export fn tkrzw_pop_first(
     const key_buf_ptr: ?*std.ArrayList(u8) = if (key_out != null and key_len_out != null) &key_buf else null;
     const val_buf_ptr: ?*std.ArrayList(u8) = if (value_out != null and value_len_out != null) &val_buf else null;
 
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const status = poly.popFirst(io, key_buf_ptr, val_buf_ptr) catch |err| {
         return polyErrorToCode(err);
     };
@@ -753,7 +753,7 @@ pub export fn tkrzw_pop_first(
         const kout = key_out.?;
         const klout = key_len_out.?;
         if (!writeOutSlice(key_buf.items, kout, klout)) {
-            return @intFromEnum(Code.SYSTEM_ERROR);
+            return @backingInt(Code.SYSTEM_ERROR);
         }
     }
 
@@ -768,7 +768,7 @@ pub export fn tkrzw_pop_first(
                 key_out.?.* = null;
                 key_len_out.?.* = 0;
             }
-            return @intFromEnum(Code.SYSTEM_ERROR);
+            return @backingInt(Code.SYSTEM_ERROR);
         }
     }
 
@@ -790,8 +790,8 @@ pub export fn tkrzw_push_last(
     key_out: ?*[*c]u8,
     key_len_out: ?*usize,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (value == null) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (value == null) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
 
     // See comment in tkrzw_pop_first: backend uses self.allocator == c_allocator.
     var key_buf: std.ArrayList(u8) = .empty;
@@ -799,7 +799,7 @@ pub export fn tkrzw_push_last(
 
     const key_buf_ptr: ?*std.ArrayList(u8) = if (key_out != null and key_len_out != null) &key_buf else null;
 
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const status = poly.pushLast(io, value[0..value_len], wtime, key_buf_ptr);
 
     if (status.code != .SUCCESS) return statusCode(status);
@@ -808,7 +808,7 @@ pub export fn tkrzw_push_last(
         const kout = key_out.?;
         const klout = key_len_out.?;
         if (!writeOutSlice(key_buf.items, kout, klout)) {
-            return @intFromEnum(Code.SYSTEM_ERROR);
+            return @backingInt(Code.SYSTEM_ERROR);
         }
     }
 
@@ -853,8 +853,8 @@ pub export fn tkrzw_compare_exchange(
     actual_len_out: ?*usize,
     found_out: ?*bool,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (key == null) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (key == null) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
 
     // Zero outputs so error and not-found paths leave defined state.
     if (actual_out) |p| p.* = null;
@@ -866,22 +866,22 @@ pub export fn tkrzw_compare_exchange(
         1 => .any,
         2 => blk: {
             if (exp_val == null and exp_val_len != 0)
-                return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+                return @backingInt(Code.INVALID_ARGUMENT_ERROR);
             const slice: []const u8 = if (exp_val != null) exp_val[0..exp_val_len] else &.{};
             break :blk .{ .exact = slice };
         },
-        else => return @intFromEnum(Code.INVALID_ARGUMENT_ERROR),
+        else => return @backingInt(Code.INVALID_ARGUMENT_ERROR),
     };
     const desired: tkrzw.CompareDesired = switch (des_mode) {
         0 => .remove,
         1 => .noop,
         2 => blk: {
             if (des_val == null and des_val_len != 0)
-                return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+                return @backingInt(Code.INVALID_ARGUMENT_ERROR);
             const slice: []const u8 = if (des_val != null) des_val[0..des_val_len] else &.{};
             break :blk .{ .set = slice };
         },
-        else => return @intFromEnum(Code.INVALID_ARGUMENT_ERROR),
+        else => return @backingInt(Code.INVALID_ARGUMENT_ERROR),
     };
 
     // PolyDBM appends into the ArrayList using its own (DB) allocator. The
@@ -891,7 +891,7 @@ pub export fn tkrzw_compare_exchange(
     var actual_buf: std.ArrayList(u8) = .empty;
     defer actual_buf.deinit(c_allocator);
 
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const status = poly.compareExchange(
         io,
         key[0..key_len],
@@ -908,7 +908,7 @@ pub export fn tkrzw_compare_exchange(
         // already `free()`-able. `toOwnedSlice` leaves `actual_buf` empty,
         // making its deferred deinit a no-op.
         const owned = actual_buf.toOwnedSlice(c_allocator) catch
-            return @intFromEnum(Code.SYSTEM_ERROR);
+            return @backingInt(Code.SYSTEM_ERROR);
         actual_out.?.* = owned.ptr;
         actual_len_out.?.* = owned.len;
     }
@@ -951,12 +951,12 @@ pub export fn tkrzw_compare_exchange_multi(
     des_val_lens: [*c]const usize,
     des_count: usize,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
 
     if (exp_count != 0 and (exp_keys == null or exp_key_lens == null or exp_modes == null))
-        return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+        return @backingInt(Code.INVALID_ARGUMENT_ERROR);
     if (des_count != 0 and (des_keys == null or des_key_lens == null or des_modes == null))
-        return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+        return @backingInt(Code.INVALID_ARGUMENT_ERROR);
 
     // Reflect the exact parameter element types from
     // `PolyDBM.compareExchangeMulti` so the slices we build coerce cleanly
@@ -968,31 +968,31 @@ pub export fn tkrzw_compare_exchange_multi(
     const DesItem = tkrzw.CompareDesiredEntry;
 
     const exp_items = c_allocator.alloc(ExpItem, exp_count) catch
-        return @intFromEnum(Code.SYSTEM_ERROR);
+        return @backingInt(Code.SYSTEM_ERROR);
     defer c_allocator.free(exp_items);
     const des_items = c_allocator.alloc(DesItem, des_count) catch
-        return @intFromEnum(Code.SYSTEM_ERROR);
+        return @backingInt(Code.SYSTEM_ERROR);
     defer c_allocator.free(des_items);
 
     var i: usize = 0;
     while (i < exp_count) : (i += 1) {
         const kp = exp_keys[i];
         if (kp == null and exp_key_lens[i] != 0)
-            return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+            return @backingInt(Code.INVALID_ARGUMENT_ERROR);
         const key_slice: []const u8 = if (kp != null) kp[0..exp_key_lens[i]] else &.{};
         const value: tkrzw.CompareExpected = switch (exp_modes[i]) {
             0 => .absent,
             1 => .any,
             2 => blk: {
                 if (exp_vals == null or exp_val_lens == null)
-                    return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+                    return @backingInt(Code.INVALID_ARGUMENT_ERROR);
                 const vp = exp_vals[i];
                 if (vp == null and exp_val_lens[i] != 0)
-                    return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+                    return @backingInt(Code.INVALID_ARGUMENT_ERROR);
                 const vs: []const u8 = if (vp != null) vp[0..exp_val_lens[i]] else &.{};
                 break :blk .{ .exact = vs };
             },
-            else => return @intFromEnum(Code.INVALID_ARGUMENT_ERROR),
+            else => return @backingInt(Code.INVALID_ARGUMENT_ERROR),
         };
         exp_items[i] = .{ .key = key_slice, .value = value };
     }
@@ -1001,26 +1001,26 @@ pub export fn tkrzw_compare_exchange_multi(
     while (i < des_count) : (i += 1) {
         const kp = des_keys[i];
         if (kp == null and des_key_lens[i] != 0)
-            return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+            return @backingInt(Code.INVALID_ARGUMENT_ERROR);
         const key_slice: []const u8 = if (kp != null) kp[0..des_key_lens[i]] else &.{};
         const value: tkrzw.CompareDesired = switch (des_modes[i]) {
             0 => .remove,
             1 => .noop,
             2 => blk: {
                 if (des_vals == null or des_val_lens == null)
-                    return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+                    return @backingInt(Code.INVALID_ARGUMENT_ERROR);
                 const vp = des_vals[i];
                 if (vp == null and des_val_lens[i] != 0)
-                    return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+                    return @backingInt(Code.INVALID_ARGUMENT_ERROR);
                 const vs: []const u8 = if (vp != null) vp[0..des_val_lens[i]] else &.{};
                 break :blk .{ .set = vs };
             },
-            else => return @intFromEnum(Code.INVALID_ARGUMENT_ERROR),
+            else => return @backingInt(Code.INVALID_ARGUMENT_ERROR),
         };
         des_items[i] = .{ .key = key_slice, .value = value };
     }
 
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     return statusCode(poly.compareExchangeMulti(io, exp_items, des_items));
 }
 
@@ -1069,8 +1069,8 @@ pub export fn tkrzw_cursor_free(cursor: ?*anyopaque) void {
 /// unpositioned, and the next tkrzw_cursor_get returns NOT_FOUND_ERROR(7).
 /// Returns INVALID_ARGUMENT_ERROR(5) if `cursor` is null.
 pub export fn tkrzw_cursor_first(cursor: ?*anyopaque) i32 {
-    const cur = cursorFromHandle(cursor) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const cur = cursorFromHandle(cursor) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     return statusCode(cur.first(io));
 }
 
@@ -1078,8 +1078,8 @@ pub export fn tkrzw_cursor_first(cursor: ?*anyopaque) i32 {
 /// An empty database is SUCCESS(0) with the cursor unpositioned, as upstream.
 /// Returns INVALID_ARGUMENT_ERROR(5) if `cursor` is null.
 pub export fn tkrzw_cursor_last(cursor: ?*anyopaque) i32 {
-    const cur = cursorFromHandle(cursor) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const cur = cursorFromHandle(cursor) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     return statusCode(cur.last(io));
 }
 
@@ -1087,8 +1087,8 @@ pub export fn tkrzw_cursor_last(cursor: ?*anyopaque) i32 {
 /// Returns NOT_FOUND_ERROR(7) when the cursor moves past the last record.
 /// Returns INVALID_ARGUMENT_ERROR(5) if `cursor` is null.
 pub export fn tkrzw_cursor_next(cursor: ?*anyopaque) i32 {
-    const cur = cursorFromHandle(cursor) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const cur = cursorFromHandle(cursor) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     return statusCode(cur.next(io));
 }
 
@@ -1096,31 +1096,31 @@ pub export fn tkrzw_cursor_next(cursor: ?*anyopaque) i32 {
 /// Returns NOT_FOUND_ERROR(7) when the cursor moves before the first record.
 /// Returns INVALID_ARGUMENT_ERROR(5) if `cursor` is null.
 pub export fn tkrzw_cursor_previous(cursor: ?*anyopaque) i32 {
-    const cur = cursorFromHandle(cursor) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const cur = cursorFromHandle(cursor) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     return statusCode(cur.previous(io));
 }
 
 pub export fn tkrzw_cursor_jump(cursor: ?*anyopaque, key: [*c]const u8, key_len: usize) i32 {
-    const cur = cursorFromHandle(cursor) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (key == null and key_len != 0) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const cur = cursorFromHandle(cursor) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (key == null and key_len != 0) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const key_slice: []const u8 = if (key_len == 0) &[_]u8{} else key[0..key_len];
     return statusCode(cur.jump(io, key_slice));
 }
 
 pub export fn tkrzw_cursor_jump_lower(cursor: ?*anyopaque, key: [*c]const u8, key_len: usize, inclusive: bool) i32 {
-    const cur = cursorFromHandle(cursor) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (key == null and key_len != 0) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const cur = cursorFromHandle(cursor) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (key == null and key_len != 0) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const key_slice: []const u8 = if (key_len == 0) &[_]u8{} else key[0..key_len];
     return statusCode(cur.jumpLower(io, key_slice, inclusive));
 }
 
 pub export fn tkrzw_cursor_jump_upper(cursor: ?*anyopaque, key: [*c]const u8, key_len: usize, inclusive: bool) i32 {
-    const cur = cursorFromHandle(cursor) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (key == null and key_len != 0) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const cur = cursorFromHandle(cursor) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (key == null and key_len != 0) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const key_slice: []const u8 = if (key_len == 0) &[_]u8{} else key[0..key_len];
     return statusCode(cur.jumpUpper(io, key_slice, inclusive));
 }
@@ -1135,7 +1135,7 @@ fn cursorGetOrStep(
     value_len_out: ?*usize,
     step_and_advance: bool,
 ) i32 {
-    const cur = cursorFromHandle(cursor) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    const cur = cursorFromHandle(cursor) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
 
     // Pre-zero out-parameters so the caller sees a defined state on miss.
     if (key_out) |p| p.* = null;
@@ -1158,7 +1158,7 @@ fn cursorGetOrStep(
     const key_buf_ptr: ?*std.ArrayList(u8) = if (want_key) &key_buf else null;
     const val_buf_ptr: ?*std.ArrayList(u8) = if (want_val) &val_buf else null;
 
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const status = if (step_and_advance)
         cur.step(io, key_buf_ptr, val_buf_ptr)
     else
@@ -1172,7 +1172,7 @@ fn cursorGetOrStep(
         // any future signature change we keep the dupe-and-free pattern.
         if (want_key) {
             if (!writeOutSlice(key_buf.items, key_out.?, key_len_out.?)) {
-                return @intFromEnum(Code.SYSTEM_ERROR);
+                return @backingInt(Code.SYSTEM_ERROR);
             }
         }
         if (want_val) {
@@ -1182,7 +1182,7 @@ fn cursorGetOrStep(
                     key_out.?.* = null;
                     key_len_out.?.* = 0;
                 }
-                return @intFromEnum(Code.SYSTEM_ERROR);
+                return @backingInt(Code.SYSTEM_ERROR);
             }
         }
     } else {
@@ -1191,7 +1191,7 @@ fn cursorGetOrStep(
         // ownership directly via `toOwnedSlice` to avoid an extra copy.
         if (want_key) {
             const owned = key_buf.toOwnedSlice(c_allocator) catch
-                return @intFromEnum(Code.SYSTEM_ERROR);
+                return @backingInt(Code.SYSTEM_ERROR);
             key_out.?.* = owned.ptr;
             key_len_out.?.* = owned.len;
         }
@@ -1202,7 +1202,7 @@ fn cursorGetOrStep(
                     key_out.?.* = null;
                     key_len_out.?.* = 0;
                 }
-                return @intFromEnum(Code.SYSTEM_ERROR);
+                return @backingInt(Code.SYSTEM_ERROR);
             };
             value_out.?.* = owned.ptr;
             value_len_out.?.* = owned.len;
@@ -1241,17 +1241,17 @@ pub export fn tkrzw_cursor_step(
 
 /// Overwrite the value of the record at the cursor's current position.
 pub export fn tkrzw_cursor_set(cursor: ?*anyopaque, value: [*c]const u8, value_len: usize) i32 {
-    const cur = cursorFromHandle(cursor) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (value == null and value_len != 0) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const cur = cursorFromHandle(cursor) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (value == null and value_len != 0) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     const val_slice: []const u8 = if (value_len == 0) &[_]u8{} else value[0..value_len];
     return statusCode(cur.set(io, val_slice, null, null));
 }
 
 /// Remove the record at the cursor's current position.
 pub export fn tkrzw_cursor_remove(cursor: ?*anyopaque) i32 {
-    const cur = cursorFromHandle(cursor) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const cur = cursorFromHandle(cursor) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     return statusCode(cur.remove(io, null, null));
 }
 
@@ -1380,13 +1380,13 @@ pub export fn tkrzw_process_each(
     user_data: ?*anyopaque,
     writable: bool,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const cb = callback orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const cb = callback orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     var proc = CProcessor{ .callback = cb, .user_data = user_data };
     defer proc.deinit();
     const status = poly.processEach(io, CProcessor, &proc, writable) catch
-        return @intFromEnum(Code.SYSTEM_ERROR);
+        return @backingInt(Code.SYSTEM_ERROR);
     return statusCode(status);
 }
 
@@ -1405,14 +1405,14 @@ pub export fn tkrzw_process(
     user_data: ?*anyopaque,
     writable: bool,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    if (key == null) return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const cb = callback orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    if (key == null) return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const cb = callback orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     var proc = CProcessor{ .callback = cb, .user_data = user_data };
     defer proc.deinit();
     const status = poly.process(io, key[0..key_len], &proc, writable) catch
-        return @intFromEnum(Code.SYSTEM_ERROR);
+        return @backingInt(Code.SYSTEM_ERROR);
     return statusCode(status);
 }
 
@@ -1427,9 +1427,9 @@ pub export fn tkrzw_process_first(
     user_data: ?*anyopaque,
     writable: bool,
 ) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const cb = callback orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
-    const io = requireIo() orelse return @intFromEnum(Code.PRECONDITION_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const cb = callback orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
+    const io = requireIo() orelse return @backingInt(Code.PRECONDITION_ERROR);
     var proc = CProcessor{ .callback = cb, .user_data = user_data };
     defer proc.deinit();
     return statusCode(poly.processFirst(io, &proc, writable));
@@ -1437,9 +1437,9 @@ pub export fn tkrzw_process_first(
 
 /// Configure per-handle lock timeout in nanoseconds (<0 blocking, 0 try_once, >0 deadline).
 pub export fn tkrzw_set_lock_timeout_ns(db: ?*anyopaque, timeout_ns: i64) i32 {
-    const poly = polyFromHandle(db) orelse return @intFromEnum(Code.INVALID_ARGUMENT_ERROR);
+    const poly = polyFromHandle(db) orelse return @backingInt(Code.INVALID_ARGUMENT_ERROR);
     poly.setLockTimeoutNs(timeout_ns);
-    return @intFromEnum(Code.SUCCESS);
+    return @backingInt(Code.SUCCESS);
 }
 
 /// Return the handle's configured lock timeout in nanoseconds (-1 if blocking or null handle).

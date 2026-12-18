@@ -134,7 +134,6 @@ pub const MemIndex = struct {
     /// Get all values for a given key, optionally limiting the count.
     /// Returns an owned list; caller must free each entry and call .deinit(allocator).
     pub fn getValues(self: *MemIndex, io: std.Io, key: []const u8, max: usize) !std.ArrayList([]u8) {
-
         var values: std.ArrayList([]u8) = .empty;
         errdefer {
             for (values.items) |v| self.allocator.free(v);
@@ -200,7 +199,7 @@ pub const MemIndex = struct {
     /// Remove all pairs from the index.
     pub fn clear(self: *MemIndex, io: std.Io) void {
         const status = self.dbm.clear(io);
-        _ = status;  // C++ returns void; we discard status.
+        _ = status; // C++ returns void; we discard status.
     }
 
     /// Returns a pointer to the underlying BabyDBM. Matches C++ GetInternalDBM().
@@ -213,7 +212,6 @@ pub const MemIndex = struct {
         const it = try self.dbm.makeCursor(io);
         return Cursor{ .it = it, .allocator = self.allocator };
     }
-
 };
 
 // ---------------------------------------------------------------------------

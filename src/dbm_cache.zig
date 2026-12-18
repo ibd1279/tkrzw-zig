@@ -194,7 +194,7 @@ const CacheSlot = struct {
     dbm: ?*CacheDBMImpl,
     buckets: []?[*]u8,
     first: ?[*]u8, // LRU chain head (oldest; to be evicted)
-    last: ?[*]u8,  // LRU chain tail (newest)
+    last: ?[*]u8, // LRU chain tail (newest)
     cap_rec_num: i64,
     cap_mem_size: i64,
     num_buckets: i64,
@@ -445,7 +445,6 @@ const CacheSlot = struct {
 
         var parent: ?[*]u8 = null;
         var ptr: ?[*]u8 = self.buckets[bidx];
-
 
         while (ptr) |p| {
             const rv = deserializeRecord(p);
@@ -1635,7 +1634,6 @@ const CacheDBMImpl = struct {
     }
 };
 
-
 pub const CacheDBM = struct {
     impl: *CacheDBMImpl,
     allocator: std.mem.Allocator,
@@ -1769,15 +1767,23 @@ pub const CacheDBM = struct {
                 pub fn processFull(p: *@This(), key: []const u8, val: []const u8) RecordAction {
                     if (p.old_key) |ok| {
                         ok.clearRetainingCapacity();
-                        ok.appendSlice(p.allocator, key) catch { p.status = Status.init(.SYSTEM_ERROR); return .noop; };
+                        ok.appendSlice(p.allocator, key) catch {
+                            p.status = Status.init(.SYSTEM_ERROR);
+                            return .noop;
+                        };
                     }
                     if (p.old_value) |ov| {
                         ov.clearRetainingCapacity();
-                        ov.appendSlice(p.allocator, val) catch { p.status = Status.init(.SYSTEM_ERROR); return .noop; };
+                        ov.appendSlice(p.allocator, val) catch {
+                            p.status = Status.init(.SYSTEM_ERROR);
+                            return .noop;
+                        };
                     }
                     return RecordAction{ .set = p.value };
                 }
-                pub fn processEmpty(_: *@This(), _: []const u8) RecordAction { return .noop; }
+                pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+                    return .noop;
+                }
             };
             var proc = SetProc{ .value = value, .old_key = old_key, .old_value = old_value, .allocator = self.allocator };
             const st = self.process(io, &proc, true);
@@ -1794,15 +1800,24 @@ pub const CacheDBM = struct {
                 pub fn processFull(p: *@This(), key: []const u8, val: []const u8) RecordAction {
                     if (p.old_key) |ok| {
                         ok.clearRetainingCapacity();
-                        ok.appendSlice(p.allocator, key) catch { p.status = Status.init(.SYSTEM_ERROR); return .noop; };
+                        ok.appendSlice(p.allocator, key) catch {
+                            p.status = Status.init(.SYSTEM_ERROR);
+                            return .noop;
+                        };
                     }
                     if (p.old_value) |ov| {
                         ov.clearRetainingCapacity();
-                        ov.appendSlice(p.allocator, val) catch { p.status = Status.init(.SYSTEM_ERROR); return .noop; };
+                        ov.appendSlice(p.allocator, val) catch {
+                            p.status = Status.init(.SYSTEM_ERROR);
+                            return .noop;
+                        };
                     }
                     return .remove;
                 }
-                pub fn processEmpty(p: *@This(), _: []const u8) RecordAction { p.status = Status.init(.NOT_FOUND_ERROR); return .noop; }
+                pub fn processEmpty(p: *@This(), _: []const u8) RecordAction {
+                    p.status = Status.init(.NOT_FOUND_ERROR);
+                    return .noop;
+                }
             };
             var proc = RemoveProc{ .old_key = old_key, .old_value = old_value, .allocator = self.allocator };
             const st = self.process(io, &proc, true);
@@ -1877,9 +1892,15 @@ pub const CacheDBM = struct {
                 oom: bool = false,
                 fn processFull(p: *@This(), key: []const u8, val: []const u8) RecordAction {
                     p.key_buf.clearRetainingCapacity();
-                    p.key_buf.appendSlice(p.alloc, key) catch { p.oom = true; return .noop; };
+                    p.key_buf.appendSlice(p.alloc, key) catch {
+                        p.oom = true;
+                        return .noop;
+                    };
                     p.val_buf.clearRetainingCapacity();
-                    p.val_buf.appendSlice(p.alloc, val) catch { p.oom = true; return .noop; };
+                    p.val_buf.appendSlice(p.alloc, val) catch {
+                        p.oom = true;
+                        return .noop;
+                    };
                     return .noop;
                 }
                 fn processEmpty(_: *@This(), _: []const u8) RecordAction {
@@ -2383,7 +2404,6 @@ pub const CacheDBM = struct {
         };
     }
 
-
     /// Atomically compare and conditionally exchange the value for a key.
     pub fn compareExchange(
         self: *CacheDBM,
@@ -2674,9 +2694,9 @@ test "CacheDBM: cap_rec_num evicts the least recently used records" {
     defer alloc.free(got);
     try std.testing.expectEqualStrings(
         "k021 k035 k040 k041 k048 k050 k053 k054 k057 k065 " ++
-        "k067 k069 k073 k074 k078 k080 k084 k085 k086 k087 " ++
-        "k088 k089 k090 k092 k093 k094 k095 k096 k097 k098 " ++
-        "k099",
+            "k067 k069 k073 k074 k078 k080 k084 k085 k086 k087 " ++
+            "k088 k089 k090 k092 k093 k094 k095 k096 k097 k098 " ++
+            "k099",
         got,
     );
 }
@@ -2700,11 +2720,11 @@ test "CacheDBM: reading a record moves it to the end of the LRU chain" {
     defer alloc.free(got);
     try std.testing.expectEqualStrings(
         "k000 k019 k020 k021 k023 k031 k035 k038 k040 k041 " ++
-        "k043 k044 k046 k047 k048 k050 k053 k054 k055 k057 " ++
-        "k058 k060 k062 k064 k065 k066 k067 k068 k069 k071 " ++
-        "k072 k073 k074 k075 k077 k078 k079 k080 k081 k082 " ++
-        "k083 k084 k085 k086 k087 k088 k089 k090 k091 k092 " ++
-        "k093 k094 k095 k096 k097 k098 k099",
+            "k043 k044 k046 k047 k048 k050 k053 k054 k055 k057 " ++
+            "k058 k060 k062 k064 k065 k066 k067 k068 k069 k071 " ++
+            "k072 k073 k074 k075 k077 k078 k079 k080 k081 k082 " ++
+            "k083 k084 k085 k086 k087 k088 k089 k090 k091 k092 " ++
+            "k093 k094 k095 k096 k097 k098 k099",
         got,
     );
 }
@@ -3362,7 +3382,7 @@ test "CacheDBM.*Multi: bulk set/get/remove/append" {
     try std.testing.expectEqual(@as(i64, 1), db.countSimple(std.testing.io));
 
     // appendMulti: append to remaining key3
-    const app = [_][2][]const u8{ .{ "key3", "_appended" } };
+    const app = [_][2][]const u8{.{ "key3", "_appended" }};
     try std.testing.expect(db.appendMulti(std.testing.io, &app, "").isOk());
     const got = try db.getSimple(alloc, std.testing.io, "key3", "");
     defer alloc.free(got);

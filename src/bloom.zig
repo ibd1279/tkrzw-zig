@@ -727,8 +727,7 @@ test "BloomFilter: deserialize error cases" {
         std.mem.writeInt(u64, bad[48..56], 0, .little); // total_count
         std.mem.writeInt(u32, bad[56..60], BloomFilter.MAX_LAYERS + 1, .little);
         var r = std.Io.Reader.fixed(&bad);
-        try testing.expectError(error.TooManyLayers,
-            BloomFilter.deserialize(testing.allocator, &r, .{}));
+        try testing.expectError(error.TooManyLayers, BloomFilter.deserialize(testing.allocator, &r, .{}));
     }
 }
 

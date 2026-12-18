@@ -1646,9 +1646,15 @@ pub const TinyDBM = struct {
                 oom: bool = false,
                 pub fn processFull(p: *@This(), key: []const u8, val: []const u8) RecordAction {
                     p.key_buf.clearRetainingCapacity();
-                    p.key_buf.appendSlice(p.alloc, key) catch { p.oom = true; return .noop; };
+                    p.key_buf.appendSlice(p.alloc, key) catch {
+                        p.oom = true;
+                        return .noop;
+                    };
                     p.val_buf.clearRetainingCapacity();
-                    p.val_buf.appendSlice(p.alloc, val) catch { p.oom = true; return .noop; };
+                    p.val_buf.appendSlice(p.alloc, val) catch {
+                        p.oom = true;
+                        return .noop;
+                    };
                     return .noop;
                 }
                 pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
@@ -2102,7 +2108,6 @@ pub const TinyDBM = struct {
         const iter_impl = try iterInit(self.impl, io, self.allocator);
         return Cursor{ .impl = iter_impl, .allocator = self.allocator };
     }
-
 
     pub fn inspect(self: *TinyDBM, alloc: std.mem.Allocator, io: std.Io) !std.ArrayList([2][]u8) {
         return self.impl.inspect(alloc, io);
@@ -3515,7 +3520,7 @@ test "TinyDBM: timestamp persists across close and reopen" {
         try std.testing.expect(db.open(io, full_path, true, .{}).isOk());
         try std.testing.expectEqual(@as(f64, 1700000000.5), db.getTimestampSimple());
         try expectInspect(&db, &.{
-            .{ "class", "TinyDBM" },          .{ "path", full_path },
+            .{ "class", "TinyDBM" },               .{ "path", full_path },
             .{ "timestamp", "1700000000.500000" }, .{ "num_records", "1" },
             .{ "num_buckets", "64" },
         });
@@ -3549,7 +3554,7 @@ test "TinyDBM: timestamp persists across close and reopen" {
     defer db2.deinit(io);
     try std.testing.expect(db2.open(io, full_path, false, .{}).isOk());
     try expectInspect(&db2, &.{
-        .{ "class", "TinyDBM" }, .{ "path", full_path },
+        .{ "class", "TinyDBM" },  .{ "path", full_path },
         .{ "timestamp", stored }, .{ "num_records", "1" },
         .{ "num_buckets", "64" },
     });

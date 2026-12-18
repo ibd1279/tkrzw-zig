@@ -63,7 +63,12 @@ fn decimalKeyComparatorParseI64(s: []const u8) i64 {
     var result: i64 = 0;
     var neg = false;
     var i: usize = 0;
-    if (s[0] == '-') { neg = true; i = 1; } else if (s[0] == '+') { i = 1; }
+    if (s[0] == '-') {
+        neg = true;
+        i = 1;
+    } else if (s[0] == '+') {
+        i = 1;
+    }
     while (i < s.len) : (i += 1) {
         const c = s[i];
         if (c < '0' or c > '9') break;

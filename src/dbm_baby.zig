@@ -10,7 +10,6 @@
 //   - Per-leaf mutexes allow concurrent reads on different leaves.
 //   - Global mutex protects tree structure (root, first/last node, tree_level).
 
-
 const std = @import("std");
 const lib_common = @import("lib_common.zig");
 const thread_util = @import("thread_util.zig");
@@ -346,7 +345,6 @@ const BabyDBMImpl = struct {
         self.allocator.destroy(self);
     }
 
-
     /// Search the tree for the leaf node containing a given key.
     /// Returns the appropriate leaf where the key would be located.
     /// Line-for-line port of C++ BabyDBMImpl::SearchTree.
@@ -396,7 +394,7 @@ const BabyDBMImpl = struct {
         while (left < right) {
             const mid = left + (right - left) / 2;
             const cmp = self.key_comparator(key, records[mid].key);
-            if (cmp != .gt) {  // key <= records[mid], standard lower_bound
+            if (cmp != .gt) { // key <= records[mid], standard lower_bound
                 right = mid;
             } else {
                 left = mid + 1;
@@ -489,7 +487,6 @@ const BabyDBMImpl = struct {
 
         return result_status;
     }
-
 
     /// Walk the tree from root to leaf, storing each BabyInnerNode encountered.
     /// Returns the number of inner nodes stored in hist.
@@ -778,7 +775,7 @@ const BabyDBMImpl = struct {
         // Decide which sibling to merge into.
         const should_merge_into_prev = prev_leaf != null and
             (next_leaf == null or
-            prev_leaf.?.records.items.len <= next_leaf.?.records.items.len);
+                prev_leaf.?.records.items.len <= next_leaf.?.records.items.len);
 
         if (should_merge_into_prev) {
             // Merge into prev_leaf: append all records from leaf to prev_leaf.
@@ -910,7 +907,7 @@ const BabyDBMImpl = struct {
 
             const should_merge_into_prev_inner = prev_inner != null and
                 (next_inner == null or
-                prev_inner.?.links.items.len <= next_inner.?.links.items.len);
+                    prev_inner.?.links.items.len <= next_inner.?.links.items.len);
 
             if (should_merge_into_prev_inner) {
                 // Merge inner_node into prev_inner.
@@ -1092,7 +1089,6 @@ const BabyDBMImpl = struct {
 
     /// Remove a key (write operation).
     pub fn remove(self: *BabyDBMImpl, io: std.Io, key: []const u8) Status {
-
         var status = Status.init(.SUCCESS);
         var remover = ProcessorRemove{ .status = &status };
         self.processImpl(io, ProcessorRemove, &remover, key, true) catch |err|
@@ -2849,12 +2845,10 @@ pub const BabyDBM = struct {
         }
 
         pub fn process(self: *Cursor, io: std.Io, comptime P: type, proc: *P, writable: bool) Status {
-
             return iterProcess(self.impl, io, P, proc, writable);
         }
 
         pub fn set(self: *Cursor, io: std.Io, value: []const u8, old_key: ?*std.ArrayList(u8), old_value: ?*std.ArrayList(u8)) Status {
-
             const SetProc = struct {
                 value: []const u8,
                 old_key: ?*std.ArrayList(u8),
@@ -2864,15 +2858,23 @@ pub const BabyDBM = struct {
                 pub fn processFull(p: *@This(), key: []const u8, val: []const u8) RecordAction {
                     if (p.old_key) |ok| {
                         ok.clearRetainingCapacity();
-                        ok.appendSlice(p.allocator, key) catch { p.status = Status.init(.SYSTEM_ERROR); return .noop; };
+                        ok.appendSlice(p.allocator, key) catch {
+                            p.status = Status.init(.SYSTEM_ERROR);
+                            return .noop;
+                        };
                     }
                     if (p.old_value) |ov| {
                         ov.clearRetainingCapacity();
-                        ov.appendSlice(p.allocator, val) catch { p.status = Status.init(.SYSTEM_ERROR); return .noop; };
+                        ov.appendSlice(p.allocator, val) catch {
+                            p.status = Status.init(.SYSTEM_ERROR);
+                            return .noop;
+                        };
                     }
                     return RecordAction{ .set = p.value };
                 }
-                pub fn processEmpty(_: *@This(), _: []const u8) RecordAction { return .noop; }
+                pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+                    return .noop;
+                }
             };
             var proc = SetProc{ .value = value, .old_key = old_key, .old_value = old_value, .allocator = self.allocator };
             const st = self.process(io, SetProc, &proc, true);
@@ -2881,7 +2883,6 @@ pub const BabyDBM = struct {
         }
 
         pub fn remove(self: *Cursor, io: std.Io, old_key: ?*std.ArrayList(u8), old_value: ?*std.ArrayList(u8)) Status {
-
             const RemoveProc = struct {
                 old_key: ?*std.ArrayList(u8),
                 old_value: ?*std.ArrayList(u8),
@@ -2890,15 +2891,24 @@ pub const BabyDBM = struct {
                 pub fn processFull(p: *@This(), key: []const u8, val: []const u8) RecordAction {
                     if (p.old_key) |ok| {
                         ok.clearRetainingCapacity();
-                        ok.appendSlice(p.allocator, key) catch { p.status = Status.init(.SYSTEM_ERROR); return .noop; };
+                        ok.appendSlice(p.allocator, key) catch {
+                            p.status = Status.init(.SYSTEM_ERROR);
+                            return .noop;
+                        };
                     }
                     if (p.old_value) |ov| {
                         ov.clearRetainingCapacity();
-                        ov.appendSlice(p.allocator, val) catch { p.status = Status.init(.SYSTEM_ERROR); return .noop; };
+                        ov.appendSlice(p.allocator, val) catch {
+                            p.status = Status.init(.SYSTEM_ERROR);
+                            return .noop;
+                        };
                     }
                     return .remove;
                 }
-                pub fn processEmpty(p: *@This(), _: []const u8) RecordAction { p.status = Status.init(.NOT_FOUND_ERROR); return .noop; }
+                pub fn processEmpty(p: *@This(), _: []const u8) RecordAction {
+                    p.status = Status.init(.NOT_FOUND_ERROR);
+                    return .noop;
+                }
             };
             var proc = RemoveProc{ .old_key = old_key, .old_value = old_value, .allocator = self.allocator };
             const st = self.process(io, RemoveProc, &proc, true);
@@ -2907,7 +2917,6 @@ pub const BabyDBM = struct {
         }
 
         pub fn step(self: *Cursor, io: std.Io, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
-
             const st = self.get(io, key_out, value_out);
             if (!st.isOk()) return st;
             // As C++ DBM::Iterator::Step: running off the end is SUCCESS, any other
@@ -2951,9 +2960,15 @@ pub const BabyDBM = struct {
                 oom: bool = false,
                 pub fn processFull(p: *@This(), key: []const u8, val: []const u8) RecordAction {
                     p.key_buf.clearRetainingCapacity();
-                    p.key_buf.appendSlice(p.alloc, key) catch { p.oom = true; return .noop; };
+                    p.key_buf.appendSlice(p.alloc, key) catch {
+                        p.oom = true;
+                        return .noop;
+                    };
                     p.val_buf.clearRetainingCapacity();
-                    p.val_buf.appendSlice(p.alloc, val) catch { p.oom = true; return .noop; };
+                    p.val_buf.appendSlice(p.alloc, val) catch {
+                        p.oom = true;
+                        return .noop;
+                    };
                     return .noop;
                 }
                 pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
@@ -3011,7 +3026,6 @@ pub const BabyDBM = struct {
     /// Return a Zig-style iterator positioned at the first record >= key.
     /// The caller must call deinit() when done.
     pub fn iterateFrom(self: *BabyDBM, alloc: std.mem.Allocator, io: std.Io, key: []const u8) !Iterator {
-
         var cursor = try self.makeCursor(io);
         errdefer cursor.deinit(io);
         var iter = Iterator{
@@ -3042,13 +3056,11 @@ pub const BabyDBM = struct {
         };
     }
 
-
     // -----------------------------------------------------------------------
     // File Operations
     // -----------------------------------------------------------------------
 
     pub fn open(self: *BabyDBM, io: std.Io, path: []const u8, writable: bool, options: OpenOptions) !Status {
-
         return try self.impl.openImpl(io, path, writable, options);
     }
 
@@ -3070,7 +3082,6 @@ pub const BabyDBM = struct {
     }
 
     pub fn getSimple(self: *BabyDBM, allocator: std.mem.Allocator, io: std.Io, key: []const u8, default_value: []const u8) ![]const u8 {
-
         var buf: std.ArrayList(u8) = .empty;
         // buf is populated by self.get which uses self.allocator internally; deinit must match.
         defer buf.deinit(self.allocator);
@@ -3091,12 +3102,10 @@ pub const BabyDBM = struct {
     }
 
     pub fn remove(self: *BabyDBM, io: std.Io, key: []const u8) Status {
-
         return self.impl.remove(io, key);
     }
 
     pub fn append(self: *BabyDBM, io: std.Io, key: []const u8, value: []const u8, delim: []const u8) Status {
-
         return self.impl.append(io, key, value, delim);
     }
 
@@ -3215,12 +3224,10 @@ pub const BabyDBM = struct {
     }
 
     pub fn processFirst(self: *BabyDBM, io: std.Io, comptime P: type, proc: *P, writable: bool) Status {
-
         return self.impl.processFirst(io, P, proc, writable);
     }
 
     pub fn processEach(self: *BabyDBM, io: std.Io, comptime P: type, proc: *P, writable: bool) Status {
-
         return self.impl.processEach(io, P, proc, writable);
     }
 
@@ -3249,7 +3256,6 @@ pub const BabyDBM = struct {
     }
 
     pub fn synchronize(self: *BabyDBM, io: std.Io, hard: bool) Status {
-
         return self.impl.synchronize(io, hard);
     }
 
@@ -3391,7 +3397,6 @@ pub const BabyDBM = struct {
     }
 
     pub fn incrementSimple(self: *BabyDBM, io: std.Io, key: []const u8, delta: i64, initial: i64) i64 {
-
         var result: i64 = initial;
         _ = self.increment(io, key, delta, &result, initial);
         return result;
@@ -3487,7 +3492,6 @@ pub const BabyDBM = struct {
     /// Copies the backing file to dest_path, optionally syncing first.
     /// Returns NOT_IMPLEMENTED_ERROR when no backing file is open.
     pub fn copyFileData(self: *BabyDBM, io: std.Io, dest_path: []const u8, sync_hard: bool) Status {
-
         if (!self.isOpen()) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (sync_hard) {
             const st = self.synchronize(io, true);
@@ -3502,7 +3506,6 @@ pub const BabyDBM = struct {
 
     /// Renames a key. Reads old value, sets under new_key, removes old_key unless copying=true.
     pub fn rekey(self: *BabyDBM, io: std.Io, old_key: []const u8, new_key: []const u8, overwrite: bool, copying: bool) Status {
-
         if (!self.isOpen() or !self.isWritable())
             return Status.initMsg(.PRECONDITION_ERROR, "not writable");
 
@@ -4420,7 +4423,7 @@ test "BabyDBM: iterator moves take the locks on an unopened database" {
     var want: std.ArrayList(u8) = .empty;
     defer want.deinit(alloc);
     inline for (@typeInfo(Move).@"enum".field_values) |value| {
-        const move: Move = @enumFromInt(value);
+        const move: Move = @fromBackingInt(@intCast(value));
         try std.testing.expect(cur.jump(io, "c").isOk());
         Probe.reads = 0;
         Probe.unlocked = 0;

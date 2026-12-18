@@ -16,7 +16,6 @@ fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
     return buf[0..slice.len :0];
 }
 
-
 /// A database opened through the C API in a fresh std.testing.tmpDir, with
 /// the library initialised for its lifetime. Tests end with `try close()`,
 /// which checks tkrzw_close's status; `deinit` (deferred) releases the
@@ -353,12 +352,16 @@ test "compareExchange ABSENT to SET" {
     // exp_mode=0 (ABSENT), des_mode=2 (SET)
     const rc = c_api.tkrzw_compare_exchange(
         db.db,
-        key.ptr, key.len,
-        0,    // TKRZW_EXPECTED_ABSENT
-        null, 0,
-        2,    // TKRZW_DESIRED_SET
-        new_val.ptr, new_val.len,
-        null, null, // do not request actual_out
+        key.ptr,
+        key.len,
+        0, // TKRZW_EXPECTED_ABSENT
+        null,
+        0,
+        2, // TKRZW_DESIRED_SET
+        new_val.ptr,
+        new_val.len,
+        null,
+        null, // do not request actual_out
         &found_out,
     );
     try std.testing.expectEqual(@as(i32, 0), rc); // SUCCESS
@@ -424,7 +427,7 @@ test "tkrzw_set_lock_timeout_ns returns INFEASIBLE_ERROR on contended lock (#13,
     try std.testing.expectEqual(@as(i64, -1), c_api.tkrzw_get_lock_timeout_ns(null));
 
     const tkrzw_mod = @import("tkrzw_zig");
-    const infeasible: i32 = @intFromEnum(tkrzw_mod.Code.INFEASIBLE_ERROR);
+    const infeasible: i32 = @backingInt(tkrzw_mod.Code.INFEASIBLE_ERROR);
     const poly: *tkrzw_mod.PolyDBM = @ptrCast(@alignCast(db.db));
     const io = std.testing.io;
     {

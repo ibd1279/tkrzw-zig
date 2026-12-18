@@ -112,13 +112,13 @@ pub const StdFile = file.StdFile;
 pub const OpenOptions = file.OpenOptions;
 
 // Primary key comparators.
-pub const lexicalKeyComparator         = lib_common.lexicalKeyComparator;
-pub const lexicalCaseKeyComparator     = lib_common.lexicalCaseKeyComparator;
-pub const decimalKeyComparator         = lib_common.decimalKeyComparator;
-pub const hexadecimalKeyComparator     = lib_common.hexadecimalKeyComparator;
-pub const realNumberKeyComparator      = lib_common.realNumberKeyComparator;
+pub const lexicalKeyComparator = lib_common.lexicalKeyComparator;
+pub const lexicalCaseKeyComparator = lib_common.lexicalCaseKeyComparator;
+pub const decimalKeyComparator = lib_common.decimalKeyComparator;
+pub const hexadecimalKeyComparator = lib_common.hexadecimalKeyComparator;
+pub const realNumberKeyComparator = lib_common.realNumberKeyComparator;
 pub const signedBigEndianKeyComparator = lib_common.signedBigEndianKeyComparator;
-pub const floatBigEndianKeyComparator  = lib_common.floatBigEndianKeyComparator;
+pub const floatBigEndianKeyComparator = lib_common.floatBigEndianKeyComparator;
 
 // Pair key comparators for secondary indices.
 pub const pairLexicalKeyComparator = lib_common.pairLexicalKeyComparator;

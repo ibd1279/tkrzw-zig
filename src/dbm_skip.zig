@@ -71,10 +71,10 @@ const REC_MEM_FOOT: usize = 8;
 // ---------------------------------------------------------------------------
 
 pub const RestoreMode = enum(i32) {
-    restore_default   = 0,
-    restore_sync      = 1,
+    restore_default = 0,
+    restore_sync = 1,
     restore_read_only = 2,
-    restore_noop      = 3,
+    restore_noop = 3,
 };
 /// OR-able modifier: skip shortcut records during restore. Matches C++ RESTORE_NO_SHORTCUTS.
 pub const RESTORE_NO_SHORTCUTS: i32 = 1 << 16;
@@ -608,7 +608,7 @@ const SkipRecord = struct {
             self.body_buf = new_buf;
             self.key_ptr = new_buf[0..self.key_size];
             if (has_value) {
-                self.value_ptr = new_buf[self.key_size .. total_body_size];
+                self.value_ptr = new_buf[self.key_size..total_body_size];
             } else {
                 self.value_ptr = null;
             }
@@ -795,7 +795,6 @@ const SkipRecord = struct {
 /// most max_cached_records. Searches fill it under the shared lock, so each
 /// slot is set once with a compare-and-swap; it is replaced whenever the file
 /// changes (open, synchronize, clear, rebuild) under the exclusive lock.
-
 const SkipRecordCache = struct {
     cache_unit: i64,
     records: []std.atomic.Value(?*CachedBlob),
@@ -1109,7 +1108,7 @@ const RecordSorter = struct {
 
         // Create a new SkipRecord allocated on heap to persist beyond this function
         const new_rec = try self.allocator.create(SkipRecord);
-        new_rec.* = rec.*;  // Copy all fields including file reference
+        new_rec.* = rec.*; // Copy all fields including file reference
 
         const slot = SortSlot{
             .id = self.slots.items.len,
@@ -1845,14 +1844,14 @@ fn openAdvancedImpl(impl: *SkipDBMImpl, io: std.Io, path: []const u8, writable: 
         }
     }
 
-    if (!impl.healthy and writable and params.restore_mode != @intFromEnum(RestoreMode.restore_read_only) and params.restore_mode != @intFromEnum(RestoreMode.restore_noop)) {
+    if (!impl.healthy and writable and params.restore_mode != @backingInt(RestoreMode.restore_read_only) and params.restore_mode != @backingInt(RestoreMode.restore_noop)) {
         var restore_path_buf: [512]u8 = undefined;
         const restore_path = std.fmt.bufPrint(&restore_path_buf, "{s}.tmp.restore", .{path}) catch {
             _ = impl.file.close(io);
             return Status.init(.SYSTEM_ERROR);
         };
 
-        const restore_status = restoreDatabaseImpl( impl.allocator, io,path, restore_path);
+        const restore_status = restoreDatabaseImpl(impl.allocator, io, path, restore_path);
         if (restore_status.isOk()) {
             const rename_status = file_mod.renameFile(restore_path, path);
             if (rename_status.isOk()) {
@@ -2515,7 +2514,7 @@ fn cancelIteratorsImpl(impl: *SkipDBMImpl) void {
     }
 }
 
-fn restoreDatabaseImpl( allocator: std.mem.Allocator, io: std.Io,old_path: []const u8, new_path: []const u8) Status {
+fn restoreDatabaseImpl(allocator: std.mem.Allocator, io: std.Io, old_path: []const u8, new_path: []const u8) Status {
     const old_file_ptr = StdFile.create(allocator) catch {
         return Status.init(.SYSTEM_ERROR);
     };
@@ -2647,7 +2646,6 @@ fn restoreDatabaseImpl( allocator: std.mem.Allocator, io: std.Io,old_path: []con
 
     return saveMetadata(&impl, io, new_file, true);
 }
-
 
 fn getImpl(impl: *SkipDBMImpl, io: std.Io, key: []const u8, value_out: ?*std.ArrayList(u8)) Status {
     var rec = SkipRecord.init(impl.file, impl.offset_width, impl.step_unit, impl.max_level, impl.allocator);
@@ -2961,9 +2959,15 @@ pub const SkipDBM = struct {
                 oom: bool = false,
                 pub fn processFull(p: *@This(), key: []const u8, val: []const u8) RecordAction {
                     p.key_buf.clearRetainingCapacity();
-                    p.key_buf.appendSlice(p.alloc, key) catch { p.oom = true; return .noop; };
+                    p.key_buf.appendSlice(p.alloc, key) catch {
+                        p.oom = true;
+                        return .noop;
+                    };
                     p.val_buf.clearRetainingCapacity();
-                    p.val_buf.appendSlice(p.alloc, val) catch { p.oom = true; return .noop; };
+                    p.val_buf.appendSlice(p.alloc, val) catch {
+                        p.oom = true;
+                        return .noop;
+                    };
                     return .noop;
                 }
                 pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
@@ -3213,7 +3217,7 @@ pub const SkipDBM = struct {
         for (keys) |key| {
             var val_buf: std.ArrayList(u8) = .empty;
             defer val_buf.deinit(self.impl.allocator);
-            const st = self.get( io,key, &val_buf);
+            const st = self.get(io, key, &val_buf);
             if (st.isOk()) {
                 const duped_key = records.allocator.dupe(u8, key) catch
                     return Status.init(.SYSTEM_ERROR);
@@ -3244,7 +3248,7 @@ pub const SkipDBM = struct {
     ) Status {
         var status = Status.init(.SUCCESS);
         for (records) |r| {
-            const st = self.set( io,r[0], r[1], overwrite, null);
+            const st = self.set(io, r[0], r[1], overwrite, null);
             status.mergeFrom(st);
             if (!status.isOk() and status.code != .DUPLICATION_ERROR) break;
         }
@@ -3257,7 +3261,7 @@ pub const SkipDBM = struct {
     pub fn removeMulti(self: *SkipDBM, io: std.Io, keys: []const []const u8) Status {
         var status = Status.init(.SUCCESS);
         for (keys) |key| {
-            const st = self.remove( io,key, null);
+            const st = self.remove(io, key, null);
             status.mergeFrom(st);
             if (!status.isOk() and status.code != .NOT_FOUND_ERROR) break;
         }
@@ -3275,7 +3279,7 @@ pub const SkipDBM = struct {
     ) Status {
         var status = Status.init(.SUCCESS);
         for (records) |r| {
-            const st = self.append( io,r[0], r[1], delim);
+            const st = self.append(io, r[0], r[1], delim);
             status.mergeFrom(st);
             if (!status.isOk()) break;
         }
@@ -3460,7 +3464,10 @@ pub const SkipDBM = struct {
 
         if (self.impl.cache) |old_cache| old_cache.deinit();
         self.impl.cache = SkipRecordCache.init(
-            self.impl.step_unit, self.impl.max_cached_records, 0, self.impl.allocator,
+            self.impl.step_unit,
+            self.impl.max_cached_records,
+            0,
+            self.impl.allocator,
         ) catch null;
 
         return Status.init(.SUCCESS);
@@ -3521,7 +3528,10 @@ pub const SkipDBM = struct {
                         cancelIteratorsImpl(self.impl);
                         if (self.impl.cache) |old_cache| old_cache.deinit();
                         self.impl.cache = SkipRecordCache.init(
-                            self.impl.step_unit, self.impl.max_cached_records, self.impl.num_records, self.impl.allocator,
+                            self.impl.step_unit,
+                            self.impl.max_cached_records,
+                            self.impl.num_records,
+                            self.impl.allocator,
                         ) catch null;
                         _ = saveMetadata(self.impl, io, self.impl.file, false);
                         _ = prepareStorageImpl(self.impl, io);
@@ -3560,7 +3570,10 @@ pub const SkipDBM = struct {
             // cache sized for the new file, as synchronize does here.
             if (self.impl.cache) |old_cache| old_cache.deinit();
             self.impl.cache = SkipRecordCache.init(
-                self.impl.step_unit, self.impl.max_cached_records, self.impl.num_records, self.impl.allocator,
+                self.impl.step_unit,
+                self.impl.max_cached_records,
+                self.impl.num_records,
+                self.impl.allocator,
             ) catch null;
         }
         // The hard sync of sync_hard (file and directory) happened under the
@@ -3595,7 +3608,7 @@ pub const SkipDBM = struct {
     }
 
     pub fn synchronize(self: *SkipDBM, io: std.Io, hard: bool) Status {
-        return self.synchronizeAdvanced( io,hard, null);
+        return self.synchronizeAdvanced(io, hard, null);
     }
 
     pub fn synchronizeWithPolicy(self: *SkipDBM, io: std.Io, hard: bool, policy: thread_util.LockPolicy) Status {
@@ -3641,7 +3654,10 @@ pub const SkipDBM = struct {
 
         if (self.impl.cache) |old_cache| old_cache.deinit();
         self.impl.cache = SkipRecordCache.init(
-            self.impl.step_unit, self.impl.max_cached_records, self.impl.num_records, self.impl.allocator,
+            self.impl.step_unit,
+            self.impl.max_cached_records,
+            self.impl.num_records,
+            self.impl.allocator,
         ) catch null;
 
         return Status.init(.SUCCESS);
@@ -4067,7 +4083,6 @@ pub const SkipDBM = struct {
         return Cursor{ .impl = iter_impl, .allocator = self.allocator };
     }
 
-
     pub fn getUpdateLogger(self: *SkipDBM) ?*UpdateLogger {
         return self.impl.update_logger;
     }
@@ -4095,8 +4110,8 @@ pub const SkipDBM = struct {
         return Status.init(.SUCCESS);
     }
 
-    pub fn restoreDatabase( _allocator: std.mem.Allocator, io: std.Io,_old_path: []const u8, _new_path: []const u8) Status {
-        return restoreDatabaseImpl( _allocator, io,_old_path, _new_path);
+    pub fn restoreDatabase(_allocator: std.mem.Allocator, io: std.Io, _old_path: []const u8, _new_path: []const u8) Status {
+        return restoreDatabaseImpl(_allocator, io, _old_path, _new_path);
     }
 
     /// Atomically compare and conditionally exchange the value for a key.
@@ -4118,7 +4133,7 @@ pub const SkipDBM = struct {
             .found_out = found_out,
             .allocator = self.allocator,
         };
-        const multi_status = self.processMulti( io,ProcessorCompareExchange, &[_][]const u8{key}, &[_]*ProcessorCompareExchange{&proc}, true);
+        const multi_status = self.processMulti(io, ProcessorCompareExchange, &[_][]const u8{key}, &[_]*ProcessorCompareExchange{&proc}, true);
         if (!multi_status.isOk()) return multi_status;
         return status;
     }
@@ -4139,21 +4154,21 @@ pub const SkipDBM = struct {
             .current_out = current_out,
             .initial = initial,
         };
-        const multi_status = self.processMulti( io,ProcessorIncrement, &[_][]const u8{key}, &[_]*ProcessorIncrement{&proc}, true);
+        const multi_status = self.processMulti(io, ProcessorIncrement, &[_][]const u8{key}, &[_]*ProcessorIncrement{&proc}, true);
         if (!multi_status.isOk()) return multi_status;
         return status;
     }
 
     pub fn incrementSimple(self: *SkipDBM, io: std.Io, key: []const u8, delta: i64, initial: i64) i64 {
         var result: i64 = initial;
-        _ = self.increment( io,key, delta, &result, initial);
+        _ = self.increment(io, key, delta, &result, initial);
         return result;
     }
 
     pub fn getSimple(self: *SkipDBM, allocator: std.mem.Allocator, io: std.Io, key: []const u8, default_value: []const u8) ![]const u8 {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
-        const st = self.get( io,key, &buf);
+        const st = self.get(io, key, &buf);
         if (st.isOk()) return try allocator.dupe(u8, buf.items);
         return try allocator.dupe(u8, default_value);
     }
@@ -4193,7 +4208,7 @@ pub const SkipDBM = struct {
             const ts: u64 = base +% seq;
             var key_buf: [8]u8 = undefined;
             const key = str_util.intToStrBigEndian(ts, 8, &key_buf);
-            const st = self.set( io,key, value, false, null);
+            const st = self.set(io, key, value, false, null);
             if (st.code != .DUPLICATION_ERROR) {
                 if (key_out) |ko| {
                     ko.clearRetainingCapacity();
@@ -4256,7 +4271,7 @@ pub const SkipDBM = struct {
     pub fn copyFileData(self: *SkipDBM, io: std.Io, dest_path: []const u8, sync_hard: bool) Status {
         if (!self.isOpen()) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (sync_hard) {
-            const st = self.synchronize( io,true);
+            const st = self.synchronize(io, true);
             if (!st.isOk()) return st;
         }
         const src_path = self.getFilePathInternal();
@@ -4274,14 +4289,14 @@ pub const SkipDBM = struct {
         var value_list: std.ArrayList(u8) = .empty;
         defer value_list.deinit(self.allocator);
 
-        const st_get = self.get( io,old_key, &value_list);
+        const st_get = self.get(io, old_key, &value_list);
         if (!st_get.isOk()) return st_get;
 
-        const st_set = self.set( io,new_key, value_list.items, overwrite, null);
+        const st_set = self.set(io, new_key, value_list.items, overwrite, null);
         if (!st_set.isOk()) return st_set;
 
         if (!copying) {
-            _ = self.remove( io,old_key, null);
+            _ = self.remove(io, old_key, null);
         }
         return Status.init(.SUCCESS);
     }
@@ -4343,11 +4358,11 @@ pub const SkipDBM = struct {
         for (desired) |change| {
             switch (change.value) {
                 .remove => {
-                    const st = self.remove( io,change.key, null);
+                    const st = self.remove(io, change.key, null);
                     if (!st.isOk() and st.code != .NOT_FOUND_ERROR) return st;
                 },
                 .set => |new_val| {
-                    const st = self.set( io,change.key, new_val, true, null);
+                    const st = self.set(io, change.key, new_val, true, null);
                     if (!st.isOk()) return st;
                 },
                 .noop => {},
@@ -4543,7 +4558,7 @@ test "SkipDBM Phase 2: REMOVING_VALUE constant" {
 fn openSkipDB(alloc: std.mem.Allocator, path: []const u8) !SkipDBM {
     const std_file = try file_mod.StdFile.create(alloc);
     var db = try SkipDBM.init(std_file.asFile(), alloc, .{});
-    const st = db.openAdvanced( std.testing.io,path, true, .{}, .{ .insert_in_order = true });
+    const st = db.openAdvanced(std.testing.io, path, true, .{}, .{ .insert_in_order = true });
     if (!st.isOk()) {
         db.deinit(std.testing.io);
         return error.OpenFailed;
@@ -4574,7 +4589,7 @@ test "SkipDBM.append concatenation with delimiter" {
     // Write phase 1: set initial value and flush to disk.
     {
         var db = try openSkipDB(alloc, file_path);
-        try std.testing.expect(db.set( std.testing.io,"key1", "hello", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "key1", "hello", true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -4582,7 +4597,7 @@ test "SkipDBM.append concatenation with delimiter" {
     // Write phase 2: append reads "hello" from main file, writes "hello world" to sorted_file.
     {
         var db = try openSkipDB(alloc, file_path);
-        try std.testing.expect(db.append( std.testing.io,"key1", "world", " ").isOk());
+        try std.testing.expect(db.append(std.testing.io, "key1", "world", " ").isOk());
         // Upstream merges without a reducer keep every record of a key and
         // Get returns the oldest; the port keeps the last one. ReduceToLast
         // leaves only the new value in both, as upstream documents for
@@ -4600,7 +4615,7 @@ test "SkipDBM.append concatenation with delimiter" {
 
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(alloc);
-        try std.testing.expect(db.get( std.testing.io,"key1", &buf).isOk());
+        try std.testing.expect(db.get(std.testing.io, "key1", &buf).isOk());
         try std.testing.expectEqualStrings("hello world", buf.items);
 
         _ = db.close(std.testing.io);
@@ -4620,7 +4635,7 @@ test "SkipDBM.append creates new record when missing" {
     // Write phase: append to a key that doesn't exist yet.
     {
         var db = try openSkipDB(alloc, file_path);
-        try std.testing.expect(db.append( std.testing.io,"newkey", "first", "-").isOk());
+        try std.testing.expect(db.append(std.testing.io, "newkey", "first", "-").isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -4632,7 +4647,7 @@ test "SkipDBM.append creates new record when missing" {
 
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(alloc);
-        try std.testing.expect(db.get( std.testing.io,"newkey", &buf).isOk());
+        try std.testing.expect(db.get(std.testing.io, "newkey", &buf).isOk());
         try std.testing.expectEqualStrings("first", buf.items);
 
         _ = db.close(std.testing.io);
@@ -4652,9 +4667,9 @@ test "SkipDBM.processFirst invokes processor on first record" {
     // Write phase: insert records in sorted order so first = "aaa".
     {
         var db = try openSkipDB(alloc, file_path);
-        try std.testing.expect(db.set( std.testing.io,"aaa", "val_a", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"bbb", "val_b", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"ccc", "val_c", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "aaa", "val_a", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "bbb", "val_b", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "ccc", "val_c", true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -4682,13 +4697,14 @@ test "SkipDBM.processFirst invokes processor on first record" {
                 return .noop;
             }
             pub fn processEmpty(self: @This(), _key: []const u8) RecordAction {
-                _ = self; _ = _key;
+                _ = self;
+                _ = _key;
                 return .noop;
             }
         };
 
         var proc: Proc = .{ .key_buf = &visited_key, .key_len = &visited_key_len, .count = &call_count };
-        const st = db.processFirst( std.testing.io,Proc, &proc, false);
+        const st = db.processFirst(std.testing.io, Proc, &proc, false);
         try std.testing.expect(st.isOk());
         try std.testing.expectEqual(@as(i32, 1), call_count);
         // insert_in_order=true + sorted insertion → first record = "aaa"
@@ -4711,9 +4727,9 @@ test "SkipDBM.processEach visits all records" {
     // Write phase.
     {
         var db = try openSkipDB(alloc, file_path);
-        try std.testing.expect(db.set( std.testing.io,"k1", "v1", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"k2", "v2", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"k3", "v3", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "k1", "v1", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "k2", "v2", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "k3", "v3", true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -4729,7 +4745,7 @@ test "SkipDBM.processEach visits all records" {
         for ([_]bool{ false, true }) |writable| {
             var proc: TestEventProc = .{};
             defer proc.events.deinit(alloc);
-            const st = db.processEach( std.testing.io,TestEventProc, &proc, writable);
+            const st = db.processEach(std.testing.io, TestEventProc, &proc, writable);
             try std.testing.expect(st.isOk());
             try std.testing.expectEqualStrings("E;F k1=v1;F k2=v2;F k3=v3;E;", proc.events.items);
         }
@@ -4771,8 +4787,8 @@ test "SkipDBM.processMulti processes multiple keys" {
     // Write phase.
     {
         var db = try openSkipDB(alloc, file_path);
-        try std.testing.expect(db.set( std.testing.io,"x1", "val1", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"x2", "val2", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "x1", "val1", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "x2", "val2", true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -4789,7 +4805,7 @@ test "SkipDBM.processMulti processes multiple keys" {
         defer for (&procs) |*p| p.events.deinit(alloc);
         const keys = [_][]const u8{ "x1", "missing", "x2" };
         const proc_ptrs = [_]*TestEventProc{ &procs[0], &procs[1], &procs[2] };
-        const st = db.processMulti( std.testing.io,TestEventProc, &keys, &proc_ptrs, false);
+        const st = db.processMulti(std.testing.io, TestEventProc, &keys, &proc_ptrs, false);
         try std.testing.expect(st.isOk());
         try std.testing.expectEqualStrings("F x1=val1;", procs[0].events.items);
         try std.testing.expectEqualStrings("E missing;", procs[1].events.items);
@@ -4810,7 +4826,7 @@ test "SkipDBM.get: null value buffer returns SUCCESS on found key" {
 
     {
         var db = try openSkipDB(alloc, full_path);
-        _ = db.set( std.testing.io,"exists", "hello", true, null);
+        _ = db.set(std.testing.io, "exists", "hello", true, null);
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -4820,10 +4836,10 @@ test "SkipDBM.get: null value buffer returns SUCCESS on found key" {
         defer db.deinit(std.testing.io);
 
         // null value = existence check only
-        const present = db.get( std.testing.io,"exists", null);
+        const present = db.get(std.testing.io, "exists", null);
         try std.testing.expect(present.isOk());
 
-        const absent = db.get( std.testing.io,"missing", null);
+        const absent = db.get(std.testing.io, "missing", null);
         try std.testing.expect(absent.code == .NOT_FOUND_ERROR);
 
         _ = db.close(std.testing.io);
@@ -4845,7 +4861,7 @@ test "SkipDBM.compareExchange: match and exchange" {
 
     {
         var db = try openSkipDB(alloc, full_path);
-        try std.testing.expect(db.set( std.testing.io,"key", "foo", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "key", "foo", true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -4858,7 +4874,7 @@ test "SkipDBM.compareExchange: match and exchange" {
         defer actual_buf.deinit(alloc);
         var found: bool = false;
 
-        const st = db.compareExchange( std.testing.io,"key", .{ .exact = "foo" }, .{ .set = "bar" }, &actual_buf, &found);
+        const st = db.compareExchange(std.testing.io, "key", .{ .exact = "foo" }, .{ .set = "bar" }, &actual_buf, &found);
         try std.testing.expect(st.isOk());
         try std.testing.expect(found == true);
         try std.testing.expectEqualStrings("foo", actual_buf.items);
@@ -4877,7 +4893,7 @@ test "SkipDBM.compareExchange: match and exchange" {
         defer db.deinit(std.testing.io);
         var val_buf: std.ArrayList(u8) = .empty;
         defer val_buf.deinit(alloc);
-        const st = db.get( std.testing.io,"key", &val_buf);
+        const st = db.get(std.testing.io, "key", &val_buf);
         try std.testing.expect(st.isOk());
         try std.testing.expectEqualStrings("bar", val_buf.items);
         _ = db.close(std.testing.io);
@@ -4895,7 +4911,7 @@ test "SkipDBM.compareExchange: mismatch returns INFEASIBLE_ERROR" {
 
     {
         var db = try openSkipDB(alloc, full_path);
-        try std.testing.expect(db.set( std.testing.io,"key", "old", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "key", "old", true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -4908,7 +4924,7 @@ test "SkipDBM.compareExchange: mismatch returns INFEASIBLE_ERROR" {
         defer actual_buf.deinit(alloc);
         var found: bool = false;
 
-        const st = db.compareExchange( std.testing.io,"key", .{ .exact = "wrong" }, .{ .set = "new" }, &actual_buf, &found);
+        const st = db.compareExchange(std.testing.io, "key", .{ .exact = "wrong" }, .{ .set = "new" }, &actual_buf, &found);
         try std.testing.expectEqual(Code.INFEASIBLE_ERROR, st.code);
         try std.testing.expect(found == true);
         try std.testing.expectEqualStrings("old", actual_buf.items);
@@ -4921,7 +4937,7 @@ test "SkipDBM.compareExchange: mismatch returns INFEASIBLE_ERROR" {
         defer db.deinit(std.testing.io);
         var val_buf: std.ArrayList(u8) = .empty;
         defer val_buf.deinit(alloc);
-        const st = db.get( std.testing.io,"key", &val_buf);
+        const st = db.get(std.testing.io, "key", &val_buf);
         try std.testing.expect(st.isOk());
         try std.testing.expectEqualStrings("old", val_buf.items);
         _ = db.close(std.testing.io);
@@ -4940,7 +4956,7 @@ test "SkipDBM.compareExchange: absent creates record" {
     {
         var db = try openSkipDB(alloc, full_path);
         var found: bool = false;
-        const st = db.compareExchange( std.testing.io,"newkey", .absent, .{ .set = "v" }, null, &found);
+        const st = db.compareExchange(std.testing.io, "newkey", .absent, .{ .set = "v" }, null, &found);
         try std.testing.expect(st.isOk());
         try std.testing.expect(found == false);
         _ = db.close(std.testing.io);
@@ -4952,7 +4968,7 @@ test "SkipDBM.compareExchange: absent creates record" {
         defer db.deinit(std.testing.io);
         var val_buf: std.ArrayList(u8) = .empty;
         defer val_buf.deinit(alloc);
-        const st = db.get( std.testing.io,"newkey", &val_buf);
+        const st = db.get(std.testing.io, "newkey", &val_buf);
         try std.testing.expect(st.isOk());
         try std.testing.expectEqualStrings("v", val_buf.items);
         _ = db.close(std.testing.io);
@@ -4971,7 +4987,7 @@ test "SkipDBM.compareExchange: absent noop on missing key" {
     {
         var db = try openSkipDB(alloc, full_path);
         var found: bool = false;
-        const st = db.compareExchange( std.testing.io,"missing", .absent, .noop, null, &found);
+        const st = db.compareExchange(std.testing.io, "missing", .absent, .noop, null, &found);
         try std.testing.expect(st.isOk());
         try std.testing.expect(found == false);
         _ = db.close(std.testing.io);
@@ -4981,7 +4997,7 @@ test "SkipDBM.compareExchange: absent noop on missing key" {
     {
         var db = try openSkipDB(alloc, full_path);
         defer db.deinit(std.testing.io);
-        const st = db.get( std.testing.io,"missing", null);
+        const st = db.get(std.testing.io, "missing", null);
         try std.testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
         _ = db.close(std.testing.io);
     }
@@ -4998,7 +5014,7 @@ test "SkipDBM.compareExchange: any probe reads without writing" {
 
     {
         var db = try openSkipDB(alloc, full_path);
-        try std.testing.expect(db.set( std.testing.io,"key", "val", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "key", "val", true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -5011,7 +5027,7 @@ test "SkipDBM.compareExchange: any probe reads without writing" {
         defer actual_buf.deinit(alloc);
         var found: bool = false;
 
-        const st = db.compareExchange( std.testing.io,"key", .any, .noop, &actual_buf, &found);
+        const st = db.compareExchange(std.testing.io, "key", .any, .noop, &actual_buf, &found);
         try std.testing.expect(st.isOk());
         try std.testing.expect(found == true);
         try std.testing.expectEqualStrings("val", actual_buf.items);
@@ -5024,7 +5040,7 @@ test "SkipDBM.compareExchange: any probe reads without writing" {
         defer db.deinit(std.testing.io);
         var val_buf: std.ArrayList(u8) = .empty;
         defer val_buf.deinit(alloc);
-        const st = db.get( std.testing.io,"key", &val_buf);
+        const st = db.get(std.testing.io, "key", &val_buf);
         try std.testing.expect(st.isOk());
         try std.testing.expectEqualStrings("val", val_buf.items);
         _ = db.close(std.testing.io);
@@ -5042,14 +5058,14 @@ test "SkipDBM.compareExchange: desired remove deletes record" {
 
     {
         var db = try openSkipDB(alloc, full_path);
-        try std.testing.expect(db.set( std.testing.io,"key", "foo", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "key", "foo", true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
 
     {
         var db = try openSkipDB(alloc, full_path);
-        const st = db.compareExchange( std.testing.io,"key", .{ .exact = "foo" }, .remove, null, null);
+        const st = db.compareExchange(std.testing.io, "key", .{ .exact = "foo" }, .remove, null, null);
         try std.testing.expect(st.isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
@@ -5058,7 +5074,7 @@ test "SkipDBM.compareExchange: desired remove deletes record" {
     {
         var db = try openSkipDB(alloc, full_path);
         defer db.deinit(std.testing.io);
-        const st = db.get( std.testing.io,"key", null);
+        const st = db.get(std.testing.io, "key", null);
         try std.testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
         _ = db.close(std.testing.io);
     }
@@ -5075,7 +5091,7 @@ test "SkipDBM.compareExchange: absent fails when key exists" {
 
     {
         var db = try openSkipDB(alloc, full_path);
-        try std.testing.expect(db.set( std.testing.io,"key", "x", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "key", "x", true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -5088,7 +5104,7 @@ test "SkipDBM.compareExchange: absent fails when key exists" {
         defer actual_buf.deinit(alloc);
         var found: bool = false;
 
-        const st = db.compareExchange( std.testing.io,"key", .absent, .{ .set = "y" }, &actual_buf, &found);
+        const st = db.compareExchange(std.testing.io, "key", .absent, .{ .set = "y" }, &actual_buf, &found);
         try std.testing.expectEqual(Code.INFEASIBLE_ERROR, st.code);
         try std.testing.expect(found == true);
         try std.testing.expectEqualStrings("x", actual_buf.items);
@@ -5109,7 +5125,7 @@ test "SkipDBM.increment: fresh key uses initial+delta" {
     {
         var db = try openSkipDB(alloc, full_path);
         var current: i64 = 0;
-        const st = db.increment( std.testing.io,"counter", 3, &current, 10);
+        const st = db.increment(std.testing.io, "counter", 3, &current, 10);
         try std.testing.expect(st.isOk());
         try std.testing.expectEqual(@as(i64, 13), current);
         _ = db.close(std.testing.io);
@@ -5121,7 +5137,7 @@ test "SkipDBM.increment: fresh key uses initial+delta" {
         defer db.deinit(std.testing.io);
         var val_buf: std.ArrayList(u8) = .empty;
         defer val_buf.deinit(alloc);
-        const st = db.get( std.testing.io,"counter", &val_buf);
+        const st = db.get(std.testing.io, "counter", &val_buf);
         try std.testing.expect(st.isOk());
         try std.testing.expectEqual(@as(usize, 8), val_buf.items.len);
         const decoded = @as(i64, @bitCast(str_util.strToIntBigEndian(val_buf.items)));
@@ -5143,7 +5159,7 @@ test "SkipDBM.increment: existing key adds delta" {
         var db = try openSkipDB(alloc, full_path);
         var buf: [8]u8 = undefined;
         const enc = str_util.intToStrBigEndian(@as(u64, @bitCast(@as(i64, 10))), 8, &buf);
-        try std.testing.expect(db.set( std.testing.io,"counter", enc, true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "counter", enc, true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -5153,7 +5169,7 @@ test "SkipDBM.increment: existing key adds delta" {
         defer db.deinit(std.testing.io);
 
         var current: i64 = 0;
-        const st = db.increment( std.testing.io,"counter", 5, &current, 0);
+        const st = db.increment(std.testing.io, "counter", 5, &current, 0);
         try std.testing.expect(st.isOk());
         try std.testing.expectEqual(@as(i64, 15), current);
         // Upstream merges without a reducer keep every record of a key and
@@ -5170,7 +5186,7 @@ test "SkipDBM.increment: existing key adds delta" {
         defer db.deinit(std.testing.io);
         var val_buf: std.ArrayList(u8) = .empty;
         defer val_buf.deinit(alloc);
-        const st = db.get( std.testing.io,"counter", &val_buf);
+        const st = db.get(std.testing.io, "counter", &val_buf);
         try std.testing.expect(st.isOk());
         // Upstream C++: 00 00 00 00 00 00 00 0f (scratch/tq-skip/oracle_crud2.cc).
         try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 15 }, val_buf.items);
@@ -5191,7 +5207,7 @@ test "SkipDBM.increment: INT64MIN probe reads without writing" {
         var db = try openSkipDB(alloc, full_path);
         var buf: [8]u8 = undefined;
         const enc = str_util.intToStrBigEndian(@as(u64, @bitCast(@as(i64, 7))), 8, &buf);
-        try std.testing.expect(db.set( std.testing.io,"counter", enc, true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "counter", enc, true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -5201,7 +5217,7 @@ test "SkipDBM.increment: INT64MIN probe reads without writing" {
         defer db.deinit(std.testing.io);
 
         var current: i64 = 0;
-        const st = db.increment( std.testing.io,"counter", lib_common.INT64MIN, &current, 0);
+        const st = db.increment(std.testing.io, "counter", lib_common.INT64MIN, &current, 0);
         try std.testing.expect(st.isOk());
         try std.testing.expectEqual(@as(i64, 7), current);
 
@@ -5213,7 +5229,7 @@ test "SkipDBM.increment: INT64MIN probe reads without writing" {
         defer db.deinit(std.testing.io);
         var val_buf: std.ArrayList(u8) = .empty;
         defer val_buf.deinit(alloc);
-        const st = db.get( std.testing.io,"counter", &val_buf);
+        const st = db.get(std.testing.io, "counter", &val_buf);
         try std.testing.expect(st.isOk());
         const decoded = @as(i64, @bitCast(str_util.strToIntBigEndian(val_buf.items)));
         try std.testing.expectEqual(@as(i64, 7), decoded);
@@ -5233,7 +5249,7 @@ test "SkipDBM.increment: INT64MIN probe on missing key returns initial" {
     {
         var db = try openSkipDB(alloc, full_path);
         var current: i64 = 0;
-        const st = db.increment( std.testing.io,"missing", lib_common.INT64MIN, &current, 42);
+        const st = db.increment(std.testing.io, "missing", lib_common.INT64MIN, &current, 42);
         try std.testing.expect(st.isOk());
         try std.testing.expectEqual(@as(i64, 42), current);
         _ = db.close(std.testing.io);
@@ -5243,7 +5259,7 @@ test "SkipDBM.increment: INT64MIN probe on missing key returns initial" {
     {
         var db = try openSkipDB(alloc, full_path);
         defer db.deinit(std.testing.io);
-        const st = db.get( std.testing.io,"missing", null);
+        const st = db.get(std.testing.io, "missing", null);
         try std.testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
         _ = db.close(std.testing.io);
     }
@@ -5260,9 +5276,9 @@ test "SkipDBM.popFirst: returns and removes first record" {
 
     {
         var db = try openSkipDB(alloc, full_path);
-        try std.testing.expect(db.set( std.testing.io,"a", "val_a", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"b", "val_b", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"c", "val_c", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "a", "val_a", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "b", "val_b", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "c", "val_c", true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -5276,7 +5292,7 @@ test "SkipDBM.popFirst: returns and removes first record" {
         var val_buf: std.ArrayList(u8) = .empty;
         defer val_buf.deinit(alloc);
 
-        const st = db.popFirst( std.testing.io,&key_buf, &val_buf);
+        const st = db.popFirst(std.testing.io, &key_buf, &val_buf);
         try std.testing.expect(st.isOk());
         // After opening existing DB, first should be lexicographically first
         try std.testing.expectEqualStrings("a", key_buf.items);
@@ -5291,7 +5307,7 @@ test "SkipDBM.popFirst: returns and removes first record" {
         defer db.deinit(std.testing.io);
         var key_buf: std.ArrayList(u8) = .empty;
         defer key_buf.deinit(alloc);
-        try std.testing.expect(db.popFirst( std.testing.io,&key_buf, null).isOk());
+        try std.testing.expect(db.popFirst(std.testing.io, &key_buf, null).isOk());
         try std.testing.expectEqualStrings("b", key_buf.items);
         _ = db.close(std.testing.io);
     }
@@ -5301,11 +5317,11 @@ test "SkipDBM.popFirst: returns and removes first record" {
     {
         var db = try openSkipDB(alloc, full_path);
         defer db.deinit(std.testing.io);
-        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"a", null).code);
-        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"b", null).code);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(std.testing.io, "a", null).code);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(std.testing.io, "b", null).code);
         var val_buf: std.ArrayList(u8) = .empty;
         defer val_buf.deinit(alloc);
-        try std.testing.expect(db.get( std.testing.io,"c", &val_buf).isOk());
+        try std.testing.expect(db.get(std.testing.io, "c", &val_buf).isOk());
         try std.testing.expectEqualStrings("val_c", val_buf.items);
         _ = db.close(std.testing.io);
     }
@@ -5322,7 +5338,7 @@ test "SkipDBM.popFirst: empty returns NOT_FOUND_ERROR" {
 
     {
         var db = try openSkipDB(alloc, full_path);
-        const st = db.popFirst( std.testing.io,null, null);
+        const st = db.popFirst(std.testing.io, null, null);
         try std.testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
@@ -5348,8 +5364,8 @@ test "SkipDBM.pushLast: two pushes generate different keys" {
         var key2: std.ArrayList(u8) = .empty;
         defer key2.deinit(alloc);
 
-        const st1 = db.pushLast( std.testing.io,"a", 1000.0, &key1);
-        const st2 = db.pushLast( std.testing.io,"b", 2000.0, &key2);
+        const st1 = db.pushLast(std.testing.io, "a", 1000.0, &key1);
+        const st2 = db.pushLast(std.testing.io, "b", 2000.0, &key2);
 
         try std.testing.expect(st1.isOk());
         try std.testing.expect(st2.isOk());
@@ -5374,8 +5390,8 @@ test "SkipDBM.pushLast: two pushes generate different keys" {
         var val2: std.ArrayList(u8) = .empty;
         defer val2.deinit(alloc);
 
-        const st1 = db.get( std.testing.io,&key1_data, &val1);
-        const st2 = db.get( std.testing.io,&key2_data, &val2);
+        const st1 = db.get(std.testing.io, &key1_data, &val1);
+        const st2 = db.get(std.testing.io, &key2_data, &val2);
 
         try std.testing.expect(st1.isOk());
         try std.testing.expect(st2.isOk());
@@ -5400,7 +5416,7 @@ test "SkipDBM.pushLast: pop-after-push round-trips value" {
         var key_buf: std.ArrayList(u8) = .empty;
         defer key_buf.deinit(alloc);
 
-        const st = db.pushLast( std.testing.io,"round-trip", -1, &key_buf);
+        const st = db.pushLast(std.testing.io, "round-trip", -1, &key_buf);
         try std.testing.expect(st.isOk());
 
         _ = db.close(std.testing.io);
@@ -5416,7 +5432,7 @@ test "SkipDBM.pushLast: pop-after-push round-trips value" {
         var val_buf: std.ArrayList(u8) = .empty;
         defer val_buf.deinit(alloc);
 
-        const st = db.popFirst( std.testing.io,&key_buf, &val_buf);
+        const st = db.popFirst(std.testing.io, &key_buf, &val_buf);
         try std.testing.expect(st.isOk());
         try std.testing.expectEqualStrings("round-trip", val_buf.items);
 
@@ -5525,7 +5541,7 @@ test "SkipDBM: open/close lifecycle and isOpen" {
     defer db.deinit(std.testing.io);
 
     try std.testing.expect(!db.isOpen());
-    try std.testing.expect(db.open( std.testing.io,file_path, true, .{}).isOk());
+    try std.testing.expect(db.open(std.testing.io, file_path, true, .{}).isOk());
     try std.testing.expect(db.isOpen());
     try std.testing.expect(db.close(std.testing.io).isOk());
     try std.testing.expect(!db.isOpen());
@@ -5555,11 +5571,11 @@ test "SkipDBM: set, get, remove, countSimple" {
     // Write phase: insert two records and verify in-memory count.
     {
         var db = try openSkipDB(alloc, file_path);
-        try std.testing.expect(db.set( std.testing.io,"alpha", "one", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"beta", "two", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "alpha", "one", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "beta", "two", true, null).isOk());
         try std.testing.expectEqual(@as(i64, 2), db.countSimple());
         // missing key is not found even before the merge.
-        try std.testing.expect(db.get( std.testing.io,"missing", null).code == .NOT_FOUND_ERROR);
+        try std.testing.expect(db.get(std.testing.io, "missing", null).code == .NOT_FOUND_ERROR);
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -5571,11 +5587,11 @@ test "SkipDBM: set, get, remove, countSimple" {
     {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
-        try std.testing.expect(db.get( std.testing.io,"alpha", &val).isOk());
+        try std.testing.expect(db.get(std.testing.io, "alpha", &val).isOk());
         try std.testing.expectEqualStrings("one", val.items);
-        try std.testing.expect(db.get( std.testing.io,"beta", &val).isOk());
+        try std.testing.expect(db.get(std.testing.io, "beta", &val).isOk());
         try std.testing.expectEqualStrings("two", val.items);
-        try std.testing.expect(db.remove( std.testing.io,"alpha", null).isOk());
+        try std.testing.expect(db.remove(std.testing.io, "alpha", null).isOk());
         try std.testing.expect(db.close(std.testing.io).isOk());
     }
 
@@ -5584,10 +5600,10 @@ test "SkipDBM: set, get, remove, countSimple" {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
 
-        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"alpha", null).code);
-        try std.testing.expect(db.get( std.testing.io,"beta", &val).isOk());
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(std.testing.io, "alpha", null).code);
+        try std.testing.expect(db.get(std.testing.io, "beta", &val).isOk());
         try std.testing.expectEqualStrings("two", val.items);
-        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"missing", null).code);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(std.testing.io, "missing", null).code);
         try std.testing.expectEqual(@as(i64, 1), db.countSimple());
 
         _ = db.close(std.testing.io);
@@ -5607,9 +5623,9 @@ test "SkipDBM: iterator forward traversal" {
     // Write phase: insert three records in lexicographic order, then close to flush.
     {
         var db = try openSkipDB(alloc, file_path);
-        try std.testing.expect(db.set( std.testing.io,"aaa", "v1", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"bbb", "v2", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"ccc", "v3", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "aaa", "v1", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "bbb", "v2", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "ccc", "v3", true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -5632,7 +5648,7 @@ test "SkipDBM: iterator forward traversal" {
         var value: std.ArrayList(u8) = .empty;
         defer value.deinit(alloc);
         for (0..4) |_| {
-            const st = iter.get( std.testing.io,&key, &value);
+            const st = iter.get(std.testing.io, &key, &value);
             if (st.code == .NOT_FOUND_ERROR) break;
             try std.testing.expect(st.isOk());
             try seen.print(alloc, "{s}={s};", .{ key.items, value.items });
@@ -5657,9 +5673,9 @@ test "SkipDBM: Zig-style Iterator iterate()" {
     // Write phase: insert records and flush.
     {
         var db = try openSkipDB(alloc, file_path);
-        try std.testing.expect(db.set( std.testing.io,"aaa", "v1", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"bbb", "v2", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"ccc", "v3", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "aaa", "v1", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "bbb", "v2", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "ccc", "v3", true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -5698,9 +5714,9 @@ test "SkipDBM: Zig-style Iterator iterateFrom starts at the key" {
     // Write phase: insert records and flush.
     {
         var db = try openSkipDB(alloc, file_path);
-        try std.testing.expect(db.set( std.testing.io,"aaa", "v1", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"bbb", "v2", true, null).isOk());
-        try std.testing.expect(db.set( std.testing.io,"ccc", "v3", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "aaa", "v1", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "bbb", "v2", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "ccc", "v3", true, null).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -5711,7 +5727,7 @@ test "SkipDBM: Zig-style Iterator iterateFrom starts at the key" {
         var db = try openSkipDB(alloc, file_path);
         defer db.deinit(std.testing.io);
 
-        var iter = try db.iterateFrom( alloc, std.testing.io,"bbb");
+        var iter = try db.iterateFrom(alloc, std.testing.io, "bbb");
         defer iter.deinit(std.testing.io);
 
         var seen: std.ArrayList(u8) = .empty;
@@ -5795,11 +5811,11 @@ test "SkipDBM: UpdateLogger integration" {
         db.setUpdateLogger(&mock_logger);
         try std.testing.expect(db.getUpdateLogger() == &mock_logger);
 
-        try std.testing.expect(db.set( std.testing.io,"key1", "val1", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "key1", "val1", true, null).isOk());
         try std.testing.expectEqual([3]i32{ 1, 0, 0 }, Counts.of(mock_ctx));
-        try std.testing.expect(db.append( std.testing.io,"key1", "x", ",").isOk());
+        try std.testing.expect(db.append(std.testing.io, "key1", "x", ",").isOk());
         try std.testing.expectEqual([3]i32{ 2, 0, 0 }, Counts.of(mock_ctx));
-        try std.testing.expect(db.remove( std.testing.io,"key1", null).isOk());
+        try std.testing.expect(db.remove(std.testing.io, "key1", null).isOk());
         try std.testing.expectEqual([3]i32{ 2, 1, 0 }, Counts.of(mock_ctx));
 
         try std.testing.expect(db.close(std.testing.io).isOk());
@@ -5821,7 +5837,7 @@ test "SkipDBM: UpdateLogger integration" {
         };
         db.impl.update_logger = &mock_logger;
 
-        try std.testing.expect(db.set( std.testing.io,"key2", "val2", true, null).isOk());
+        try std.testing.expect(db.set(std.testing.io, "key2", "val2", true, null).isOk());
         try std.testing.expect(db.clear(std.testing.io).isOk());
         try std.testing.expectEqual([3]i32{ 1, 0, 1 }, Counts.of(mock_ctx));
         try std.testing.expect(db.close(std.testing.io).isOk());
@@ -5853,7 +5869,7 @@ test "SkipDBM.*Multi: bulk set/get/remove/append" {
     // Write phase: setMulti then close to flush to main file.
     {
         var db = try openSkipDB(alloc, file_path);
-        try std.testing.expect(db.setMulti( std.testing.io,&pairs, true).isOk());
+        try std.testing.expect(db.setMulti(std.testing.io, &pairs, true).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -5873,7 +5889,7 @@ test "SkipDBM.*Multi: bulk set/get/remove/append" {
         }
         // Upstream C++: NOT_FOUND_ERROR with key1=val1 and key2=val2
         // (scratch/tq-skip/oracle_crud2.cc).
-        const get_st = db.getMulti( std.testing.io,&.{ "key1", "key2", "missing" }, &records);
+        const get_st = db.getMulti(std.testing.io, &.{ "key1", "key2", "missing" }, &records);
         try std.testing.expectEqual(Code.NOT_FOUND_ERROR, get_st.code);
         try std.testing.expectEqual(@as(usize, 2), records.count());
         try std.testing.expectEqualStrings("val1", records.get("key1").?);
@@ -5886,7 +5902,7 @@ test "SkipDBM.*Multi: bulk set/get/remove/append" {
     // Remove phase: removeMulti then close to flush tombstones.
     {
         var db = try openSkipDB(alloc, file_path);
-        try std.testing.expect(db.removeMulti( std.testing.io,&.{ "key1", "key2" }).isOk());
+        try std.testing.expect(db.removeMulti(std.testing.io, &.{ "key1", "key2" }).isOk());
         _ = db.close(std.testing.io);
         db.deinit(std.testing.io);
     }
@@ -5895,14 +5911,14 @@ test "SkipDBM.*Multi: bulk set/get/remove/append" {
     // NOT_FOUND, key3 "val3"), then appendMulti and close to flush.
     {
         var db = try openSkipDB(alloc, file_path);
-        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"key1", null).code);
-        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get( std.testing.io,"key2", null).code);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(std.testing.io, "key1", null).code);
+        try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(std.testing.io, "key2", null).code);
         var key3: std.ArrayList(u8) = .empty;
         defer key3.deinit(alloc);
-        try std.testing.expect(db.get( std.testing.io,"key3", &key3).isOk());
+        try std.testing.expect(db.get(std.testing.io, "key3", &key3).isOk());
         try std.testing.expectEqualStrings("val3", key3.items);
         const app = [_][2][]const u8{.{ "key3", "_appended" }};
-        try std.testing.expect(db.appendMulti( std.testing.io,&app, "").isOk());
+        try std.testing.expect(db.appendMulti(std.testing.io, &app, "").isOk());
         // Upstream merges without a reducer keep every record of a key and
         // Get returns the oldest; the port keeps the last one. ReduceToLast
         // leaves only the new value in both, as upstream documents for
@@ -5920,7 +5936,7 @@ test "SkipDBM.*Multi: bulk set/get/remove/append" {
         var val_buf: std.ArrayList(u8) = .empty;
         defer val_buf.deinit(alloc);
         // Upstream C++: key3 "val3_appended" is the only record.
-        try std.testing.expect(db.get( std.testing.io,"key3", &val_buf).isOk());
+        try std.testing.expect(db.get(std.testing.io, "key3", &val_buf).isOk());
         try std.testing.expectEqualStrings("val3_appended", val_buf.items);
         try std.testing.expectEqual(@as(i64, 1), db.countSimple());
 
@@ -6531,8 +6547,8 @@ test "SkipDBM: rebuild resolves out-of-range tuning as C++ does" {
             ost.isOk() and re_count == n and re_wrong == 0 and std.mem.eql(u8, &c.want, &re_got);
         if (!ok) failures += 1;
         if (!ok) std.debug.print("{d}/{d}/{d}: rebuild {any} tuning {d}/{d}/{d} (C++ {d}/{d}/{d}) wrong {d}; reopen {any} count {d} wrong {d}{s}\n", .{
-            c.req[0], c.req[1], c.req[2], st.code, got[0], got[1], got[2], c.want[0], c.want[1], c.want[2],
-            wrong, ost.code, re_count, re_wrong, if (ok) "" else "  <-- differs",
+            c.req[0], c.req[1], c.req[2], st.code,  got[0],                          got[1], got[2], c.want[0], c.want[1], c.want[2],
+            wrong,    ost.code, re_count, re_wrong, if (ok) "" else "  <-- differs",
         });
     }
     try std.testing.expectEqual(@as(usize, 0), failures);
