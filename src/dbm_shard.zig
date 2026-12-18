@@ -28,6 +28,11 @@ pub const OpenOptionsPoly = dbm_poly_mod.OpenOptionsPoly;
 pub const BackendType = dbm_poly_mod.BackendType;
 pub const Io = std.Io;
 
+/// Test hook, null outside tests. Fired by clear/synchronize/rebuild with the
+/// LockPolicy they pass to each shard, so a test can check that all shards
+/// share one deadline without timing the operation.
+var cross_shard_policy_hook: ?*const fn (shard_index: usize, policy: thread_util.LockPolicy) void = null;
+
 pub const RecordAction = dbm_mod.RecordAction;
 pub const CompareExpected = dbm_mod.CompareExpected;
 pub const CompareDesired = dbm_mod.CompareDesired;
@@ -158,6 +163,14 @@ pub const ShardDBM = struct {
 
     fn lockPolicy(self: *const Self, io: std.Io) thread_util.LockPolicy {
         return thread_util.LockPolicy.fromTimeoutNs(io, self.lock_timeout_ns.load(.monotonic));
+    }
+
+    /// Fires `cross_shard_policy_hook` (tests only) with the policy a
+    /// cross-shard operation is about to pass to shard `index`.
+    fn atShardPolicy(index: usize, policy: thread_util.LockPolicy) void {
+        if (@import("builtin").is_test) {
+            if (cross_shard_policy_hook) |hook| hook(index, policy);
+        }
     }
     /// Returns the shard index for a given key using secondary hash.
     pub fn getShardIndex(self: *const Self, key: []const u8) usize {
@@ -416,7 +429,8 @@ pub const ShardDBM = struct {
         }
         const policy = self.lockPolicy(io);
         var status = Status.init(.SUCCESS);
-        for (self.shards) |*shard| {
+        for (self.shards, 0..) |*shard, i| {
+            atShardPolicy(i, policy);
             status.mergeFrom(shard.clearWithPolicy(io, policy));
         }
         return status;
@@ -667,7 +681,8 @@ pub const ShardDBM = struct {
         }
         const policy = self.lockPolicy(io);
         var status = Status.init(.SUCCESS);
-        for (self.shards) |*shard| {
+        for (self.shards, 0..) |*shard, i| {
+            atShardPolicy(i, policy);
             status.mergeFrom(shard.synchronizeWithPolicy(io, hard, policy));
         }
         return status;
@@ -681,7 +696,8 @@ pub const ShardDBM = struct {
         }
         const policy = self.lockPolicy(io);
         var status = Status.init(.SUCCESS);
-        for (self.shards) |*shard| {
+        for (self.shards, 0..) |*shard, i| {
+            atShardPolicy(i, policy);
             status.mergeFrom(shard.rebuildWithPolicy(io, policy));
         }
         return status;
@@ -2565,22 +2581,83 @@ test "ShardDBM: setLockTimeoutNs propagates across shards and shares deadline bu
     defer alloc.free(got);
     try std.testing.expectEqualStrings("v1", got);
 
-    // Shared deadline budget: hold every shard's lock and time synchronize
-    // with timeout T. One deadline computed up front expires once (~T total,
-    // later shards see an already-passed deadline). A fresh per-shard budget
-    // would take ~num_shards * T. The 2.5 * T bound sits between the two with
-    // margin for scheduler noise on either side.
-    const budget_ns: i64 = 50_000_000;
+    // Shared deadline budget: clear, synchronize and rebuild must compute one
+    // LockPolicy up front and pass that same value to every shard, so later
+    // shards spend what is left of one budget instead of getting a fresh one.
+    // The hook records each policy handed to a shard. It also waits for the
+    // monotonic clock to tick, so a per-shard fresh policy (computed after the
+    // previous shard's hook returned) would always get a different deadline.
+    const Recorder = struct {
+        var policies: [8]thread_util.LockPolicy = undefined;
+        var indices: [8]usize = undefined;
+        var n: usize = 0;
+
+        fn hook(shard_index: usize, policy: thread_util.LockPolicy) void {
+            if (n < policies.len) {
+                policies[n] = policy;
+                indices[n] = shard_index;
+            }
+            n += 1;
+            const t = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+            while (std.Io.Clock.awake.now(std.testing.io).nanoseconds == t) {}
+        }
+
+        /// Every shard, in order, received a policy identical to the first.
+        fn expectShared(num_shards: usize) !thread_util.LockPolicy {
+            try std.testing.expectEqual(num_shards, n);
+            for (0..n) |i| {
+                try std.testing.expectEqual(i, indices[i]);
+                try std.testing.expectEqual(policies[0], policies[i]);
+            }
+            n = 0;
+            return policies[0];
+        }
+    };
+    cross_shard_policy_hook = Recorder.hook;
+    defer cross_shard_policy_hook = null;
+    Recorder.n = 0;
+
+    const budget_ns: i64 = 1_000_000;
     db.setLockTimeoutNs(budget_ns);
+    const num_shards = db.shards.len;
+    try std.testing.expect(num_shards >= 4);
+    const Op = enum { clear, synchronize, rebuild };
+    for ([_]Op{ .clear, .synchronize, .rebuild }) |op| {
+        const before: i96 = std.Io.Clock.awake.now(io).nanoseconds;
+        const st = switch (op) {
+            .clear => db.clear(io),
+            .synchronize => db.synchronize(io, false),
+            .rebuild => db.rebuild(io),
+        };
+        const after: i96 = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectEqual(Code.SUCCESS, st.code);
+        const policy = try Recorder.expectShared(num_shards);
+        // The one deadline is the budget measured from the start of the call.
+        try std.testing.expect(policy == .deadline_ns);
+        try std.testing.expect(policy.deadline_ns >= before + budget_ns);
+        try std.testing.expect(policy.deadline_ns <= after + budget_ns);
+    }
+
+    // With every shard's lock held, the shared deadline runs out and each
+    // shard reports INFEASIBLE_ERROR, still having been given the same policy.
     for (db.shards) |*shard| shard.backend.hash.impl.mutex.lockUncancelable(io);
-    const t0 = std.Io.Clock.awake.now(io).nanoseconds;
     const sync_st = db.synchronize(io, false);
-    const elapsed: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds - t0);
     for (db.shards) |*shard| shard.backend.hash.impl.mutex.unlock(io);
     try std.testing.expectEqual(Code.INFEASIBLE_ERROR, sync_st.code);
-    try std.testing.expect(db.shards.len >= 4);
-    try std.testing.expect(elapsed >= budget_ns);
-    try std.testing.expect(elapsed < @divTrunc(budget_ns * 5, 2));
+    _ = try Recorder.expectShared(num_shards);
+
+    // try_once and blocking are passed through to every shard unchanged.
+    db.setLockTimeoutNs(0);
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    try std.testing.expectEqual(thread_util.LockPolicy.try_once, try Recorder.expectShared(num_shards));
+    db.setLockTimeoutNs(-1);
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    try std.testing.expectEqual(thread_util.LockPolicy.blocking, try Recorder.expectShared(num_shards));
+
+    // The shared policy never overwrites the per-shard configured timeout.
+    db.setLockTimeoutNs(budget_ns);
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    _ = try Recorder.expectShared(num_shards);
     for (db.shards) |*shard| try std.testing.expectEqual(budget_ns, shard.getLockTimeoutNs());
 
     try std.testing.expect(db.close(io).isOk());
