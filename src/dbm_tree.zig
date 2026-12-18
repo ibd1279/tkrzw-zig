@@ -2117,6 +2117,8 @@ const TreeDBMImpl = struct {
             const log_st = ul.writeClear();
             if (!log_st.isOk()) return log_st;
         }
+        // As C++ Clear: every page goes, so no cursor position survives.
+        for (self.iterators.items) |it| it.clearPosition();
         self.discardLeafCache(io);
         self.discardInnerCache(io);
         self.reorg_ids.clear(self.allocator);
@@ -2357,7 +2359,11 @@ const TreeDBMImpl = struct {
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlock(io);
         if (!self.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
-        for (self.iterators.items) |it| it.dbm_impl = null;
+        for (self.iterators.items) |it| {
+            // As C++ Close: ClearPosition on every iterator.
+            it.clearPosition();
+            it.dbm_impl = null;
+        }
         self.iterators.clearRetainingCapacity();
         var st = Status.init(.SUCCESS);
         if (self.writable) {
@@ -6456,5 +6462,37 @@ test "TreeDBM: Cursor.step reports a failed move instead of SUCCESS (C++ Iterato
     try testing.expect(cur.step(io, &key, null).isOk());
     try testing.expectEqualStrings("k0199", key.items);
     try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.step(io, &key, null).code);
+    try testing.expect(db.close(io).isOk());
+}
+
+test "TreeDBM: clear() resets the position of live cursors (C++ Clear)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "clearcur.tkt");
+    var db = try openTestDB(path, .{ .max_page_size = 64 });
+    defer db.deinit(io);
+    var kb: [16]u8 = undefined;
+    for (0..200) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>4}", .{i});
+        try testing.expect(db.set(io, k, "vvvvvvvvvv", true, null).isOk());
+    }
+    try testing.expect(db.synchronize(io, false).isOk());
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try testing.expect(cur.jump(io, "k0150").isOk());
+    // The cursor sits on a leaf that clear() deletes.
+    try testing.expect(cur.impl.leaf_id != LEAF_NODE_ID_BASE);
+    try testing.expect(db.clear(io).isOk());
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.next(io).code);
+    // A new record after clear() is reachable from a fresh positioning.
+    try testing.expect(db.set(io, "z", "1", true, null).isOk());
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(testing.allocator);
+    try testing.expect(cur.first(io).isOk());
+    try testing.expect(cur.get(io, &key, null).isOk());
+    try testing.expectEqualStrings("z", key.items);
     try testing.expect(db.close(io).isOk());
 }
