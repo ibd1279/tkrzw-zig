@@ -735,6 +735,7 @@ const CacheDBMIteratorImpl = struct {
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
         }
         const dbm = self.dbm.?;
+        const policy = dbm.lockPolicy(io);
         self.slot_index.store(0, .release);
         for (self.keys.items) |key| {
             self.allocator.free(key);
@@ -744,7 +745,7 @@ const CacheDBMIteratorImpl = struct {
         // get() immediately after first() sees the first record. Matching
         // C++ Iterator::First(), positioning on an empty database still
         // reports SUCCESS; get() surfaces NOT_FOUND.
-        const st = try dbm.readNextBucketRecords(io, self);
+        const st = try dbm.readNextBucketRecords(io, self, policy);
         if (st.code == .NOT_FOUND_ERROR) {
             return Status.init(.SUCCESS);
         }
@@ -756,6 +757,7 @@ const CacheDBMIteratorImpl = struct {
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
         }
         const dbm = self.dbm.?;
+        const policy = dbm.lockPolicy(io);
 
         const hash_val = hash_util.primaryHash(key, std.math.maxInt(u64));
         const slot_index = (hash_val & 0xff) % @as(u64, NUM_CACHE_SLOTS);
@@ -766,7 +768,7 @@ const CacheDBMIteratorImpl = struct {
         }
         self.keys.clearRetainingCapacity();
 
-        const st = try dbm.readNextBucketRecords(io, self);
+        const st = try dbm.readNextBucketRecords(io, self, policy);
         if (!st.isOk()) {
             self.slot_index.store(-1, .release);
             return st;
@@ -802,11 +804,9 @@ const CacheDBMIteratorImpl = struct {
     }
 
     fn next(self: *CacheDBMIteratorImpl, io: std.Io) !Status {
-        if (self.dbm == null) {
-            return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
-        }
+        const dbm = self.dbm orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
 
-        const st = try self.readKeys(io);
+        const st = try self.readKeys(io, dbm.lockPolicy(io));
         if (!st.isOk()) {
             return st;
         }
@@ -819,13 +819,15 @@ const CacheDBMIteratorImpl = struct {
         return Status.init(.SUCCESS);
     }
 
-    fn process(self: *CacheDBMIteratorImpl, io: std.Io, proc: anytype, writable: bool) !Status {
+    /// `policy` is computed once by the public cursor call, so the bucket load and
+    /// the record access share one deadline (ADR §1).
+    fn process(self: *CacheDBMIteratorImpl, io: std.Io, proc: anytype, writable: bool, policy: thread_util.LockPolicy) !Status {
         if (self.dbm == null) {
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
         }
         const dbm = self.dbm.?;
 
-        const st = try self.readKeys(io);
+        const st = try self.readKeys(io, policy);
         if (!st.isOk()) {
             return st;
         }
@@ -858,7 +860,6 @@ const CacheDBMIteratorImpl = struct {
 
         // Hold dbm.mutex shared across slot access so clear()/rebuild() cannot free
         // slot buckets or records concurrently (matching upstream CacheDBMIteratorImpl::Process).
-        const policy = dbm.lockPolicy(io);
         thread_util.acquireRwLockShared(&dbm.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer dbm.mutex.unlockShared(io);
@@ -888,7 +889,7 @@ const CacheDBMIteratorImpl = struct {
         return Status.init(.SUCCESS);
     }
 
-    fn readKeys(self: *CacheDBMIteratorImpl, io: std.Io) !Status {
+    fn readKeys(self: *CacheDBMIteratorImpl, io: std.Io, policy: thread_util.LockPolicy) !Status {
         if (self.slot_index.load(.acquire) < 0) {
             return Status.init(.NOT_FOUND_ERROR);
         }
@@ -899,7 +900,7 @@ const CacheDBMIteratorImpl = struct {
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
         }
         const dbm = self.dbm.?;
-        return try dbm.readNextBucketRecords(io, self);
+        return try dbm.readNextBucketRecords(io, self, policy);
     }
 };
 
@@ -1567,8 +1568,8 @@ const CacheDBMImpl = struct {
         self: *CacheDBMImpl,
         io: std.Io,
         iter: *CacheDBMIteratorImpl,
+        policy: thread_util.LockPolicy,
     ) !Status {
-        const policy = self.lockPolicy(io);
         thread_util.acquireRwLockShared(&self.mutex, io, policy) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.mutex.unlockShared(io);
@@ -1676,7 +1677,9 @@ pub const CacheDBM = struct {
             // next non-empty slot's records. Without this, get() reports
             // NOT_FOUND as soon as the first batch runs out, even though
             // more records remain in later slots.
-            const load_st = self.impl.readKeys(io) catch return Status.init(.SYSTEM_ERROR);
+            const dbm = self.impl.dbm orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            const policy = dbm.lockPolicy(io);
+            const load_st = self.impl.readKeys(io, policy) catch return Status.init(.SYSTEM_ERROR);
             if (!load_st.isOk()) {
                 return load_st;
             }
@@ -1700,7 +1703,7 @@ pub const CacheDBM = struct {
                     }
                 };
                 var check_proc = CheckProc{ .status = &status };
-                const proc_st = self.impl.process(io, &check_proc, false) catch return Status.init(.SYSTEM_ERROR);
+                const proc_st = self.impl.process(io, &check_proc, false, policy) catch return Status.init(.SYSTEM_ERROR);
                 if (!proc_st.isOk()) return proc_st;
                 if (status.isOk()) {
                     if (key_out) |ko| {
@@ -1740,7 +1743,7 @@ pub const CacheDBM = struct {
             };
 
             var get_proc = GetProc{ .key = key, .value = value, .status = &status, .allocator = self.allocator };
-            const proc_st = self.impl.process(io, &get_proc, false) catch return Status.init(.SYSTEM_ERROR);
+            const proc_st = self.impl.process(io, &get_proc, false, policy) catch return Status.init(.SYSTEM_ERROR);
             if (!proc_st.isOk()) return proc_st;
             if (status.isOk()) {
                 if (key_out) |ko| {
@@ -1752,7 +1755,8 @@ pub const CacheDBM = struct {
         }
 
         pub fn process(self: *Cursor, io: std.Io, proc: anytype, writable: bool) Status {
-            return self.impl.process(io, proc, writable) catch Status.init(.SYSTEM_ERROR);
+            const dbm = self.impl.dbm orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
+            return self.impl.process(io, proc, writable, dbm.lockPolicy(io)) catch Status.init(.SYSTEM_ERROR);
         }
 
         pub fn set(self: *Cursor, io: std.Io, value: []const u8, old_key: ?*std.ArrayList(u8), old_value: ?*std.ArrayList(u8)) Status {
