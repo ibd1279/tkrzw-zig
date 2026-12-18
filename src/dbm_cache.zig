@@ -1809,8 +1809,11 @@ pub const CacheDBM = struct {
         pub fn step(self: *Cursor, io: std.Io, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
             const st = self.get(io, key_out, value_out);
             if (!st.isOk()) return st;
-            _ = self.next(io);
-            return Status.init(.SUCCESS);
+            // As C++ DBM::Iterator::Step: running off the end is SUCCESS, any other
+            // failure to advance (e.g. a lock timeout) is reported.
+            const next_st = self.next(io);
+            if (next_st.code == .NOT_FOUND_ERROR) return Status.init(.SUCCESS);
+            return next_st;
         }
 
         /// Last is not supported on unordered hash tables.
@@ -3678,4 +3681,21 @@ test "CacheDBM.Iterator: a lock timeout is an error, not the end of iteration" {
     var n: usize = 0;
     while (try it.next(io)) |_| n += 1;
     try std.testing.expectEqual(@as(usize, 2), n);
+}
+
+test "CacheDBM.Cursor.step: SUCCESS when it runs off the end, the lock error when next() fails" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try CacheDBM.init(file_mod.NullFile, 1000, 1_000_000, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    var k: std.ArrayList(u8) = .empty;
+    defer k.deinit(alloc);
+    try std.testing.expect(cur.first(io).isOk());
+    // One record: step reads it and runs off the end -> SUCCESS (upstream Step).
+    try std.testing.expectEqual(Code.SUCCESS, cur.step(io, &k, null).code);
+    try std.testing.expectEqualStrings("a", k.items);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.step(io, &k, null).code);
 }

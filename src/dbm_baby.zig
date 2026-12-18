@@ -2906,8 +2906,11 @@ pub const BabyDBM = struct {
 
             const st = self.get(io, key_out, value_out);
             if (!st.isOk()) return st;
-            _ = self.next(io);
-            return Status.init(.SUCCESS);
+            // As C++ DBM::Iterator::Step: running off the end is SUCCESS, any other
+            // failure to advance (e.g. a lock timeout) is reported.
+            const next_st = self.next(io);
+            if (next_st.code == .NOT_FOUND_ERROR) return Status.init(.SUCCESS);
+            return next_st;
         }
     };
 

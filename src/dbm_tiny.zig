@@ -1567,8 +1567,11 @@ pub const TinyDBM = struct {
         ) Status {
             const st = self.get(io, key_out, value_out);
             if (!st.isOk()) return st;
-            _ = self.next(io);
-            return Status.init(.SUCCESS);
+            // As C++ DBM::Iterator::Step: running off the end is SUCCESS, any other
+            // failure to advance (e.g. a lock timeout) is reported.
+            const next_st = self.next(io);
+            if (next_st.code == .NOT_FOUND_ERROR) return Status.init(.SUCCESS);
+            return next_st;
         }
 
         /// Last is not supported on unordered hash tables.
@@ -3727,4 +3730,20 @@ test "TinyDBM.Iterator: a lock timeout is an error, not the end of iteration" {
     defer db.impl.mutex.unlock(io);
     // makeCursor reports the raw LockError, as for every backend.
     try std.testing.expectError(error.WouldBlock, db.iterate(alloc, io));
+}
+
+test "TinyDBM.Cursor.step: SUCCESS at the end, NOT_FOUND after it" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try TinyDBM.init(file_mod.NullFile, 31, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    var k: std.ArrayList(u8) = .empty;
+    defer k.deinit(alloc);
+    try std.testing.expect(cur.first(io).isOk());
+    try std.testing.expectEqual(Code.SUCCESS, cur.step(io, &k, null).code);
+    try std.testing.expectEqualStrings("a", k.items);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.step(io, &k, null).code);
 }
