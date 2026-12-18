@@ -45,15 +45,49 @@ The port focuses on functional correctness and maintaining the original API surf
 - **src/c_api_test.zig** — In-process Zig tests for the C API surface (wired into `zig build test`)
 - **include/tkrzw.h** — Authoritative C header with all type definitions, opaque handles, enums, and function declarations for the C API
 
+### Test files
+
+All of these are wired into `zig build test`:
+
+- **src/dbm_test_common.zig** — Generic comptime contract suite run against every backend, PolyDBM and ShardDBM (a port of upstream `tkrzw_dbm_test_common.h`, including `IteratorBoundTest`)
+- **src/dbm_stress_test.zig** — Multi-threaded stress suite: 4 threads per backend, blocking and 1 ms lock-timeout modes. It is compiled into three test binaries, split by test-name filters in `build.zig`, so it runs in parallel with the rest; every test name must match exactly one shard
+- **src/golden_compat_test.zig** — File-format golden: reads the upstream-written fixtures in `tests/golden/` (`generate_golden.py`)
+- **src/golden_ops_test.zig** — Behavioural golden: replays `tests/golden/ops/spec.txt` through PolyDBM on all six backends and compares every step's status and result with `expected.txt`, which was recorded from upstream tkrzw 1.0.34 (see `tests/golden/ops/README.md`)
+- **src/file_lock_test.zig** + **tests/lock_holder.zig** — Cross-process `no_wait` file-lock tests (helper executable built by `build.zig`)
+- **src/kill_writer_test.zig** + **tests/kill_writer.zig** — Crash-after-synchronize recovery test (helper executable)
+- **src/knn_test.zig** — KNN oracle harness (see above)
+
 ### Testing
 
 - Unit tests are embedded in source files with `test` blocks
 - Run all tests with `zig build test --summary all --test-timeout 30s`. Always pass
   `--test-timeout`, with a tight value: the tests do not time out on their own, so
   a deadlock in a lock change would hang the run until something else killed it.
-  The limit is per test, not per run. The slowest test takes about 10 s in a cold
-  debug build of the whole suite and the whole suite about 50 s, so 30s leaves
-  about three times the slowest test's budget and still ends a hang quickly.
+  The limit is per test, not per run. The full suite (about 527 tests, stress tests
+  included) takes about 20 s, and the slowest single test about 2-3 s, so 30s
+  leaves a wide margin and still ends a hang quickly.
+- `zig build test-stress --summary all --test-timeout 30s` runs only the
+  multi-threaded stress shards. `zig build test` already includes them.
+- `zig build test` caches passing results, and an edited input file does not always
+  invalidate them. To force a real re-run, change a source file (for example,
+  append a throwaway comment to `src/root.zig` and revert it afterwards). A run
+  that finishes in about a second did not run the tests.
+- Prefer deterministic tests: prove locking and ordering with test-only hooks
+  (`?*const fn` variables that are `null` outside tests, for example
+  `write_lock_hook`, `append_reserved_hook`, `cross_shard_policy_hook`) rather than
+  sleeps, wall-clock bounds or thread interleaving. Thread-based tests belong in
+  `src/dbm_stress_test.zig`, and their assertions must hold for any interleaving.
+- Behaviour must match upstream tkrzw. When you change a status code or a
+  semantic, check the C++ source (github.com/estraier/tkrzw), and extend
+  `tests/golden/ops/spec.txt` and re-record `expected.txt` with
+  `/usr/bin/python3 tests/golden/ops/record_ops.py` (needs the tkrzw Python
+  binding; Homebrew Python lacks it). A step that differs from upstream must
+  either be fixed or be listed in `tests/golden/ops/known_divergences.txt`; the
+  test also fails when a listed step starts matching, so keep the list current.
+- Reverse golden (port writes, official tkrzw reads), run manually because it
+  needs the tkrzw binding:
+  `zig build-exe src/golden_reverse_writer.zig -lc -femit-bin=/tmp/grw && /tmp/grw /tmp/revgolden && /usr/bin/python3 tests/golden/verify_reverse.py /tmp/revgolden`
+  (expects 16 PASS lines). Run it after any change to on-disk writers.
 - Run demo with `zig build run`
 - Integration tests validate all DBM implementations against common scenarios
 - Use `std.testing.tmpDir()` for tests that create files
@@ -73,6 +107,8 @@ The port focuses on functional correctness and maintaining the original API surf
 - Allow custom File implementations for pluggable backends
 - Optional parameters use null for "not provided"
 - PolyDBM provides type erasure via tagged union (not vtables)
+- Cursor semantics follow upstream: `first`/`last`/`jump*` on an empty database or past the end return SUCCESS with the cursor unpositioned, and the next `get`/`process` returns NOT_FOUND_ERROR; `step` maps NOT_FOUND from its internal `next` to SUCCESS. Hash-family `jump` to a missing key returns NOT_FOUND, as upstream. `clear`/`rebuild`/`close` in HashDBM and TreeDBM cancel (unposition) live cursors rather than orphaning them, as upstream; only `deinit` orphans (other backends: check before relying on it).
+- Zig-style iterators (`iterate`/`iterateFrom`/`Iterator.next`) map cursor statuses through the shared `dbm.iteratorStep` / `dbm.IteratorError`: NOT_FOUND ends iteration, and every other non-SUCCESS status is an error, never a silent early end. `PolyDBM.count`, `ShardDBM.count` and `tkrzw_count` return -1 when the count cannot be determined (upstream `CountSimple`)
 
 ### Performance Considerations
 
@@ -106,7 +142,8 @@ zig build                 # Default build; also produces:
                           #   zig-out/lib/libtkrzw.a        (static library)
                           #   zig-out/lib/libtkrzw.dylib    (shared library, macOS)
                           #   zig-out/include/tkrzw.h       (installed C header)
-zig build test --summary all --test-timeout 30s   # Run tests (always with a timeout)
+zig build test --summary all --test-timeout 30s   # Run all tests, stress included (always with a timeout)
+zig build test-stress --summary all --test-timeout 30s   # Only the multi-threaded stress tests
 zig build run             # Run demo
 ```
 
