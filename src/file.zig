@@ -103,8 +103,11 @@ pub const StdFile = struct {
     /// Heap-allocated copy of the path, freed on close/deinit.
     path: ?[]u8 = null,
     writable: bool = false,
-    /// Logical file size tracked after open (like C++ MemoryMapParallelFile).
-    logical_size: i64 = 0,
+    /// Logical file size tracked after open. Atomic because HashDBM appends from
+    /// writers holding different bucket locks concurrently; append reserves its
+    /// region atomically, as C++ PositionalParallelFileImpl::Append does with a
+    /// compare-and-swap on file_size_.
+    logical_size: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
     allocator: std.mem.Allocator,
 
     const vtable = File.VTable{
@@ -208,7 +211,7 @@ pub const StdFile = struct {
         self.file = file;
         self.path = path_copy;
         self.writable = writable;
-        self.logical_size = @intCast(file_size);
+        self.logical_size.store(@intCast(file_size), .release);
         return Status.init(.SUCCESS);
     }
 
@@ -223,7 +226,7 @@ pub const StdFile = struct {
             self.path = null;
         }
         self.writable = false;
-        self.logical_size = 0;
+        self.logical_size.store(0, .release);
         return Status.init(.SUCCESS);
     }
 
@@ -235,10 +238,18 @@ pub const StdFile = struct {
 
         const n = self.file.?.readPositionalAll(io, buf, @intCast(off)) catch
             return Status.init(.SYSTEM_ERROR);
-        return if (n < buf.len)
-            Status.initMsg(.INFEASIBLE_ERROR, "excessive size")
-        else
-            Status.init(.SUCCESS);
+        if (n < buf.len) {
+            // As C++ PositionalParallelFileImpl::ReadImpl, only a read past the
+            // logical size is "excessive". A region below it that is not yet on
+            // disk was reserved by a concurrent append still writing it; upstream
+            // pre-extends the file (AllocateSpace) so such bytes read as zeros.
+            const end = std.math.add(i64, off, @intCast(buf.len)) catch
+                return Status.initMsg(.INFEASIBLE_ERROR, "excessive size");
+            if (end > self.logical_size.load(.acquire))
+                return Status.initMsg(.INFEASIBLE_ERROR, "excessive size");
+            @memset(buf[n..], 0);
+        }
+        return Status.init(.SUCCESS);
     }
 
     fn vtWrite(ctx: *anyopaque, io: std.Io, off: i64, data: []const u8) Status {
@@ -256,15 +267,19 @@ pub const StdFile = struct {
         const self: *StdFile = @ptrCast(@alignCast(ctx));
         if (self.file == null) return Status.init(.PRECONDITION_ERROR);
         if (data.len == 0) {
-            if (off) |p| p.* = self.logical_size;
+            if (off) |p| p.* = self.logical_size.load(.acquire);
             return Status.init(.SUCCESS);
         }
 
-        self.file.?.writePositionalAll(io, data, @intCast(self.logical_size)) catch
-            return Status.initMsg(.SYSTEM_ERROR, "short append write");
+        // Reserve [position, position + len) atomically before writing, so two
+        // concurrent appenders never get the same offset (C++
+        // PositionalParallelFileImpl::Append: CAS on file_size_, then write).
+        const len: i64 = @intCast(data.len);
+        const position = self.logical_size.fetchAdd(len, .acq_rel);
+        if (off) |p| p.* = position;
 
-        if (off) |p| p.* = self.logical_size;
-        self.logical_size += @intCast(data.len);
+        self.file.?.writePositionalAll(io, data, @intCast(position)) catch
+            return Status.initMsg(.SYSTEM_ERROR, "short append write");
         return Status.init(.SUCCESS);
     }
 
@@ -275,7 +290,7 @@ pub const StdFile = struct {
 
         self.file.?.setLength(io, @intCast(size)) catch
             return Status.init(.SYSTEM_ERROR);
-        self.logical_size = size;
+        self.logical_size.store(size, .release);
         return Status.init(.SUCCESS);
     }
 
@@ -291,7 +306,7 @@ pub const StdFile = struct {
     fn vtGetSize(ctx: *anyopaque, out: *i64) Status {
         const self: *StdFile = @ptrCast(@alignCast(ctx));
         if (self.file == null) return Status.init(.PRECONDITION_ERROR);
-        out.* = self.logical_size;
+        out.* = self.logical_size.load(.acquire);
         return Status.init(.SUCCESS);
     }
 
@@ -789,4 +804,59 @@ test "StdFile read beyond EOF fails" {
     var two: [2]u8 = undefined;
     try std.testing.expect(f2.read(std.testing.io, 0, &two).isOk());
     try std.testing.expectEqualStrings("hi", &two);
+}
+
+test "StdFile append reserves disjoint offsets across threads; reserved-but-unwritten bytes read as zeros" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try std.Io.Dir.realPathFile(tmp.dir, std.testing.io, ".", &path_buf);
+    const file_name = try std.fmt.allocPrint(std.testing.allocator, "{s}/append_mt.bin", .{path_buf[0..path_len]});
+    defer std.testing.allocator.free(file_name);
+
+    const sf = try StdFile.create(std.testing.allocator);
+    var f = sf.asFile();
+    defer f.deinit(std.testing.allocator);
+    try std.testing.expect(f.open(std.testing.io, file_name, true, .{}).isOk());
+
+    // As C++ PositionalParallelFileImpl::Append, each append owns a distinct
+    // region: N threads x M appends of 8 bytes cover [0, N*M*8) exactly once.
+    const N = 4;
+    const M = 200;
+    const Worker = struct {
+        fn run(file: File, tag: u8, offs: *[M]i64) void {
+            var rec: [8]u8 = @splat(tag);
+            for (offs) |*o| {
+                if (!file.append(std.testing.io, &rec, o).isOk()) o.* = -1;
+            }
+        }
+    };
+    var offs: [N][M]i64 = undefined;
+    var threads: [N]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Worker.run, .{ f, @as(u8, @intCast('a' + i)), &offs[i] });
+    for (threads) |t| t.join();
+
+    try std.testing.expectEqual(@as(i64, N * M * 8), f.getSizeSimple());
+    var seen: [N * M]bool = @splat(false);
+    for (offs, 0..) |row, i| for (row) |o| {
+        try std.testing.expect(o >= 0 and @rem(o, 8) == 0);
+        const slot: usize = @intCast(@divExact(o, 8));
+        try std.testing.expect(!seen[slot]);
+        seen[slot] = true;
+        var got: [8]u8 = undefined;
+        try std.testing.expect(f.read(std.testing.io, o, &got).isOk());
+        try std.testing.expectEqualSlices(u8, &(@as([8]u8, @splat(@as(u8, @intCast('a' + i))))), &got);
+    };
+
+    // A region inside the logical size but past the bytes on disk (an append
+    // reserved and not yet written) reads as zeros; past the logical size it is
+    // "excessive", as in upstream ReadImpl.
+    sf.logical_size.store(N * M * 8 + 16, .release);
+    var tail: [16]u8 = @splat(0xff);
+    try std.testing.expect(f.read(std.testing.io, N * M * 8, &tail).isOk());
+    try std.testing.expectEqualSlices(u8, &(@as([16]u8, @splat(0))), &tail);
+    var past: [1]u8 = undefined;
+    try std.testing.expectEqual(StatusCode.INFEASIBLE_ERROR, f.read(std.testing.io, N * M * 8 + 16, &past).code);
+    sf.logical_size.store(N * M * 8, .release);
+    try std.testing.expect(f.close(std.testing.io).isOk());
 }
