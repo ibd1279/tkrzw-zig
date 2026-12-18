@@ -13,7 +13,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS removed for now: consumers build from source through the Zig
+        # package manager, and hosted macOS runners were queuing past the job
+        # timeout. Re-add macos-latest here to bring it back.
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
 
