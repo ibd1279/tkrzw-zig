@@ -507,7 +507,13 @@ test "common DBM suite: ShardDBM (HashDBM and TreeDBM, 4 shards)" {
         const db = try tkrzw.ShardDBM.init(alloc);
         defer db.deinit(io);
 
-        try testing.expect(db.open(alloc, io, path, 4, true, .{ .writable = true, .file_options = .{ .truncate = true } }).isOk());
+        // 31 buckets per shard: the default 1,048,583 makes every shard's
+        // rebuild below walk a ~5 MiB bucket array (~3 s for this test).
+        try testing.expect(db.open(alloc, io, path, 4, true, .{
+            .writable = true,
+            .num_buckets = 31,
+            .file_options = .{ .truncate = true },
+        }).isOk());
         for (0..20) |i| {
             var kb: [16]u8 = undefined;
             var vb: [16]u8 = undefined;
@@ -897,7 +903,14 @@ fn runConcurrentPoly(comptime caps: Capabilities, timeout_mode: bool) !void {
     defer alloc.free(dir_path);
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/conc{s}", .{ dir_path, caps.ext });
-    var db = try tkrzw.PolyDBM.open(path, .{ .writable = true, .file_options = .{ .truncate = true } }, io, alloc);
+    // 31 buckets, as openBackend gives HashDBM. With the default 1,048,583
+    // every .tkh synchronize/rebuild walks a ~5 MiB bucket array, which made
+    // each .tkh run take 8-9 s instead of ~2 s.
+    var db = try tkrzw.PolyDBM.open(path, .{
+        .writable = true,
+        .num_buckets = 31,
+        .file_options = .{ .truncate = true },
+    }, io, alloc);
     defer db.deinit(io);
     try runConcurrentOn(tkrzw.PolyDBM, caps, &db, timeout_mode);
     try testing.expect(db.close(io).isOk());
