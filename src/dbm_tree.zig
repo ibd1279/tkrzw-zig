@@ -3866,11 +3866,16 @@ pub const TreeDBM = struct {
             return proc.status;
         }
 
+        /// As C++ DBM::Iterator::Step: get the current record, then move on.
+        /// A NOT_FOUND from the move is success; any other failure (e.g.
+        /// INFEASIBLE under a lock timeout) is returned, so a step loop does
+        /// not silently re-read the same record.
         pub fn step(self: *Cursor, io: std.Io, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
             const st = self.get(io, key_out, value_out);
             if (!st.isOk()) return st;
-            _ = self.next(io);
-            return Status.init(.SUCCESS);
+            const next_st = self.next(io);
+            if (next_st.code == .NOT_FOUND_ERROR) return Status.init(.SUCCESS);
+            return next_st;
         }
 
         pub fn process(self: *Cursor, io: std.Io, proc: anytype, writable: bool) Status {
@@ -6402,5 +6407,54 @@ test "TreeDBM: writing processFirst and popFirst write to the UpdateLogger (C++ 
     try testing.expectEqual(@as(i64, 1), db.countSimple());
     try testing.expectEqualStrings("set(a,x);remove(a);", mock_ctx.calls());
     db.setUpdateLogger(null);
+    try testing.expect(db.close(io).isOk());
+}
+
+test "TreeDBM: Cursor.step reports a failed move instead of SUCCESS (C++ Iterator::Step)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "step.tkt");
+    var db = try openTestDB(path, .{ .max_page_size = 64 });
+    defer db.deinit(io);
+    var kb: [16]u8 = undefined;
+    for (0..200) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>4}", .{i});
+        try testing.expect(db.set(io, k, "vvvvvvvvvv", true, null).isOk());
+    }
+    try testing.expect(db.synchronize(io, false).isOk());
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+
+    // Put the cursor on the last record of the first leaf.
+    try testing.expect(cur.first(io).isOk());
+    const first_leaf = try db.impl.loadLeafNode(io, cur.impl.leaf_id, false);
+    const next_id = first_leaf.next_id;
+    const last_key = try testing.allocator.dupe(u8, first_leaf.records.items[first_leaf.records.items.len - 1].key);
+    defer testing.allocator.free(last_key);
+    db.impl.releaseLeafNode(io, first_leaf.id);
+    try testing.expect(next_id != 0);
+    try testing.expect(cur.jump(io, last_key).isOk());
+
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(testing.allocator);
+    {
+        // Hold the next leaf so the move past this leaf cannot lock it.
+        const next_leaf = try db.impl.loadLeafNode(io, next_id, false);
+        defer db.impl.releaseLeafNode(io, next_id);
+        next_leaf.mutex.lockUncancelable(io);
+        defer next_leaf.mutex.unlock(io);
+        db.setLockTimeoutNs(0);
+        defer db.setLockTimeoutNs(-1);
+        try testing.expectEqual(Code.INFEASIBLE_ERROR, cur.step(io, &key, null).code);
+        try testing.expectEqualStrings(last_key, key.items);
+    }
+
+    // At the last record, the move off the end is not an error.
+    try testing.expect(cur.last(io).isOk());
+    try testing.expect(cur.step(io, &key, null).isOk());
+    try testing.expectEqualStrings("k0199", key.items);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.step(io, &key, null).code);
     try testing.expect(db.close(io).isOk());
 }
