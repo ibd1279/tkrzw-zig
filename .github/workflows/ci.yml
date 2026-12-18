@@ -26,6 +26,9 @@ jobs:
         with:
           version: 0.17.1
 
+      - name: Check formatting
+        run: zig fmt --check src build.zig tests
+
       - name: Build library and artifacts
         run: zig build
 
