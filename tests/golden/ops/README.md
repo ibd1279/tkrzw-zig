@@ -75,7 +75,6 @@ see only this suite:
   in rebuild). After that, every verb on the cursor, including `first`,
   returns `PRECONDITION_ERROR`. Upstream keeps the cursor usable: after a
   clear or rebuild, `First`/`Get` work on the new content.
-- **NEW-SKIP-CURSOR-BROKEN-DATA**: In SkipDBM, `next` on a cursor that is
-  unpositioned or at the end returns `BROKEN_DATA_ERROR`; upstream returns
-  `NOT_FOUND_ERROR` (`empty_cursor` 3, `cursor_remove_then_moves` 8,
-  `cursor_ops_past_end` 2).
+- **NEW-SKIP-CURSOR-BROKEN-DATA** (fixed): SkipDBM `next` on an unpositioned
+  cursor or at the end now returns `NOT_FOUND_ERROR` before reading, as
+  upstream `SkipDBMIteratorImpl::Next`.

@@ -4,8 +4,6 @@
 # matches upstream (delete the line). Tags (see README.md):
 #   NEW-HASH-CURSOR-INVALIDATED  HashDBM cursor returns PRECONDITION_ERROR
 #            for every verb after rebuild()/clear() (upstream keeps working).
-#   NEW-SKIP-CURSOR-BROKEN-DATA  SkipDBM cursor next past the end returns
-#            BROKEN_DATA_ERROR (upstream NOT_FOUND_ERROR).
 # (TREE-10, empty-DB / past-end first/last/jump*, is fixed: all 50 entries removed.)
 
 tkh rebuild_reads 13  # NEW-HASH-CURSOR-INVALIDATED: cur_first upstream SUCCESS / port PRECONDITION_ERROR
@@ -19,6 +17,3 @@ tkh clear_then_use 4  # NEW-HASH-CURSOR-INVALIDATED: cur_get upstream NOT_FOUND_
 tkh clear_then_use 5  # NEW-HASH-CURSOR-INVALIDATED: cur_next upstream NOT_FOUND_ERROR / port PRECONDITION_ERROR
 tkh clear_then_use 8  # NEW-HASH-CURSOR-INVALIDATED: cur_first upstream SUCCESS / port PRECONDITION_ERROR
 tkh clear_then_use 9  # NEW-HASH-CURSOR-INVALIDATED: cur_get upstream SUCCESS hex:63 hex:33 / port PRECONDITION_ERROR
-tks empty_cursor 3  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_next upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_remove_then_moves 8  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_next upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR
-tks cursor_ops_past_end 2  # NEW-SKIP-CURSOR-BROKEN-DATA: cur_next upstream NOT_FOUND_ERROR / port BROKEN_DATA_ERROR

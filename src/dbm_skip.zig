@@ -1452,7 +1452,12 @@ const SkipDBMIteratorImpl = struct {
     }
 
     fn next(self: *SkipDBMIteratorImpl, io: std.Io) Status {
-        if (self.record_offset < 0 or self.record_index < 0) {
+        // As C++ SkipDBMIteratorImpl::Next: an unpositioned cursor, or one at
+        // or past the end of the file, reports NOT_FOUND before any read
+        // (reading a record at EOF would otherwise surface as BROKEN_DATA).
+        if (self.record_offset < 0 or self.record_index < 0 or
+            self.record_offset >= self.dbm.?.file.getSizeSimple())
+        {
             return Status.init(.NOT_FOUND_ERROR);
         }
 
@@ -1462,6 +1467,10 @@ const SkipDBMIteratorImpl = struct {
 
             const status = rec.readMetadataKey(io, self.record_offset, self.record_index);
             if (!status.isOk()) {
+                // Upstream ClearPosition()s before returning the read error.
+                self.record_offset = -1;
+                self.record_index = -1;
+                self.record_size = 0;
                 return status;
             }
 
