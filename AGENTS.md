@@ -85,9 +85,10 @@ All of these are wired into `zig build test`:
   either be fixed or be listed in `tests/golden/ops/known_divergences.txt`; the
   test also fails when a listed step starts matching, so keep the list current.
 - Reverse golden (port writes, official tkrzw reads), run manually because it
-  needs the tkrzw binding:
-  `zig build-exe src/golden_reverse_writer.zig -lc -femit-bin=/tmp/grw && /tmp/grw /tmp/revgolden && /usr/bin/python3 tests/golden/verify_reverse.py /tmp/revgolden`
-  (expects 16 PASS lines). Run it after any change to on-disk writers.
+  needs the tkrzw Python binding: `scripts/reverse_golden.sh` (exits 0 when every
+  check passes, 1 on failure, 2 if no Python with `import tkrzw` is found; set
+  `PYTHON=` to override, `KEEP=1` to keep the output). Run it after any change to
+  on-disk writers.
 - Run demo with `zig build run`
 - Integration tests validate all DBM implementations against common scenarios
 - Use `std.testing.tmpDir()` for tests that create files
