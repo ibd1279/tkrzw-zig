@@ -1057,16 +1057,16 @@ const RecordSorter = struct {
         file_ours = false;
         std_file_ours = false;
 
+        // As C++ RecordSorter::Flush: each entry is one flat record holding the
+        // serialized key/value pair. Writing key and value as two records would
+        // lose a trailing empty value: FlatRecordReader treats a 2-byte record
+        // at the end of the file as the end of the stream.
         for (self.current_entries.items) |entry| {
-            var flat_key: FlatRecord = .{ .file = tmp_file, .allocator = self.allocator };
-            const key_status = flat_key.write(io, entry.key, .normal);
-            if (!key_status.isOk()) {
-                return error.WriteFailed;
-            }
-
-            var flat_value: FlatRecord = .{ .file = tmp_file, .allocator = self.allocator };
-            const value_status = flat_value.write(io, entry.value, .normal);
-            if (!value_status.isOk()) {
+            const pair = try str_util.serializeStrPair(entry.key, entry.value, self.allocator);
+            defer self.allocator.free(pair);
+            var flat: FlatRecord = .{ .file = tmp_file, .allocator = self.allocator };
+            const write_status = flat.write(io, pair, .normal);
+            if (!write_status.isOk()) {
                 return error.WriteFailed;
             }
         }
@@ -1134,26 +1134,17 @@ const RecordSorter = struct {
             const tmp_file = self.tmp_file_owners.items[i];
             var reader = try FlatRecordReader.init(tmp_file, self.allocator, 4096);
 
-            // Read first key record
-            var first_key: []const u8 = undefined;
-            var read_status = reader.read(io, &first_key, null);
+            // Read the first serialized key/value pair.
+            var first_rec: []const u8 = undefined;
+            const read_status = reader.read(io, &first_rec, null);
             if (!read_status.isOk()) {
                 reader.deinit();
                 continue;
             }
-            // first_key borrows the reader's internal buffer, which the next
-            // read may refill or reallocate — own a copy BEFORE the value read.
-            const first_key_owned = try self.allocator.dupe(u8, first_key);
-
-            // Read first value record
-            var first_value: []const u8 = undefined;
-            read_status = reader.read(io, &first_value, null);
-            if (!read_status.isOk()) {
-                self.allocator.free(first_key_owned);
-                reader.deinit();
-                continue;
-            }
-            const first_value_owned = self.allocator.dupe(u8, first_value) catch |err| {
+            // The pair borrows the reader's internal buffer: own copies.
+            const first_pair = str_util.deserializeStrPair(first_rec);
+            const first_key_owned = try self.allocator.dupe(u8, first_pair.first);
+            const first_value_owned = self.allocator.dupe(u8, first_pair.second) catch |err| {
                 self.allocator.free(first_key_owned);
                 reader.deinit();
                 return err;
@@ -1196,20 +1187,17 @@ const RecordSorter = struct {
         var found_next = false;
 
         if (slot.flat_reader) |reader| {
-            var next_data: []const u8 = undefined;
-            const read_status = reader.read(io, &next_data, null);
+            var next_rec: []const u8 = undefined;
+            const read_status = reader.read(io, &next_rec, null);
             if (read_status.isOk()) {
-                const new_key = try self.allocator.dupe(u8, next_data);
-                var value_data: []const u8 = undefined;
-                const value_status = reader.read(io, &value_data, null);
-                if (value_status.isOk()) {
-                    // Overwrite slot fields in-place, then push the same pointer back.
-                    slot.key = new_key;
-                    slot.value = try self.allocator.dupe(u8, value_data);
-                    found_next = true;
-                } else {
-                    self.allocator.free(new_key);
-                }
+                const pair = str_util.deserializeStrPair(next_rec);
+                const new_key = try self.allocator.dupe(u8, pair.first);
+                errdefer self.allocator.free(new_key);
+                const new_value = try self.allocator.dupe(u8, pair.second);
+                // Overwrite slot fields in-place, then push the same pointer back.
+                slot.key = new_key;
+                slot.value = new_value;
+                found_next = true;
             }
         } else if (slot.skip_record) |rec| {
             if (slot.offset < slot.end_offset) {
@@ -7041,4 +7029,32 @@ test "SkipDBM: revert requires an open, writable database" {
     try std.testing.expect(db.open(io, p, false, .{}).isOk());
     try std.testing.expectEqual(Code.PRECONDITION_ERROR, db.revert(io).code);
     try std.testing.expect(db.close(io).isOk());
+}
+
+test "SkipDBM: a record with an empty value survives synchronize" {
+    // C++ RecordSorter::Flush writes each key/value as one serialized pair, so
+    // an empty value at the end of a sorter temp file is still read back.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(p);
+    const path = try std.fmt.allocPrint(alloc, "{s}/empty_value.tks", .{p});
+    defer alloc.free(path);
+    var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, path, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.set(io, "k", "", true, null).isOk());
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    var n: i64 = 0;
+    try std.testing.expect(db.count(&n).isOk());
+    try std.testing.expectEqual(@as(i64, 2), n);
+    var v: std.ArrayList(u8) = .empty;
+    defer v.deinit(alloc);
+    try std.testing.expect(db.get(io, "k", &v).isOk());
+    try std.testing.expectEqualStrings("", v.items);
+    try std.testing.expect(db.get(io, "a", &v).isOk());
+    try std.testing.expectEqualStrings("1", v.items);
 }
