@@ -379,6 +379,48 @@ pub fn removeFile(path: []const u8) Status {
     return Status.init(.SUCCESS);
 }
 
+/// Test-only: number of directories syncParentDirectory has synchronized, so
+/// tests can check that a hard-sync path reaches it. Never read outside tests.
+pub var test_dir_sync_count: std.atomic.Value(usize) = .init(0);
+
+/// Synchronizes the directory containing `path` to the device, so that a
+/// rename onto `path` (or its creation) survives a crash. As C++ tkrzw's
+/// hard-sync Rebuild: GetRealPath, PathToDirectoryName, SynchronizeFile
+/// (tkrzw_file_util.cc:152-169, 180-211, 632-668). Where directories cannot
+/// be synchronized (Windows, where C++ SynchronizeFile skips directories,
+/// and WASI) this is a no-op returning SUCCESS. A missing `path` is
+/// NOT_FOUND_ERROR; any other failure is SYSTEM_ERROR.
+pub fn syncParentDirectory(io: std.Io, path: []const u8) Status {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return Status.init(.SUCCESS);
+
+    var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const real_len = std.Io.Dir.cwd().realPathFile(io, path, &real_buf) catch |err| return switch (err) {
+        error.FileNotFound => Status.initMsg(.NOT_FOUND_ERROR, "realpath failed"),
+        else => Status.initMsg(.SYSTEM_ERROR, "realpath failed"),
+    };
+    const dir_path = std.fs.path.dirname(real_buf[0..real_len]) orelse "/";
+
+    // iterate = true opens the directory O_RDONLY rather than O_PATH (Linux),
+    // which fsync rejects.
+    const dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| return switch (err) {
+        error.FileNotFound => Status.initMsg(.NOT_FOUND_ERROR, "open directory failed"),
+        else => Status.initMsg(.SYSTEM_ERROR, "open directory failed"),
+    };
+    defer dir.close(io);
+
+    if (builtin.is_test) _ = test_dir_sync_count.fetchAdd(1, .monotonic);
+    while (true) {
+        switch (std.posix.errno(std.c.fsync(dir.handle))) {
+            .SUCCESS => return Status.init(.SUCCESS),
+            .INTR => continue,
+            // The file system cannot synchronize a directory.
+            .INVAL => return Status.init(.SUCCESS),
+            else => return Status.initMsg(.SYSTEM_ERROR, "fsync directory failed"),
+        }
+    }
+}
+
 pub fn deleteFileAbsolute(path: []const u8) void {
     _ = removeFile(path);
 }
@@ -880,4 +922,26 @@ test "StdFile append: a nested append between reserve and write gets a disjoint 
     var past: [1]u8 = undefined;
     try std.testing.expectEqual(StatusCode.INFEASIBLE_ERROR, f.read(std.testing.io, 20, &past).code);
     try std.testing.expect(f.close(std.testing.io).isOk());
+}
+
+test "syncParentDirectory: syncs the directory of an existing path, NOT_FOUND for a missing one" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, ".", &dir_buf)];
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const file_path = try std.fmt.bufPrint(&path_buf, "{s}/present.dat", .{dir_path});
+    const f = try tmp.dir.createFile(io, "present.dat", .{});
+    f.close(io);
+
+    const before = test_dir_sync_count.load(.monotonic);
+    try std.testing.expectEqual(StatusCode.SUCCESS, syncParentDirectory(io, file_path).code);
+    // A directory itself: its parent is synchronized.
+    try std.testing.expectEqual(StatusCode.SUCCESS, syncParentDirectory(io, dir_path).code);
+    try std.testing.expectEqual(before + 2, test_dir_sync_count.load(.monotonic));
+
+    var missing_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const missing = try std.fmt.bufPrint(&missing_buf, "{s}/no-such-dir/no-such-file", .{dir_path});
+    try std.testing.expectEqual(StatusCode.NOT_FOUND_ERROR, syncParentDirectory(io, missing).code);
 }

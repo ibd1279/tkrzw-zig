@@ -2292,6 +2292,13 @@ const HashDBMImpl = struct {
             if (!st_sync.isOk()) return st_sync;
         }
         rebuild_ok = true;
+        // As C++ HashDBMImpl::RebuildImpl (tkrzw_dbm_hash.cc:1802-1811): a
+        // hard rebuild also synchronizes the parent directory. Upstream needs
+        // it for the rename of the rebuilt file; this port rewrites the file
+        // in place, so it is kept for parity (and for TreeDBM, which rebuilds
+        // through here as C++ tkrzw_dbm_tree.cc:907). The rebuild is
+        // complete, so a failure is reported without marking it unhealthy.
+        if (sync_hard) return file_mod.syncParentDirectory(io, self.path.items);
         return Status.init(.SUCCESS);
     }
 
@@ -6742,5 +6749,36 @@ test "HashDBM.Cursor.process on a record removed since the cursor read it return
     try std.testing.expectEqual(@as(usize, 0), p.empty);
     // A writable processEmpty must not have re-created the record.
     try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "a", null).code);
+    try std.testing.expect(db.close(io).isOk());
+}
+
+test "HashDBM: hard rebuild synchronizes the parent directory, as C++ RebuildImpl" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, ".", &path_buf)];
+    var full_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const full_path = try std.fmt.bufPrint(&full_buf, "{s}/hardsync.tkh", .{dir_path});
+
+    const sf = try file_mod.StdFile.create(alloc);
+    var db = try HashDBM.init(sf.asFile(), 16, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, full_path, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.set(io, "k1", "v1", true, null).isOk());
+    try std.testing.expect(db.set(io, "k2", "v2", true, null).isOk());
+
+    const before = file_mod.test_dir_sync_count.load(.monotonic);
+    try std.testing.expect(db.rebuildAdvanced(io, .{}, false, false).isOk());
+    try std.testing.expectEqual(before, file_mod.test_dir_sync_count.load(.monotonic));
+    try std.testing.expect(db.rebuildAdvanced(io, .{}, false, true).isOk());
+    try std.testing.expectEqual(before + 1, file_mod.test_dir_sync_count.load(.monotonic));
+
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(alloc);
+    try std.testing.expect(db.get(io, "k2", &val).isOk());
+    try std.testing.expectEqualStrings("v2", val.items);
+    try std.testing.expectEqual(@as(i64, 2), db.countSimple());
     try std.testing.expect(db.close(io).isOk());
 }

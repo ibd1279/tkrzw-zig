@@ -6539,3 +6539,27 @@ test "TreeDBM: cursor moves on a closed database return PRECONDITION_ERROR (C++ 
     try testing.expectEqualStrings("a", key.items);
     try testing.expect(db.close(io).isOk());
 }
+
+test "TreeDBM: hard rebuild synchronizes the parent directory through HashDBM" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "hardsync.tkt");
+    var db = try openTestDB(path, .{});
+    defer db.deinit(io);
+    var kb: [16]u8 = undefined;
+    for (0..50) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d}", .{i});
+        try testing.expect(db.set(io, k, "v", true, null).isOk());
+    }
+    const before = file_mod.test_dir_sync_count.load(.monotonic);
+    try testing.expect(db.rebuildAdvanced(io, .{}, false, true).isOk());
+    try testing.expectEqual(before + 1, file_mod.test_dir_sync_count.load(.monotonic));
+    try testing.expectEqual(@as(i64, 50), db.countSimple());
+    var v: std.ArrayList(u8) = .empty;
+    defer v.deinit(testing.allocator);
+    try testing.expect(db.get(io, "k42", &v).isOk());
+    try testing.expectEqualStrings("v", v.items);
+    try testing.expect(db.close(io).isOk());
+}

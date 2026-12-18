@@ -3432,6 +3432,7 @@ pub const SkipDBM = struct {
 
     pub fn rebuildAdvancedWithPolicy(self: *SkipDBM, io: std.Io, params: TuningParameters, skip_broken: bool, sync_hard: bool, policy: thread_util.LockPolicy) Status {
         _ = skip_broken;
+        var dir_sync_status = Status.init(.SUCCESS);
         {
             thread_util.acquireRwLock(&self.impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
@@ -3485,6 +3486,13 @@ pub const SkipDBM = struct {
             // offset.
             cancelIteratorsImpl(self.impl);
 
+            // As C++ SkipDBMImpl::Rebuild (tkrzw_dbm_skip.cc:825-834): with
+            // sync_hard, after the rename the parent directory is synchronized
+            // too, so the new directory entry reaches the device. The rebuild
+            // is already committed, so as upstream's `status |=` a failure is
+            // reported but the database is still made ready below.
+            if (sync_hard) dir_sync_status = file_mod.syncParentDirectory(io, self.impl.path.items);
+
             // The merge wrote the metadata of a closed file. The database is
             // still open, so as C++ Rebuild (SaveMetadata(file_, false)) and
             // synchronize do, mark it open again: a crash before the next
@@ -3505,10 +3513,10 @@ pub const SkipDBM = struct {
                 self.impl.step_unit, self.impl.max_cached_records, self.impl.num_records, self.impl.allocator,
             ) catch null;
         }
-        // The hard sync of sync_hard happened in rebuildFileDirectImpl, under
-        // the same lock hold as the rebuild (as C++ Rebuild), so a completed
+        // The hard sync of sync_hard (file and directory) happened under the
+        // same lock hold as the rebuild (as C++ Rebuild), so a completed
         // rebuild is never reported as a lock failure.
-        return Status.init(.SUCCESS);
+        return dir_sync_status;
     }
 
     /// Lock-free: reads only integer fields that are stable during normal operation.
@@ -7773,5 +7781,33 @@ test "SkipDBM: close resets counters, metadata and tuning as C++ Close" {
     try std.testing.expectEqual(DEFAULT_OFFSET_WIDTH, db.impl.offset_width);
     try std.testing.expectEqual(DEFAULT_STEP_UNIT, db.impl.step_unit);
     try std.testing.expectEqual(DEFAULT_MAX_LEVEL, db.impl.max_level);
+    try std.testing.expect(db.close(io).isOk());
+}
+
+test "SkipDBM: hard rebuild synchronizes the parent directory, as C++ Rebuild" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p = try skipTestPath(alloc, &tmp, "hardsync.tks");
+    defer alloc.free(p);
+
+    var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, p, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.set(io, "b", "2", true, null).isOk());
+
+    const before = file_mod.test_dir_sync_count.load(.monotonic);
+    try std.testing.expect(db.rebuildAdvanced(io, .{}, false, false).isOk());
+    try std.testing.expectEqual(before, file_mod.test_dir_sync_count.load(.monotonic));
+    try std.testing.expect(db.rebuildAdvanced(io, .{}, false, true).isOk());
+    try std.testing.expectEqual(before + 1, file_mod.test_dir_sync_count.load(.monotonic));
+
+    var v: std.ArrayList(u8) = .empty;
+    defer v.deinit(alloc);
+    try std.testing.expect(db.get(io, "b", &v).isOk());
+    try std.testing.expectEqualStrings("2", v.items);
+    try std.testing.expectEqual(@as(i64, 2), db.countSimple());
     try std.testing.expect(db.close(io).isOk());
 }
