@@ -152,6 +152,25 @@ fn runCoreSuite(comptime Backend: type, comptime caps: Capabilities) !void {
     var kbuf: std.ArrayList(u8) = .empty;
     defer kbuf.deinit(alloc);
 
+    // 0. Upstream CommonDBMTest::IteratorBoundTest (tkrzw_dbm_test_common.h
+    // 1434-1442): on an empty database First is SUCCESS on every backend
+    // and Last/Jump/JumpLower/JumpUpper are SUCCESS on ordered ones; the
+    // cursor is unpositioned so Get returns NOT_FOUND.
+    {
+        var cur0 = try db.makeCursor(io);
+        defer cur0.deinit(io);
+        try testing.expectEqual(Code.SUCCESS, cur0.first(io).code);
+        try testing.expectEqual(Code.NOT_FOUND_ERROR, cur0.get(io, null, null).code);
+        if (caps.ordered) {
+            try testing.expectEqual(Code.SUCCESS, cur0.last(io).code);
+            try testing.expectEqual(Code.SUCCESS, cur0.jump(io, "").code);
+            try testing.expectEqual(Code.SUCCESS, cur0.jumpLower(io, "", true).code);
+            try testing.expectEqual(Code.SUCCESS, cur0.jumpLower(io, "", false).code);
+            try testing.expectEqual(Code.SUCCESS, cur0.jumpUpper(io, "", true).code);
+            try testing.expectEqual(Code.SUCCESS, cur0.jumpUpper(io, "", false).code);
+            try testing.expectEqual(Code.NOT_FOUND_ERROR, cur0.get(io, null, null).code);
+        }
+    }
     // 1. UpdateLogger wiring & basic CRUD (including empty & binary NUL payloads).
     var spy = LoggerSpy{};
     var logger = spy.asLogger();
