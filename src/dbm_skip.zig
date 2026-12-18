@@ -931,6 +931,8 @@ const RecordSorter = struct {
     current_mem_size: i64,
     tmp_paths: std.ArrayListUnmanaged([]u8) = .empty,
     tmp_file_owners: std.ArrayListUnmanaged(File) = .empty,
+    /// Files of merged sources (C++ RecordSorter::TakeFileOwnership), freed at deinit.
+    owned_files: std.ArrayListUnmanaged(File) = .empty,
     slots: std.ArrayListUnmanaged(SortSlot) = .empty,
     heap: std.PriorityQueue(*SortSlot, void, sortSlotLessThan) = .empty,
     finished: bool,
@@ -982,6 +984,12 @@ const RecordSorter = struct {
             file.deinit(allocator);
         }
         self.tmp_file_owners.deinit(allocator);
+
+        // Slots referencing these files were freed above.
+        for (self.owned_files.items) |file| {
+            file.deinit(allocator);
+        }
+        self.owned_files.deinit(allocator);
 
         for (self.tmp_paths.items) |path| {
             _ = file_mod.removeFile(path);
@@ -1083,15 +1091,19 @@ const RecordSorter = struct {
         // Store skip record source for merge; will be processed in finish()
         // Note: rec is a temporary stack object; we extract its data and file reference
 
-        // Read first record to initialize the slot
+        // As C++ RecordSorter::Finish: an empty source adds nothing, and a
+        // source whose first record cannot be read is an error.
+        if (record_base >= rec.file.getSizeSimple()) return;
         const meta_status = rec.readMetadataKey(io, record_base, 0);
         if (!meta_status.isOk()) {
-            return;
+            rec.deinit();
+            return error.ReadFailed;
         }
 
         const body_status = rec.readBody(io);
         if (!body_status.isOk()) {
-            return;
+            rec.deinit();
+            return error.ReadFailed;
         }
 
         // Create a new SkipRecord allocated on heap to persist beyond this function
@@ -1232,7 +1244,9 @@ const RecordSorter = struct {
     }
 
     fn isUpdated(self: *RecordSorter) bool {
-        return self.current_entries.items.len > 0 or self.tmp_paths.items.len > 0;
+        // As C++ IsUpdated, an added skip record source (a merged database)
+        // counts as an update.
+        return self.current_entries.items.len > 0 or self.tmp_paths.items.len > 0 or self.slots.items.len > 0;
     }
 };
 
@@ -3813,6 +3827,9 @@ pub const SkipDBM = struct {
         return result;
     }
 
+    /// Merges the records of another SkipDBM file at the next synchronize, as
+    /// C++ SkipDBMImpl::MergeSkipDatabase: the source is opened to learn its
+    /// record format, then added to the sorter as a source read in that format.
     pub fn mergeSkipDatabase(self: *SkipDBM, io: std.Io, src_path: []const u8) Status {
         thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
             return thread_util.lockErrorToStatus(err);
@@ -3820,43 +3837,54 @@ pub const SkipDBM = struct {
 
         if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
         if (!self.impl.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
+        if (!self.impl.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy");
 
-        // Open source database
+        // Open the source as a database to validate it and read its format.
+        var src_format: RecordFormat = undefined;
+        {
+            const probe_file = StdFile.create(self.allocator) catch return Status.init(.SYSTEM_ERROR);
+            var src_dbm = SkipDBM.init(probe_file.asFile(), self.allocator, .{}) catch {
+                probe_file.asFile().deinit(self.allocator);
+                return Status.init(.SYSTEM_ERROR);
+            };
+            defer src_dbm.deinit(io);
+            const probe_status = src_dbm.open(io, src_path, false, .{});
+            if (!probe_status.isOk()) return probe_status;
+            src_format = RecordFormat.of(src_dbm.impl);
+            const close_status = src_dbm.close(io);
+            if (!close_status.isOk()) return close_status;
+        }
+
         const src_file_ptr = StdFile.create(self.allocator) catch {
             return Status.init(.SYSTEM_ERROR);
         };
-        var src_file = src_file_ptr.asFile();
+        const src_file = src_file_ptr.asFile();
+        var file_owned = true;
+        defer if (file_owned) src_file.deinit(self.allocator);
 
-        const open_status = src_file.open(io, src_path, false, .{ .no_lock = true }); // import source; caller ensures no concurrent writes
+        const open_status = src_file.open(io, src_path, false, .{ .no_lock = true });
         if (!open_status.isOk()) {
             return open_status;
         }
-        defer _ = src_file.close(io);
 
-        // Iterate through source records and insert into self
-        var offset: i64 = METADATA_SIZE;
-        var index: i64 = 0;
-
-        while (offset < src_file.getSizeSimple()) {
-            var rec = SkipRecord.init(src_file, self.impl.offset_width, self.impl.step_unit, self.impl.max_level, self.allocator);
-            defer rec.deinit();
-
-            const meta_status = rec.readMetadataKey(io, offset, index);
-            if (!meta_status.isOk()) break;
-
-            const body_status = rec.readBody(io);
-            if (!body_status.isOk()) break;
-
-            // Insert record if not a REMOVING_VALUE
-            if (!std.mem.eql(u8, rec.value_ptr orelse "", REMOVING_VALUE)) {
-                const set_status = setImpl(self.impl, io, rec.key_ptr, rec.value_ptr orelse "", true);
-                if (!set_status.isOk()) break;
-            }
-
-            offset += @as(i64, @intCast(rec.whole_size));
-            index += 1;
-        }
-
+        // Reserve first so the source cannot be added without its file being owned.
+        self.impl.sorter.?.owned_files.ensureUnusedCapacity(self.allocator, 1) catch {
+            _ = src_file.close(io);
+            return Status.init(.SYSTEM_ERROR);
+        };
+        var src_rec = SkipRecord.init(src_file, src_format.offset_width, src_format.step_unit, src_format.max_level, self.allocator);
+        self.impl.sorter.?.addSkipRecord(io, &src_rec, METADATA_SIZE) catch |err| {
+            _ = src_file.close(io);
+            return switch (err) {
+                error.ReadFailed => Status.initMsg(.BROKEN_DATA_ERROR, "unreadable source record"),
+                else => Status.init(.SYSTEM_ERROR),
+            };
+        };
+        // As C++ TakeFileOwnership: the sorter keeps the file open until it is
+        // released, after the merge at the next synchronize.
+        self.impl.sorter.?.owned_files.appendAssumeCapacity(src_file);
+        file_owned = false;
+        self.impl.updated = true;
         return Status.init(.SUCCESS);
     }
 
@@ -7228,4 +7256,110 @@ test "SkipDBM: processMulti does not apply an update the logger rejects" {
     try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "c", &v).code);
     try std.testing.expect(db.get(io, "a", &v).isOk());
     try std.testing.expectEqualStrings("1", v.items);
+}
+
+fn skipWriteMergeSource(alloc: std.mem.Allocator, path: []const u8, params: TuningParameters, first: usize, count: usize, step: usize) !void {
+    const io = std.testing.io;
+    var s = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer s.deinit(io);
+    try std.testing.expect(s.openAdvanced(io, path, true, .{ .truncate = true }, params).isOk());
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        var kb: [16]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>4}", .{first + i * step});
+        try std.testing.expect(s.set(io, k, k, true, null).isOk());
+    }
+    try std.testing.expect(s.close(io).isOk());
+}
+
+test "SkipDBM: mergeSkipDatabase reads the source in its own record format" {
+    // C++ MergeSkipDatabase opens the source to learn its offset width, step
+    // unit and max level, and the sorter reads the source with those.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src = try skipTestPath(alloc, &tmp, "merge_src.tks");
+    defer alloc.free(src);
+    const dst = try skipTestPath(alloc, &tmp, "merge_dst.tks");
+    defer alloc.free(dst);
+    // Source keys are the odd numbers 1..39, destination keys the even 0..38.
+    try skipWriteMergeSource(alloc, src, .{ .offset_width = 3, .step_unit = 2, .max_level = 5 }, 1, 20, 2);
+
+    var d = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer d.deinit(io);
+    try std.testing.expect(d.open(io, dst, true, .{ .truncate = true }).isOk());
+    var i: usize = 0;
+    while (i < 20) : (i += 1) {
+        var kb: [16]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>4}", .{i * 2});
+        try std.testing.expect(d.set(io, k, k, true, null).isOk());
+    }
+    try std.testing.expect(d.mergeSkipDatabase(io, src).isOk());
+    try std.testing.expect(d.synchronize(io, false).isOk());
+
+    var n: i64 = 0;
+    try std.testing.expect(d.count(&n).isOk());
+    try std.testing.expectEqual(@as(i64, 40), n);
+    try std.testing.expect(d.validateRecords(io).isOk());
+    var v: std.ArrayList(u8) = .empty;
+    defer v.deinit(alloc);
+    i = 0;
+    while (i < 40) : (i += 1) {
+        var kb: [16]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>4}", .{i});
+        try std.testing.expectEqual(Code.SUCCESS, d.get(io, k, &v).code);
+        try std.testing.expectEqualStrings(k, v.items);
+    }
+}
+
+test "SkipDBM: mergeSkipDatabase into an insert-in-order database keeps records ordered" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src = try skipTestPath(alloc, &tmp, "merge_io_src.tks");
+    defer alloc.free(src);
+    const dst = try skipTestPath(alloc, &tmp, "merge_io_dst.tks");
+    defer alloc.free(dst);
+    try skipWriteMergeSource(alloc, src, .{}, 0, 10, 2);
+
+    var d = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer d.deinit(io);
+    try std.testing.expect(d.openAdvanced(io, dst, true, .{ .truncate = true }, .{ .insert_in_order = true }).isOk());
+    try std.testing.expect(d.set(io, "k0005", "k0005", true, null).isOk());
+    try std.testing.expect(d.mergeSkipDatabase(io, src).isOk());
+    try std.testing.expect(d.synchronize(io, false).isOk());
+    var n: i64 = 0;
+    try std.testing.expect(d.count(&n).isOk());
+    try std.testing.expectEqual(@as(i64, 11), n);
+    try std.testing.expect(d.validateRecords(io).isOk());
+    var v: std.ArrayList(u8) = .empty;
+    defer v.deinit(alloc);
+    try std.testing.expect(d.get(io, "k0005", &v).isOk());
+    try std.testing.expect(d.get(io, "k0018", &v).isOk());
+}
+
+test "SkipDBM: mergeSkipDatabase reports a missing or invalid source" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const missing = try skipTestPath(alloc, &tmp, "missing.tks");
+    defer alloc.free(missing);
+    const garbage = try skipTestPath(alloc, &tmp, "garbage.tks");
+    defer alloc.free(garbage);
+    const dst = try skipTestPath(alloc, &tmp, "merge_err_dst.tks");
+    defer alloc.free(dst);
+    try tmp.dir.writeFile(io, .{ .sub_path = "garbage.tks", .data = "this file is not a skip database, just some bytes long enough to be read as a header" });
+
+    var d = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer d.deinit(io);
+    try std.testing.expect(d.open(io, dst, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(!d.mergeSkipDatabase(io, missing).isOk());
+    try std.testing.expect(!d.mergeSkipDatabase(io, garbage).isOk());
+    try std.testing.expect(d.synchronize(io, false).isOk());
+    var n: i64 = 0;
+    try std.testing.expect(d.count(&n).isOk());
+    try std.testing.expectEqual(@as(i64, 0), n);
 }
