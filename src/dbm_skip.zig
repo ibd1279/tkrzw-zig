@@ -2311,7 +2311,7 @@ fn finishStorageImpl(impl: *SkipDBMImpl, io: std.Io, reducer: ?ReducerType, sour
 /// Rewrites the already-sorted main SkipDBM file directly from `source` format
 /// into the current format on `impl`, without invoking RecordSorter or an
 /// intermediate prepareStorageImpl (#32). Matches C++ SkipDBMImpl::Rebuild.
-fn rebuildFileDirectImpl(impl: *SkipDBMImpl, io: std.Io, source: RecordFormat) Status {
+fn rebuildFileDirectImpl(impl: *SkipDBMImpl, io: std.Io, source: RecordFormat, sync_hard: bool) Status {
     var rebuild_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const rebuild_path = std.fmt.bufPrint(&rebuild_path_buf, "{s}.tmp.rebuild", .{impl.path.items}) catch {
         return Status.init(.SYSTEM_ERROR);
@@ -2377,6 +2377,13 @@ fn rebuildFileDirectImpl(impl: *SkipDBMImpl, io: std.Io, source: RecordFormat) S
     impl.timestamp = currentTimeMicros(io);
     const meta_st = saveMetadata(impl, io, new_file, true);
     if (!meta_st.isOk()) return meta_st;
+
+    // As C++ Rebuild: with sync_hard, the rebuilt file reaches the device
+    // before it replaces the database file.
+    if (sync_hard) {
+        const sync_st = new_file.synchronize(io, true);
+        if (!sync_st.isOk()) return sync_st;
+    }
 
     // Close new_file cleanly before atomic rename over impl.path (POSIX rename
     // keeps impl.file valid if rename fails, so impl.file stays open on error).
@@ -3385,7 +3392,7 @@ pub const SkipDBM = struct {
             self.impl.step_unit = new_format.step_unit;
             self.impl.max_level = new_format.max_level;
 
-            const rebuild_status = rebuildFileDirectImpl(self.impl, io, old_format);
+            const rebuild_status = rebuildFileDirectImpl(self.impl, io, old_format, sync_hard);
             if (!rebuild_status.isOk()) {
                 if (self.impl.open) {
                     self.impl.offset_width = old_format.offset_width;
@@ -3432,7 +3439,9 @@ pub const SkipDBM = struct {
                 self.impl.step_unit, self.impl.max_cached_records, self.impl.num_records, self.impl.allocator,
             ) catch null;
         }
-        if (sync_hard) return self.synchronizeWithPolicy(io, true, policy);
+        // The hard sync of sync_hard happened in rebuildFileDirectImpl, under
+        // the same lock hold as the rebuild (as C++ Rebuild), so a completed
+        // rebuild is never reported as a lock failure.
         return Status.init(.SUCCESS);
     }
 
@@ -7386,4 +7395,47 @@ test "SkipDBM: getByIndex on a closed database is a precondition error" {
     try std.testing.expectEqualStrings("a", k.items);
     try std.testing.expect(db.close(io).isOk());
     try std.testing.expectEqual(Code.PRECONDITION_ERROR, db.getByIndex(io, 0, &k, null).code);
+}
+
+test "SkipDBM: rebuild with sync_hard syncs inside the same lock hold" {
+    // C++ SkipDBMImpl::Rebuild holds one lock_guard for the whole rebuild,
+    // synchronizes the rebuilt file there when sync_hard is set, and prepares
+    // storage once. Releasing the lock and calling synchronize let another
+    // locker in between and could report INFEASIBLE after a finished rebuild.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p = try skipTestPath(alloc, &tmp, "rebuild_sync.tks");
+    defer alloc.free(p);
+
+    var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, p, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.set(io, "b", "2", true, null).isOk());
+
+    const PrepCounter = struct {
+        var count: usize = 0;
+        fn onPrep(_: *SkipDBMImpl) void {
+            count += 1;
+        }
+    };
+    PrepCounter.count = 0;
+    prepare_storage_hook = &PrepCounter.onPrep;
+    defer prepare_storage_hook = null;
+    try std.testing.expect(db.rebuildAdvancedWithPolicy(io, .{}, false, true, .try_once).isOk());
+    prepare_storage_hook = null;
+
+    // One prepareStorage: the rebuild's own. A second would mean a separate
+    // synchronize ran after the lock was released.
+    try std.testing.expectEqual(@as(usize, 1), PrepCounter.count);
+
+    var v: std.ArrayList(u8) = .empty;
+    defer v.deinit(alloc);
+    try std.testing.expect(db.get(io, "b", &v).isOk());
+    try std.testing.expectEqualStrings("2", v.items);
+    try std.testing.expect(db.set(io, "c", "3", true, null).isOk());
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    try std.testing.expectEqual(@as(i64, 3), db.countSimple());
 }
