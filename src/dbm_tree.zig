@@ -3748,6 +3748,7 @@ pub const TreeDBM = struct {
             thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
             defer dbm_impl.mutex.unlockShared(io);
+            if (!dbm_impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
             return iterSetPositionFirst(io, self.impl, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
@@ -3757,6 +3758,7 @@ pub const TreeDBM = struct {
             thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
             defer dbm_impl.mutex.unlockShared(io);
+            if (!dbm_impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
             return iterSetPositionLast(io, self.impl, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
@@ -3766,6 +3768,7 @@ pub const TreeDBM = struct {
             thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
             defer dbm_impl.mutex.unlockShared(io);
+            if (!dbm_impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
             return iterJump(io, self.impl, key, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
@@ -3775,6 +3778,7 @@ pub const TreeDBM = struct {
             thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
             defer dbm_impl.mutex.unlockShared(io);
+            if (!dbm_impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
             return iterJumpLower(io, self.impl, key, inclusive, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
@@ -3784,6 +3788,7 @@ pub const TreeDBM = struct {
             thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
             defer dbm_impl.mutex.unlockShared(io);
+            if (!dbm_impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
             return iterJumpUpper(io, self.impl, key, inclusive, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
@@ -3793,6 +3798,10 @@ pub const TreeDBM = struct {
             thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
             defer dbm_impl.mutex.unlockShared(io);
+            // As C++ Next/Previous: an unpositioned cursor is NOT_FOUND; a
+            // positioned one needs an open database.
+            if (self.impl.keySlice() == null) return Status.init(.NOT_FOUND_ERROR);
+            if (!dbm_impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
             return iterNext(io, self.impl, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
@@ -3802,6 +3811,10 @@ pub const TreeDBM = struct {
             thread_util.acquireRwLockShared(&dbm_impl.mutex, io, policy) catch |err|
                 return thread_util.lockErrorToStatus(err);
             defer dbm_impl.mutex.unlockShared(io);
+            // As C++ Next/Previous: an unpositioned cursor is NOT_FOUND; a
+            // positioned one needs an open database.
+            if (self.impl.keySlice() == null) return Status.init(.NOT_FOUND_ERROR);
+            if (!dbm_impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened database");
             return iterPrevious(io, self.impl, policy) catch Status.init(.SYSTEM_ERROR);
         }
 
@@ -6494,5 +6507,35 @@ test "TreeDBM: clear() resets the position of live cursors (C++ Clear)" {
     try testing.expect(cur.first(io).isOk());
     try testing.expect(cur.get(io, &key, null).isOk());
     try testing.expectEqualStrings("z", key.items);
+    try testing.expect(db.close(io).isOk());
+}
+
+test "TreeDBM: cursor moves on a closed database return PRECONDITION_ERROR (C++ First/Last/Jump*)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "closedcur.tkt");
+    var db = try openTestDB(path, .{});
+    defer db.deinit(io);
+    try testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try testing.expect(db.close(io).isOk());
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try testing.expectEqual(Code.PRECONDITION_ERROR, cur.first(io).code);
+    try testing.expectEqual(Code.PRECONDITION_ERROR, cur.last(io).code);
+    try testing.expectEqual(Code.PRECONDITION_ERROR, cur.jump(io, "a").code);
+    try testing.expectEqual(Code.PRECONDITION_ERROR, cur.jumpLower(io, "a", true).code);
+    try testing.expectEqual(Code.PRECONDITION_ERROR, cur.jumpUpper(io, "a", true).code);
+    // Unpositioned, as C++ Next/Previous: NOT_FOUND.
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.next(io).code);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.previous(io).code);
+    // Reopened, the same cursor works.
+    try testing.expect(db.open(io, path, true, .{}).isOk());
+    try testing.expect(cur.first(io).isOk());
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(testing.allocator);
+    try testing.expect(cur.get(io, &key, null).isOk());
+    try testing.expectEqualStrings("a", key.items);
     try testing.expect(db.close(io).isOk());
 }
