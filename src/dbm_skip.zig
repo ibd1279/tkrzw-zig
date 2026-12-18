@@ -41,6 +41,7 @@ pub const RecordType = file_util.RecordType;
 const METADATA_SIZE: i64 = 128;
 const META_MAGIC_DATA: []const u8 = "TkrzwSDB\n";
 const RECORD_MAGIC: u8 = 0xFF;
+const CLOSURE_FLAG_NONE: u8 = 0x00;
 const CLOSURE_FLAG_CLOSE: u8 = 0x01;
 const REMOVING_VALUE: []const u8 = &[_]u8{ 0xDE, 0xAD, 0x00, 0x19, 0x78, 0x02, 0x11 };
 const PKG_MAJOR_VERSION: u8 = 1;
@@ -1875,10 +1876,52 @@ fn closeImplWithPolicy(impl: *SkipDBMImpl, io: std.Io, policy: thread_util.LockP
 
     _ = impl.file.close(io);
 
+    // A read-only or unhealthy database still holds the sorter (and, with
+    // insert_in_order, the sorted file) of prepareStorageImpl: release them
+    // as C++ Close's record_sorter_.reset does, so a reopen does not leak.
+    if (impl.sorted_file) |sf| {
+        _ = sf.close(io);
+        _ = file_mod.removeFile(impl.sorted_path.items);
+        sf.deinit(impl.allocator);
+        impl.sorted_file = null;
+    }
+    if (impl.sorter) |sorter| {
+        sorter.deinit(io);
+        impl.sorter = null;
+    }
+    if (impl.cache) |cache| {
+        cache.deinit();
+        impl.cache = null;
+    }
+
+    // As C++ SkipDBMImpl::Close (tkrzw_dbm_skip.cc:374-399): forget the
+    // closed file so a reopen of this instance (or a new file) starts from
+    // the defaults. max_cached_records is kept, as upstream keeps it.
     impl.open = false;
     impl.writable = false;
+    impl.healthy = false;
+    impl.auto_restored = false;
     impl.updated = false;
     impl.removed = false;
+    impl.path.clearRetainingCapacity();
+    impl.sorted_path.clearRetainingCapacity();
+    impl.pkg_major_version = 0;
+    impl.pkg_minor_version = 0;
+    impl.offset_width = DEFAULT_OFFSET_WIDTH;
+    impl.step_unit = DEFAULT_STEP_UNIT;
+    impl.max_level = DEFAULT_MAX_LEVEL;
+    impl.closure_flags = CLOSURE_FLAG_NONE;
+    impl.num_records = 0;
+    impl.eff_data_size = 0;
+    impl.file_size = 0;
+    impl.timestamp = 0;
+    impl.db_type = 0;
+    @memset(&impl.opaque_metadata, 0);
+    impl.sort_mem_size = DEFAULT_SORT_MEM_SIZE;
+    impl.insert_in_order = false;
+    @memset(&impl.past_offsets, 0);
+    impl.old_num_records = 0;
+    impl.old_eff_data_size = 0;
 
     return Status.init(.SUCCESS);
 }
@@ -7639,4 +7682,96 @@ test "SkipDBM: Cursor.step follows DBM::Iterator::Step" {
     try std.testing.expectEqual(Code.SUCCESS, cur.step(io, &k, null).code);
     try std.testing.expectEqualStrings("k001", k.items);
     try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.step(io, &k, null).code);
+}
+
+test "SkipDBM: reopening the same instance frees the previous record cache" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p = try skipTestPath(alloc, &tmp, "reopen.tks");
+    defer alloc.free(p);
+
+    var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, p, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.set(io, "b", "2", true, null).isOk());
+    try std.testing.expect(db.close(io).isOk());
+
+    // Reopen without truncation: data intact.
+    try std.testing.expect(db.open(io, p, true, .{}).isOk());
+    try std.testing.expectEqual(@as(i64, 2), db.countSimple());
+    var v: std.ArrayList(u8) = .empty;
+    defer v.deinit(alloc);
+    try std.testing.expect(db.get(io, "b", &v).isOk());
+    try std.testing.expectEqualStrings("2", v.items);
+    try std.testing.expect(db.close(io).isOk());
+
+    // Read-only reopen and close, then reopen writable.
+    try std.testing.expect(db.open(io, p, false, .{}).isOk());
+    try std.testing.expectEqual(@as(i64, 2), db.countSimple());
+    try std.testing.expect(db.close(io).isOk());
+    try std.testing.expect(db.open(io, p, true, .{}).isOk());
+    try std.testing.expect(db.close(io).isOk());
+    // testing.allocator reports any leaked record cache or sorter.
+}
+
+test "SkipDBM: close resets counters, metadata and tuning as C++ Close" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p = try skipTestPath(alloc, &tmp, "reset.tks");
+    defer alloc.free(p);
+    const p2 = try skipTestPath(alloc, &tmp, "reset2.tks");
+    defer alloc.free(p2);
+
+    var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.openAdvanced(io, p, true, .{ .truncate = true }, .{
+        .offset_width = 5,
+        .step_unit = 8,
+        .max_level = 6,
+        .sort_mem_size = 4096,
+        .insert_in_order = true,
+    }).isOk());
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.set(io, "b", "22", true, null).isOk());
+    try std.testing.expect(db.setDatabaseType(io, 7).isOk());
+    try std.testing.expect(db.setOpaqueMetadata("opaque").isOk());
+    try std.testing.expect(db.close(io).isOk());
+
+    const impl = db.impl;
+    try std.testing.expectEqual(@as(i64, 0), impl.num_records);
+    try std.testing.expectEqual(@as(i64, 0), impl.eff_data_size);
+    try std.testing.expectEqual(@as(i64, 0), impl.file_size);
+    try std.testing.expectEqual(@as(i64, 0), impl.timestamp);
+    try std.testing.expectEqual(@as(u32, 0), impl.db_type);
+    try std.testing.expectEqual(@as(u8, 0), impl.closure_flags);
+    try std.testing.expectEqual(@as(u8, 0), impl.pkg_major_version);
+    try std.testing.expect(std.mem.allEqual(u8, &impl.opaque_metadata, 0));
+    try std.testing.expectEqual(DEFAULT_OFFSET_WIDTH, impl.offset_width);
+    try std.testing.expectEqual(DEFAULT_STEP_UNIT, impl.step_unit);
+    try std.testing.expectEqual(DEFAULT_MAX_LEVEL, impl.max_level);
+    try std.testing.expectEqual(DEFAULT_SORT_MEM_SIZE, impl.sort_mem_size);
+    try std.testing.expect(!impl.insert_in_order);
+    try std.testing.expectEqual(@as(usize, 0), impl.path.items.len);
+    try std.testing.expect(impl.cache == null and impl.sorter == null and impl.sorted_file == null);
+    try std.testing.expect(!impl.writable and !impl.healthy and !impl.auto_restored);
+
+    // Truncating reopen of the same file starts from zero.
+    try std.testing.expect(db.open(io, p, true, .{ .truncate = true }).isOk());
+    try std.testing.expectEqual(@as(i64, 0), db.countSimple());
+    try std.testing.expectEqual(@as(i64, 0), db.getEffectiveDataSize());
+    try std.testing.expectEqual(@as(u32, 0), db.getDatabaseType());
+    try std.testing.expect(std.mem.allEqual(u8, db.getOpaqueMetadata(), 0));
+    try std.testing.expect(db.close(io).isOk());
+
+    // A fresh file opened on the same instance does not inherit tuning.
+    try std.testing.expect(db.open(io, p2, true, .{ .truncate = true }).isOk());
+    try std.testing.expectEqual(DEFAULT_OFFSET_WIDTH, db.impl.offset_width);
+    try std.testing.expectEqual(DEFAULT_STEP_UNIT, db.impl.step_unit);
+    try std.testing.expectEqual(DEFAULT_MAX_LEVEL, db.impl.max_level);
+    try std.testing.expect(db.close(io).isOk());
 }
