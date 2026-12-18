@@ -880,8 +880,7 @@ pub const ShardDBM = struct {
             .value_buf = .empty,
             .done = false,
         };
-        if (!iter.cursor.first(io).isOk()) iter.done = true;
-        
+        if (!try dbm_mod.iteratorStep(iter.cursor.first(io))) iter.done = true;
         return iter;
     }
 
@@ -1029,6 +1028,9 @@ pub const ShardCursor = struct {
 
             const get_status = slot.iter.get(self.allocator, io, &key_list, &value_list);
             if (!get_status.isOk()) {
+                // As C++ ShardDBM::Iterator::First: a shard whose cursor has no
+                // record (empty shard) is skipped; only real errors abort.
+                if (get_status.code == .NOT_FOUND_ERROR) continue;
                 return get_status;
             }
 
@@ -1424,7 +1426,7 @@ pub const ShardIterator = struct {
         var key_ptr: []u8 = undefined;
         var val_ptr: []u8 = undefined;
         const st = self.cursor.get(&key_ptr, &val_ptr);
-        if (!st.isOk()) {
+        if (!try dbm_mod.iteratorStep(st)) {
             self.done = true;
             return null;
         }
@@ -1437,8 +1439,8 @@ pub const ShardIterator = struct {
         try self.value_buf.appendSlice(self.alloc, val_ptr);
 
         // Advance cursor
-        if (!self.cursor.next(io).isOk()) self.done = true;
-        
+        if (!try dbm_mod.iteratorStep(self.cursor.next(io))) self.done = true;
+
 
         return Entry{
             .key = self.key_buf.items,
@@ -2566,3 +2568,34 @@ test "ShardDBM: setLockTimeoutNs propagates across shards and shares deadline bu
 }
 
 // [DONE:wave.5.1]
+
+test "ShardDBM.iterate: a lock timeout is an error, not the end of iteration" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(dir_path);
+    const base_path = try std.fmt.allocPrint(alloc, "{s}/shard_iter.tkh", .{dir_path});
+    defer alloc.free(base_path);
+
+    const db = try ShardDBM.init(alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.open(alloc, io, base_path, 2, true, .{ .num_buckets = 16 }).isOk());
+    try std.testing.expect(db.set(io, "alpha", "1", true).isOk());
+
+    // Empty-shard and populated-shard iteration still ends cleanly.
+    {
+        var it = try db.iterate(alloc, io);
+        defer it.deinit(io);
+        var n: usize = 0;
+        while (try it.next(io)) |_| n += 1;
+        try std.testing.expectEqual(@as(usize, 1), n);
+    }
+
+    db.setLockTimeoutNs(0);
+    const idx = db.getShardIndex("alpha");
+    db.shards[idx].backend.hash.impl.mutex.lockUncancelable(io);
+    defer db.shards[idx].backend.hash.impl.mutex.unlock(io);
+    try std.testing.expectError(error.Infeasible, db.iterate(alloc, io));
+}

@@ -64,6 +64,25 @@ pub const CompareDesiredEntry = struct {
     value: CompareDesired,
 };
 
+/// Errors a Zig-style `Iterator.next` / `iterate` / `iterateFrom` can return
+/// for a failed cursor step (in addition to OutOfMemory).
+pub const IteratorError = error{ Infeasible, PreconditionError, BrokenData, SystemError };
+
+/// Shared status mapping for the Zig-style iterators of every backend:
+/// SUCCESS -> true (positioned), NOT_FOUND_ERROR -> false (end of iteration),
+/// anything else -> an error, so a lock timeout (INFEASIBLE_ERROR) or a read
+/// failure is never mistaken for the end of the data.
+pub fn iteratorStep(st: Status) IteratorError!bool {
+    return switch (st.code) {
+        .SUCCESS => true,
+        .NOT_FOUND_ERROR => false,
+        .INFEASIBLE_ERROR => error.Infeasible,
+        .PRECONDITION_ERROR => error.PreconditionError,
+        .BROKEN_DATA_ERROR => error.BrokenData,
+        else => error.SystemError,
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Shared built-in record processors
 // ---------------------------------------------------------------------------

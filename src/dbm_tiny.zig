@@ -1657,8 +1657,9 @@ pub const TinyDBM = struct {
                 .val_buf = &self.value_buf,
                 .alloc = self.alloc,
             };
-            if (self.cursor.process(io, Proc, &proc, false).isOk() and !proc.oom) filled = true;
+            const proc_st = self.cursor.process(io, Proc, &proc, false);
             if (proc.oom) return error.OutOfMemory;
+            filled = try dbm_mod.iteratorStep(proc_st);
 
             if (!filled) {
                 self.done = true;
@@ -1667,7 +1668,7 @@ pub const TinyDBM = struct {
 
             // Advance cursor. If it reaches the end, mark done so the next
             // call returns null rather than re-reading the last record.
-            if (!self.cursor.next(io).isOk()) self.done = true;
+            if (!try dbm_mod.iteratorStep(self.cursor.next(io))) self.done = true;
 
             return Entry{
                 .key = self.key_buf.items,
@@ -1699,7 +1700,7 @@ pub const TinyDBM = struct {
             .value_buf = .empty,
             .done = false,
         };
-        if (!iter.cursor.first(io).isOk()) iter.done = true;
+        if (!try dbm_mod.iteratorStep(iter.cursor.first(io))) iter.done = true;
         return iter;
     }
 
@@ -1715,7 +1716,7 @@ pub const TinyDBM = struct {
             .value_buf = .empty,
             .done = false,
         };
-        if (!iter.cursor.jump(io, key).isOk()) iter.done = true;
+        if (!try dbm_mod.iteratorStep(iter.cursor.jump(io, key))) iter.done = true;
         return iter;
     }
 
@@ -3702,4 +3703,28 @@ test "TinyDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB and bucket lo
     db.setLockTimeoutNs(0);
     try std.testing.expect(db.get(io, "k1", &val).isOk());
     try std.testing.expectEqualStrings("v1", val.items);
+}
+
+test "TinyDBM.Iterator: a lock timeout is an error, not the end of iteration" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try TinyDBM.init(file_mod.NullFile, 31, alloc);
+    defer db.deinit(io);
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.set(io, "b", "2", true, null).isOk());
+    var it = try db.iterate(alloc, io);
+    defer it.deinit(io);
+    db.setLockTimeoutNs(0);
+    db.impl.mutex.lockUncancelable(io);
+    const r = it.next(io);
+    db.impl.mutex.unlock(io);
+    try std.testing.expectError(error.Infeasible, r);
+    // After the lock is released the scan resumes and sees both records.
+    var n: usize = 0;
+    while (try it.next(io)) |_| n += 1;
+    try std.testing.expectEqual(@as(usize, 2), n);
+    db.impl.mutex.lockUncancelable(io);
+    defer db.impl.mutex.unlock(io);
+    // makeCursor reports the raw LockError, as for every backend.
+    try std.testing.expectError(error.WouldBlock, db.iterate(alloc, io));
 }
