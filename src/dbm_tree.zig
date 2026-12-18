@@ -2372,7 +2372,13 @@ const TreeDBMImpl = struct {
         if (self.open) {
             _ = self.closeImplWithPolicy(io, .blocking);
         }
-        for (self.iterators.items) |it| it.deinit();
+        // Orphan, never free: each Cursor owns its TreeDBMIteratorImpl and
+        // frees it in Cursor.deinit, as C++ ~TreeDBMImpl only sets
+        // iterator->dbm_ = nullptr.
+        for (self.iterators.items) |it| {
+            it.clearPosition();
+            it.dbm_impl = null;
+        }
         self.iterators.deinit(self.allocator);
         self.discardLeafCache(io);
         self.discardInnerCache(io);
@@ -6071,4 +6077,31 @@ test "TreeDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB and leaf lock
     try std.testing.expect(db.get(io, "k1", &val).isOk());
     try std.testing.expectEqualStrings("v1", val.items);
     try std.testing.expect(db.close(io).isOk());
+}
+
+test "TreeDBM: a cursor outliving its never-opened or closed database is orphaned, not freed" {
+    const io = std.testing.io;
+    // Never opened: deinit must leave the cursor's impl to the cursor.
+    {
+        const sf = try file_mod.StdFile.create(testing.allocator);
+        var db = try TreeDBM.init(sf.asFile(), testing.allocator);
+        var cur = try db.makeCursor(io);
+        db.deinit(io);
+        try testing.expectEqual(Code.PRECONDITION_ERROR, cur.first(io).code);
+        cur.deinit(io);
+    }
+    // Cursor registered after close(): same.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try tmpDbPath(&tmp, &pb, "orphan.tkt");
+        var db = try openTestDB(path, .{});
+        try testing.expect(db.set(io, "a", "1", true, null).isOk());
+        try testing.expect(db.close(io).isOk());
+        var cur = try db.makeCursor(io);
+        db.deinit(io);
+        try testing.expectEqual(Code.PRECONDITION_ERROR, cur.get(io, null, null).code);
+        cur.deinit(io);
+    }
 }
