@@ -278,9 +278,11 @@ fn SimpleCache(comptime T: type) type {
         }
 
         /// Insert node into cache. Caller guarantees `id` is not already present.
+        /// Atomic: on OutOfMemory neither the map nor the LRU list holds `id`.
         fn add(self: *Self, id: i64, node: *T, alloc: Allocator) !void {
+            try self.lru.ensureUnusedCapacity(alloc, 1);
             try self.map.put(alloc, id, node);
-            try self.lru.append(alloc, id);
+            self.lru.appendAssumeCapacity(id);
         }
 
         fn remove(self: *Self, alloc: Allocator, id: i64) ?*T {
@@ -6358,4 +6360,26 @@ test "TreeDBM: close resets counters, metadata and tuning as C++ Close" {
     try testing.expectEqual(@as(i32, 256), db.impl.max_branches);
     try testing.expectEqual(@as(i32, 0), db.impl.tree_level);
     try testing.expect(db.close(io).isOk());
+}
+
+test "TreeDBM: SimpleCache.add leaves no entry behind when it runs out of memory" {
+    // Fail each allocation add makes in turn; a failed add must leave the
+    // cache without the node, or callers that free the node on error leave
+    // a dangling pointer in the map.
+    var fail_index: usize = 0;
+    while (fail_index < 4) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const a = fa.allocator();
+        var cache = SimpleCache(u32).init(4);
+        defer cache.deinit(a);
+        var x: u32 = 7;
+        cache.add(5, &x, a) catch {
+            try testing.expect(cache.map.get(5) == null);
+            try testing.expectEqual(@as(usize, 0), cache.count());
+            try testing.expectEqual(@as(usize, 0), cache.lru.items.len);
+            continue;
+        };
+        try testing.expect(cache.get(5, true) == &x);
+        try testing.expectEqual(@as(usize, 1), cache.lru.items.len);
+    }
 }
