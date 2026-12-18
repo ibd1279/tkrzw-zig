@@ -2597,6 +2597,29 @@ fn removeImpl(impl: *SkipDBMImpl, io: std.Io, key: []const u8) Status {
     return status;
 }
 
+/// Applies a processor's action to `key` as C++ SkipDBMImpl::UpdateRecord does:
+/// a non-NOOP update is first written to the update logger (whose error is
+/// returned before the record is touched), then buffered.
+fn applyActionImpl(impl: *SkipDBMImpl, io: std.Io, key: []const u8, action: RecordAction) Status {
+    switch (action) {
+        .noop => return Status.init(.SUCCESS),
+        .set => |new_value| {
+            if (impl.update_logger) |ul| {
+                const log_status = ul.writeSet(key, new_value);
+                if (!log_status.isOk()) return log_status;
+            }
+            return updateRecordImpl(impl, io, key, new_value);
+        },
+        .remove => {
+            if (impl.update_logger) |ul| {
+                const log_status = ul.writeRemove(key);
+                if (!log_status.isOk()) return log_status;
+            }
+            return updateRecordImpl(impl, io, key, REMOVING_VALUE);
+        },
+    }
+}
+
 fn updateRecordImpl(impl: *SkipDBMImpl, io: std.Io, key: []const u8, value: []const u8) Status {
     atWriteOrMerge(impl);
     const status = blk: {
@@ -3570,12 +3593,7 @@ pub const SkipDBM = struct {
 
         const action = proc.processFull(rec.key_ptr, rec.value_ptr.?);
         if (!writable) return Status.init(.SUCCESS);
-        switch (action) {
-            .noop => {},
-            .remove => return removeImpl(self.impl, io, rec.key_ptr),
-            .set => |new_value| return updateRecordImpl(self.impl, io, rec.key_ptr, new_value),
-        }
-        return Status.init(.SUCCESS);
+        return applyActionImpl(self.impl, io, rec.key_ptr, action);
     }
 
     pub fn processEach(self: *SkipDBM, io: std.Io, comptime P: type, proc: *P, writable: bool) Status {
@@ -3619,17 +3637,8 @@ pub const SkipDBM = struct {
 
             const action = proc.processFull(rec.key_ptr, rec.value_ptr.?);
             if (writable) {
-                switch (action) {
-                    .noop => {},
-                    .remove => {
-                        status = removeImpl(self.impl, io, rec.key_ptr);
-                        if (!status.isOk()) return status;
-                    },
-                    .set => |new_value| {
-                        status = updateRecordImpl(self.impl, io, rec.key_ptr, new_value);
-                        if (!status.isOk()) return status;
-                    },
-                }
+                status = applyActionImpl(self.impl, io, rec.key_ptr, action);
+                if (!status.isOk()) return status;
             }
 
             offset += @as(i64, @intCast(rec.whole_size));
@@ -3669,20 +3678,13 @@ pub const SkipDBM = struct {
 
             const search_status = rec.search(io, METADATA_SIZE, self.impl.cache, key, false);
             if (!search_status.isOk()) {
-                if (search_status.code == .NOT_FOUND_ERROR) {
-                    const action = proc.processEmpty(key);
-                    if (writable) {
-                        switch (action) {
-                            .noop => {},
-                            .remove => {},
-                            .set => |new_value| {
-                                const set_status = updateRecordImpl(self.impl, io, key, new_value);
-                                if (!set_status.isOk()) return set_status;
-                            },
-                        }
-                    }
-                } else {
-                    return search_status;
+                if (search_status.code != .NOT_FOUND_ERROR) return search_status;
+                // As C++ ProcessImpl, an absent record's action goes through
+                // UpdateRecord too (a remove is logged and buffered).
+                const action = proc.processEmpty(key);
+                if (writable) {
+                    const update_status = applyActionImpl(self.impl, io, key, action);
+                    if (!update_status.isOk()) return update_status;
                 }
                 continue;
             }
@@ -3699,17 +3701,8 @@ pub const SkipDBM = struct {
             const action = proc.processFull(key, rec.value_ptr orelse "");
 
             if (writable) {
-                switch (action) {
-                    .noop => {},
-                    .remove => {
-                        const rm_status = removeImpl(self.impl, io, key);
-                        if (!rm_status.isOk()) return rm_status;
-                    },
-                    .set => |new_value| {
-                        const set_status = updateRecordImpl(self.impl, io, key, new_value);
-                        if (!set_status.isOk()) return set_status;
-                    },
-                }
+                const update_status = applyActionImpl(self.impl, io, key, action);
+                if (!update_status.isOk()) return update_status;
             }
         }
 
@@ -7147,4 +7140,92 @@ test "SkipDBM: processMulti on a closed database is a precondition error" {
     var cur: i64 = 0;
     try std.testing.expectEqual(Code.PRECONDITION_ERROR, db.increment(io, "c", 5, &cur, 0).code);
     try std.testing.expectEqual(Code.PRECONDITION_ERROR, db.compareExchange(io, "d", .absent, .{ .set = "v" }, null, null).code);
+}
+
+fn skipFailingWriteSet(_: *anyopaque, _: []const u8, _: []const u8) Status {
+    return Status.init(.SYSTEM_ERROR);
+}
+
+fn skipFailingWriteRemove(_: *anyopaque, _: []const u8) Status {
+    return Status.init(.SYSTEM_ERROR);
+}
+
+test "SkipDBM: processMulti, processFirst and processEach log their updates" {
+    // C++ routes every update of ProcessImpl/ProcessFirst/ProcessEach through
+    // UpdateRecord, which calls WriteSet or WriteRemove for non-NOOP results.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p = try skipTestPath(alloc, &tmp, "proc_log.tks");
+    defer alloc.free(p);
+    var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, p, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.set(io, "b", "2", true, null).isOk());
+    try std.testing.expect(db.synchronize(io, false).isOk());
+
+    var mock_ctx: SkipMockLoggerCtx = .{};
+    var mock_logger: UpdateLogger = .{
+        .ctx = @ptrCast(@alignCast(&mock_ctx)),
+        .vtable = &.{ .writeSet = skipMockWriteSet, .writeRemove = skipMockWriteRemove, .writeClear = skipMockWriteClear },
+    };
+    db.setUpdateLogger(&mock_logger);
+
+    var cur: i64 = 0;
+    try std.testing.expect(db.increment(io, "c", 5, &cur, 0).isOk());
+    try std.testing.expect(db.compareExchange(io, "d", .absent, .{ .set = "v" }, null, null).isOk());
+    try std.testing.expect(db.compareExchange(io, "a", .{ .exact = "1" }, .remove, null, null).isOk());
+    try std.testing.expectEqual(@as(i32, 2), mock_ctx.writeSet_count);
+    try std.testing.expectEqual(@as(i32, 1), mock_ctx.writeRemove_count);
+
+    const Setter = struct {
+        pub fn processFull(_: *@This(), _: []const u8, _: []const u8) RecordAction {
+            return .{ .set = "x" };
+        }
+        pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+    };
+    var setter: Setter = .{};
+    try std.testing.expect(db.processFirst(io, Setter, &setter, true).isOk());
+    try std.testing.expectEqual(@as(i32, 3), mock_ctx.writeSet_count);
+    // The file holds "a" and "b" (pending updates are not merged yet).
+    try std.testing.expect(db.processEach(io, Setter, &setter, true).isOk());
+    try std.testing.expectEqual(@as(i32, 5), mock_ctx.writeSet_count);
+    try std.testing.expectEqual(@as(i32, 1), mock_ctx.writeRemove_count);
+}
+
+test "SkipDBM: processMulti does not apply an update the logger rejects" {
+    // C++ UpdateRecord returns the logger's error before touching the record.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p = try skipTestPath(alloc, &tmp, "proc_log_fail.tks");
+    defer alloc.free(p);
+    var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, p, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.synchronize(io, false).isOk());
+
+    var dummy: u8 = 0;
+    var failing_logger: UpdateLogger = .{
+        .ctx = @ptrCast(&dummy),
+        .vtable = &.{ .writeSet = skipFailingWriteSet, .writeRemove = skipFailingWriteRemove, .writeClear = skipMockWriteClear },
+    };
+    db.setUpdateLogger(&failing_logger);
+    var cur: i64 = 0;
+    try std.testing.expectEqual(Code.SYSTEM_ERROR, db.increment(io, "c", 5, &cur, 0).code);
+    try std.testing.expectEqual(Code.SYSTEM_ERROR, db.compareExchange(io, "a", .{ .exact = "1" }, .remove, null, null).code);
+    db.setUpdateLogger(null);
+
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    var v: std.ArrayList(u8) = .empty;
+    defer v.deinit(alloc);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "c", &v).code);
+    try std.testing.expect(db.get(io, "a", &v).isOk());
+    try std.testing.expectEqualStrings("1", v.items);
 }
