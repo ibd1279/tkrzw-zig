@@ -2818,11 +2818,14 @@ pub const SkipDBM = struct {
             return Status.initMsg(.PRECONDITION_ERROR, "orphaned cursor");
         }
 
+        /// As C++ DBM::Iterator::Step: Get, then Next; Next's NOT_FOUND
+        /// (stepping off the last record) is SUCCESS, other errors are returned.
         pub fn step(self: *Cursor, io: std.Io, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
-            const st = self.get( io,key_out, value_out);
+            const st = self.get(io, key_out, value_out);
             if (!st.isOk()) return st;
-            _ = self.next(io);
-            return Status.init(.SUCCESS);
+            const next_st = self.next(io);
+            if (next_st.code == .NOT_FOUND_ERROR) return Status.init(.SUCCESS);
+            return next_st;
         }
     };
 
@@ -2845,6 +2848,8 @@ pub const SkipDBM = struct {
         key_buf: std.ArrayList(u8),
         value_buf: std.ArrayList(u8),
         done: bool,
+
+        pub const Error = error{ Infeasible, PreconditionError, BrokenData, SystemError };
 
         /// Advance and return the current entry, or null when exhausted.
         ///
@@ -2879,10 +2884,12 @@ pub const SkipDBM = struct {
             };
             const proc_st = self.cursor.process(io, Proc, &proc, false);
             if (proc.oom) return error.OutOfMemory;
-            if (proc_st.code == .INFEASIBLE_ERROR) return error.Infeasible;
             if (proc_st.isOk()) filled = true;
 
             if (!filled) {
+                // Only NOT_FOUND is the end of the iteration; any other
+                // status is an error, not a silently truncated result set.
+                if (proc_st.code != .NOT_FOUND_ERROR) return iterStatusToError(proc_st.code);
                 self.done = true;
                 return null;
             }
@@ -2890,8 +2897,10 @@ pub const SkipDBM = struct {
             // Advance cursor. If it reaches the end, mark done so the next
             // call returns null rather than re-reading the last record.
             const next_st = self.cursor.next(io);
-            if (next_st.code == .INFEASIBLE_ERROR) return error.Infeasible;
-            if (!next_st.isOk()) self.done = true;
+            if (!next_st.isOk()) {
+                if (next_st.code != .NOT_FOUND_ERROR) return iterStatusToError(next_st.code);
+                self.done = true;
+            }
 
             return Entry{
                 .key = self.key_buf.items,
@@ -2906,6 +2915,18 @@ pub const SkipDBM = struct {
             self.cursor.deinit(io);
         }
     };
+
+    /// Maps a non-OK, non-NOT_FOUND cursor status to the iterator error set:
+    /// INFEASIBLE -> Infeasible, PRECONDITION -> PreconditionError,
+    /// BROKEN_DATA -> BrokenData, anything else -> SystemError.
+    fn iterStatusToError(code: Code) Iterator.Error {
+        return switch (code) {
+            .INFEASIBLE_ERROR => error.Infeasible,
+            .PRECONDITION_ERROR => error.PreconditionError,
+            .BROKEN_DATA_ERROR => error.BrokenData,
+            else => error.SystemError,
+        };
+    }
 
     pub fn init(file: File, allocator: std.mem.Allocator, params: TuningParameters) std.mem.Allocator.Error!SkipDBM {
         const impl = try allocator.create(SkipDBMImpl);
@@ -3911,8 +3932,10 @@ pub const SkipDBM = struct {
             .done = false,
         };
         const st = iter.cursor.first(io);
-        if (st.code == .INFEASIBLE_ERROR) return error.Infeasible;
-        if (!st.isOk()) iter.done = true;
+        if (!st.isOk()) {
+            if (st.code != .NOT_FOUND_ERROR) return iterStatusToError(st.code);
+            iter.done = true;
+        }
         return iter;
     }
 
@@ -3927,8 +3950,10 @@ pub const SkipDBM = struct {
             .done = false,
         };
         const st = iter.cursor.jump(io, key);
-        if (st.code == .INFEASIBLE_ERROR) return error.Infeasible;
-        if (!st.isOk()) iter.done = true;
+        if (!st.isOk()) {
+            if (st.code != .NOT_FOUND_ERROR) return iterStatusToError(st.code);
+            iter.done = true;
+        }
         return iter;
     }
 
@@ -7438,4 +7463,178 @@ test "SkipDBM: rebuild with sync_hard syncs inside the same lock hold" {
     try std.testing.expect(db.set(io, "c", "3", true, null).isOk());
     try std.testing.expect(db.synchronize(io, false).isOk());
     try std.testing.expectEqual(@as(i64, 3), db.countSimple());
+}
+
+/// Test helper: forwards to a StdFile, but once `reads` reaches `fail_from`
+/// every read returns `fail_code`. Owned by the database it is given to.
+const FailingReadFile = struct {
+    inner: File,
+    reads: usize = 0,
+    fail_from: usize = std.math.maxInt(usize),
+    fail_code: Code = .SYSTEM_ERROR,
+
+    const vtable = File.VTable{
+        .open = open,
+        .close = close,
+        .read = read,
+        .write = write,
+        .append = append,
+        .truncate = truncate,
+        .synchronize = synchronize,
+        .getSize = getSize,
+        .makeFile = makeFile,
+        .deinit = deinit,
+    };
+
+    fn create(allocator: std.mem.Allocator) !*FailingReadFile {
+        const inner = try file_mod.StdFile.create(allocator);
+        const self = try allocator.create(FailingReadFile);
+        self.* = .{ .inner = inner.asFile() };
+        return self;
+    }
+    fn asFile(self: *FailingReadFile) File {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+    fn cast(ctx: *anyopaque) *FailingReadFile {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn open(ctx: *anyopaque, io: std.Io, path: []const u8, writable: bool, options: OpenOptions) Status {
+        return cast(ctx).inner.open(io, path, writable, options);
+    }
+    fn close(ctx: *anyopaque, io: std.Io) Status {
+        return cast(ctx).inner.close(io);
+    }
+    fn read(ctx: *anyopaque, io: std.Io, off: i64, buf: []u8) Status {
+        const self = cast(ctx);
+        defer self.reads += 1;
+        if (self.reads >= self.fail_from) return Status.init(self.fail_code);
+        return self.inner.read(io, off, buf);
+    }
+    fn write(ctx: *anyopaque, io: std.Io, off: i64, data: []const u8) Status {
+        return cast(ctx).inner.write(io, off, data);
+    }
+    fn append(ctx: *anyopaque, io: std.Io, data: []const u8, off: ?*i64) Status {
+        return cast(ctx).inner.append(io, data, off);
+    }
+    fn truncate(ctx: *anyopaque, io: std.Io, size: i64) Status {
+        return cast(ctx).inner.truncate(io, size);
+    }
+    fn synchronize(ctx: *anyopaque, io: std.Io, hard: bool) Status {
+        return cast(ctx).inner.synchronize(io, hard);
+    }
+    fn getSize(ctx: *anyopaque, out: *i64) Status {
+        return cast(ctx).inner.getSize(out);
+    }
+    fn makeFile(ctx: *anyopaque, allocator: std.mem.Allocator) std.mem.Allocator.Error!*File {
+        return cast(ctx).inner.makeFile(allocator);
+    }
+    fn deinit(ctx: *anyopaque, allocator: std.mem.Allocator) void {
+        const self = cast(ctx);
+        self.inner.deinit(allocator);
+        allocator.destroy(self);
+    }
+};
+
+fn openFailingReadSkipDB(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []const u8, num_records: usize) !struct { db: SkipDBM, file: *FailingReadFile } {
+    const io = std.testing.io;
+    const p = try skipTestPath(alloc, tmp, name);
+    defer alloc.free(p);
+    const f = try FailingReadFile.create(alloc);
+    var db = try SkipDBM.init(f.asFile(), alloc, .{});
+    errdefer db.deinit(io);
+    try std.testing.expect(db.open(io, p, true, .{ .truncate = true }).isOk());
+    var i: usize = 0;
+    while (i < num_records) : (i += 1) {
+        var kb: [16]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>3}", .{i});
+        try std.testing.expect(db.set(io, k, "v", true, null).isOk());
+    }
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    return .{ .db = db, .file = f };
+}
+
+test "SkipDBM: Iterator.next maps read errors instead of ending early" {
+    // NOT_FOUND ends the iteration; any other cursor error is returned.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_]struct { code: Code, err: anyerror }{
+        .{ .code = .SYSTEM_ERROR, .err = error.SystemError },
+        .{ .code = .BROKEN_DATA_ERROR, .err = error.BrokenData },
+        .{ .code = .PRECONDITION_ERROR, .err = error.PreconditionError },
+        .{ .code = .INFEASIBLE_ERROR, .err = error.Infeasible },
+        .{ .code = .APPLICATION_ERROR, .err = error.SystemError },
+    };
+    for (cases, 0..) |c, ci| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "iter_err{d}.tks", .{ci});
+        var h = try openFailingReadSkipDB(alloc, &tmp, name, 3);
+        defer h.db.deinit(io);
+        var iter = try h.db.iterate(alloc, io);
+        defer iter.deinit(io);
+        const e0 = (try iter.next(io)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("k000", e0.key);
+        h.file.fail_code = c.code;
+        h.file.fail_from = h.file.reads;
+        try std.testing.expectError(c.err, iter.next(io));
+    }
+}
+
+test "SkipDBM: iterate on a closed database is a precondition error" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try openFailingReadSkipDB(alloc, &tmp, "iter_closed.tks", 2);
+    defer h.db.deinit(io);
+    try std.testing.expect(h.db.close(io).isOk());
+    try std.testing.expectError(error.PreconditionError, h.db.iterate(alloc, io));
+    try std.testing.expectError(error.PreconditionError, h.db.iterateFrom(alloc, io, "k001"));
+}
+
+test "SkipDBM: iterateFrom past the last key is an empty iteration" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try openFailingReadSkipDB(alloc, &tmp, "iter_from_end.tks", 2);
+    defer h.db.deinit(io);
+    var iter = try h.db.iterateFrom(alloc, io, "zzz");
+    defer iter.deinit(io);
+    try std.testing.expect((try iter.next(io)) == null);
+}
+
+test "SkipDBM: Cursor.step follows DBM::Iterator::Step" {
+    // Step is Get then Next; Next's NOT_FOUND becomes SUCCESS, any other
+    // error of Next is returned.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try openFailingReadSkipDB(alloc, &tmp, "step.tks", 2);
+    defer h.db.deinit(io);
+    var cur = try h.db.makeCursor(io);
+    defer cur.deinit(io);
+    var k: std.ArrayList(u8) = .empty;
+    defer k.deinit(alloc);
+
+    // Reads one get takes from the first record.
+    try std.testing.expect(cur.first(io).isOk());
+    const before_get = h.file.reads;
+    try std.testing.expect(cur.get(io, &k, null).isOk());
+    const get_reads = h.file.reads - before_get;
+
+    // The get of the step succeeds and the next of the step fails.
+    try std.testing.expect(cur.first(io).isOk());
+    h.file.fail_from = h.file.reads + get_reads;
+    try std.testing.expectEqual(Code.SYSTEM_ERROR, cur.step(io, &k, null).code);
+    try std.testing.expectEqualStrings("k000", k.items);
+    h.file.fail_from = std.math.maxInt(usize);
+
+    // Stepping off the last record is a success; the step after that is not.
+    try std.testing.expect(cur.jump(io, "k001").isOk());
+    try std.testing.expectEqual(Code.SUCCESS, cur.step(io, &k, null).code);
+    try std.testing.expectEqualStrings("k001", k.items);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, cur.step(io, &k, null).code);
 }
