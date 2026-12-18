@@ -2472,8 +2472,10 @@ fn iterSetPositionFirst(io: std.Io, it: *TreeDBMIteratorImpl, policy: thread_uti
             const adjust_st = impl.adjustCaches(io);
             if (!adjust_st.isOk()) return adjust_st;
     }
+    // C++ TreeDBMIteratorImpl::First (tkrzw_dbm_tree.cc 2142-2153): no record
+    // is SUCCESS with the iterator unpositioned.
     it.clearPosition();
-    return Status.init(.NOT_FOUND_ERROR);
+    return Status.init(.SUCCESS);
 }
 
 fn iterSetPositionLast(io: std.Io, it: *TreeDBMIteratorImpl, policy: thread_util.LockPolicy) !Status {
@@ -2500,8 +2502,10 @@ fn iterSetPositionLast(io: std.Io, it: *TreeDBMIteratorImpl, policy: thread_util
             const adjust_st = impl.adjustCaches(io);
             if (!adjust_st.isOk()) return adjust_st;
     }
+    // C++ TreeDBMIteratorImpl::Last (tkrzw_dbm_tree.cc 2155-2166): no record
+    // is SUCCESS with the iterator unpositioned.
     it.clearPosition();
-    return Status.init(.NOT_FOUND_ERROR);
+    return Status.init(.SUCCESS);
 }
 
 fn iterNext(io: std.Io, it: *TreeDBMIteratorImpl, policy: thread_util.LockPolicy) !Status {
@@ -2605,8 +2609,10 @@ fn iterJump(io: std.Io, it: *TreeDBMIteratorImpl, key: []const u8, policy: threa
             const adjust_st = impl.adjustCaches(io);
             if (!adjust_st.isOk()) return adjust_st;
     }
+    // C++ TreeDBMIteratorImpl::Jump (tkrzw_dbm_tree.cc 2168-2176): past the
+    // end is SUCCESS with the iterator unpositioned.
     it.clearPosition();
-    return Status.init(.NOT_FOUND_ERROR);
+    return Status.init(.SUCCESS);
 }
 
 fn iterJumpLower(io: std.Io, it: *TreeDBMIteratorImpl, key: []const u8, inclusive: bool, policy: thread_util.LockPolicy) !Status {
@@ -2662,8 +2668,10 @@ fn iterJumpLower(io: std.Io, it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
             const adjust_st = impl.adjustCaches(io);
             if (!adjust_st.isOk()) return adjust_st;
     }
+    // C++ TreeDBMIteratorImpl::JumpLower (tkrzw_dbm_tree.cc 2178-2213): no
+    // record before the key is SUCCESS with the iterator unpositioned.
     it.clearPosition();
-    return Status.init(.NOT_FOUND_ERROR);
+    return Status.init(.SUCCESS);
 }
 
 fn iterJumpUpper(io: std.Io, it: *TreeDBMIteratorImpl, key: []const u8, inclusive: bool, policy: thread_util.LockPolicy) !Status {
@@ -2708,8 +2716,10 @@ fn iterJumpUpper(io: std.Io, it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
             const adjust_st = impl.adjustCaches(io);
             if (!adjust_st.isOk()) return adjust_st;
     }
+    // C++ TreeDBMIteratorImpl::JumpUpper (tkrzw_dbm_tree.cc 2215-2245): no
+    // record after the key is SUCCESS with the iterator unpositioned.
     it.clearPosition();
-    return Status.init(.NOT_FOUND_ERROR);
+    return Status.init(.SUCCESS);
 }
 
 /// C++ Iterator::Get: Process(read-only) with a processor copying the record.
@@ -6561,5 +6571,62 @@ test "TreeDBM: hard rebuild synchronizes the parent directory through HashDBM" {
     defer v.deinit(testing.allocator);
     try testing.expect(db.get(io, "k42", &v).isOk());
     try testing.expectEqualStrings("v", v.items);
+    try testing.expect(db.close(io).isOk());
+}
+
+// Upstream tkrzw_dbm_test_common.h CommonDBMTest::IteratorBoundTest (1434-1442)
+// and tkrzw_dbm_tree.cc TreeDBMIteratorImpl::First/Last/Jump/JumpLower/JumpUpper
+// (2142-2245): on an empty database or past either end the move returns
+// SUCCESS and leaves the cursor unpositioned; Get then returns NOT_FOUND.
+test "TreeDBM: cursor first/last/jump* succeed unpositioned on an empty database and past the ends (C++ IteratorBoundTest)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "itbound.tkt");
+    var db = try openTestDB(path, .{});
+    defer db.deinit(io);
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try testing.expectEqual(Code.SUCCESS, cur.first(io).code);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    try testing.expectEqual(Code.SUCCESS, cur.last(io).code);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    try testing.expectEqual(Code.SUCCESS, cur.jump(io, "").code);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    try testing.expectEqual(Code.SUCCESS, cur.jumpLower(io, "", true).code);
+    try testing.expectEqual(Code.SUCCESS, cur.jumpLower(io, "", false).code);
+    try testing.expectEqual(Code.SUCCESS, cur.jumpUpper(io, "", true).code);
+    try testing.expectEqual(Code.SUCCESS, cur.jumpUpper(io, "", false).code);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    var kb: [4]u8 = undefined;
+    for (1..9) |i| {
+        const k = try std.fmt.bufPrint(&kb, "{d}", .{i});
+        try testing.expect(db.set(io, k, k, false, null).isOk());
+    }
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(testing.allocator);
+    // Past the end: SUCCESS, unpositioned.
+    try testing.expectEqual(Code.SUCCESS, cur.jump(io, "9").code);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    try testing.expectEqual(Code.SUCCESS, cur.jumpUpper(io, "8", false).code);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    try testing.expectEqual(Code.SUCCESS, cur.jumpLower(io, "1", false).code);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    try testing.expectEqual(Code.SUCCESS, cur.jumpLower(io, "0", true).code);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    // Inside the range the moves still position.
+    try testing.expectEqual(Code.SUCCESS, cur.jumpUpper(io, "8", true).code);
+    try testing.expect(cur.get(io, &key, null).isOk());
+    try testing.expectEqualStrings("8", key.items);
+    // After removing every record, first/last are SUCCESS and unpositioned.
+    for (1..9) |i| {
+        const k = try std.fmt.bufPrint(&kb, "{d}", .{i});
+        try testing.expect(db.remove(io, k).isOk());
+    }
+    try testing.expectEqual(Code.SUCCESS, cur.first(io).code);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
+    try testing.expectEqual(Code.SUCCESS, cur.last(io).code);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, null, null).code);
     try testing.expect(db.close(io).isOk());
 }
