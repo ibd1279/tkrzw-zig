@@ -437,9 +437,22 @@ test "tkrzw_set_lock_timeout_ns returns INFEASIBLE_ERROR on contended lock (#13,
         const v = "v2";
         try std.testing.expectEqual(infeasible, c_api.tkrzw_get(db.db, k.ptr, k.len, &val_ptr, &val_len));
         try std.testing.expectEqual(infeasible, c_api.tkrzw_set(db.db, k.ptr, k.len, v.ptr, v.len, true));
-        // Contended cursor creation returns null without leaking the PolyCursor allocation.
+        // Contended cursor creation returns null and leaves no iterator
+        // registered with the backend (BabyDBM registers in makeCursor, under
+        // the DB lock). The PolyCursor shell itself comes from c_allocator,
+        // which std.testing does not leak-track; its error-path destroy is
+        // not verified here.
+        try std.testing.expectEqual(@as(usize, 0), poly.backend.baby.impl.iterators.items.len);
         try std.testing.expect(c_api.tkrzw_cursor_make(db.db) == null);
+        try std.testing.expectEqual(@as(usize, 0), poly.backend.baby.impl.iterators.items.len);
     }
+
+    // Once uncontended, cursor creation registers exactly one iterator and
+    // freeing it deregisters it, so the failed attempt left nothing behind.
+    const cur = c_api.tkrzw_cursor_make(db.db) orelse return error.NullCursor;
+    try std.testing.expectEqual(@as(usize, 1), poly.backend.baby.impl.iterators.items.len);
+    c_api.tkrzw_cursor_free(cur);
+    try std.testing.expectEqual(@as(usize, 0), poly.backend.baby.impl.iterators.items.len);
 
     try db.expectValue("k1", "v1");
     try db.close();
