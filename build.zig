@@ -162,10 +162,13 @@ pub fn build(b: *std.Build) void {
     const common_dbm_tests = b.addTest(.{ .root_module = common_dbm_test_mod });
     test_step.dependOn(&b.addRunArtifact(common_dbm_tests).step);
 
-    // Multi-threaded stress suite: four threads per DBM, ~30 s in Debug, so
-    // it is its own step and `zig build test` does not run it. Its test
-    // binary does not include the common suite's tests: only the root
-    // module's tests are run, and dbm_test_common is an imported module.
+    // Multi-threaded stress suite: four threads per DBM, ~30 s of serial work
+    // in Debug. Tests inside one binary run one after another, but separate
+    // test binaries run in parallel, so the suite is compiled into several
+    // shards (selected by test-name filters) that `zig build test` runs
+    // alongside everything else. `zig build test-stress` runs only the shards.
+    // Each binary includes only the root module's tests (dbm_test_common is an
+    // imported module, so its tests are not duplicated here).
     const stress_test_mod = b.createModule(.{
         .root_source_file = b.path("src/dbm_stress_test.zig"),
         .target = target,
@@ -173,7 +176,18 @@ pub fn build(b: *std.Build) void {
     });
     stress_test_mod.addImport("tkrzw_zig", mod);
     stress_test_mod.addImport("dbm_test_common", common_dbm_test_mod);
-    const stress_tests = b.addTest(.{ .root_module = stress_test_mod });
-    const stress_step = b.step("test-stress", "Run the multi-threaded stress tests");
-    stress_step.dependOn(&b.addRunArtifact(stress_tests).step);
+    const stress_step = b.step("test-stress", "Run only the multi-threaded stress tests");
+    // ~10 s per shard; every test name in src/dbm_stress_test.zig must match
+    // exactly one shard's filters.
+    const stress_shards = [_][]const []const u8{
+        &.{ "TinyDBM", "BabyDBM", "CacheDBM", "TreeDBM", "PolyDBM in-memory", "StdFile append" },
+        &.{ "HashDBM", "SkipDBM" },
+        &.{ "PolyDBM .tkh", "PolyDBM .tkt", "PolyDBM .tks" },
+    };
+    for (stress_shards) |filters| {
+        const stress_tests = b.addTest(.{ .root_module = stress_test_mod, .filters = filters });
+        const run_stress = b.addRunArtifact(stress_tests);
+        stress_step.dependOn(&run_stress.step);
+        test_step.dependOn(&run_stress.step);
+    }
 }

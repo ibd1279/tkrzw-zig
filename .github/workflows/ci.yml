@@ -29,10 +29,6 @@ jobs:
       - name: Build library and artifacts
         run: zig build
 
-      - name: Run test suite with deadlock timeout
+      - name: Run test suite (including stress tests) with deadlock timeout
         timeout-minutes: 5
         run: zig build test --summary all --test-timeout 30s
-
-      - name: Run multi-threaded stress suite with deadlock timeout
-        timeout-minutes: 5
-        run: zig build test-stress --summary all --test-timeout 60s
