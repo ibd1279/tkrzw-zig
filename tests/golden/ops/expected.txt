@@ -345,6 +345,39 @@ tkh iteration_after_removals 14 cur_step -> SUCCESS hex:6b3033 hex:33
 tkh iteration_after_removals 15 cur_step -> NOT_FOUND_ERROR
 tkh iteration_after_removals 16 cur_last -> NOT_IMPLEMENTED_ERROR
 tkh iteration_after_removals 17 cur_get -> NOT_FOUND_ERROR
+tkh cursor_after_sync 0 set -> SUCCESS
+tkh cursor_after_sync 1 set -> SUCCESS
+tkh cursor_after_sync 2 set -> SUCCESS
+tkh cursor_after_sync 3 sync -> SUCCESS
+tkh cursor_after_sync 4 cur_first -> SUCCESS
+tkh cursor_after_sync 5 cur_step -> SUCCESS hex:62 hex:32
+tkh cursor_after_sync 6 cur_jump -> SUCCESS
+tkh cursor_after_sync 7 cur_get -> SUCCESS hex:62 hex:32
+tkh cursor_after_sync 8 remove -> SUCCESS
+tkh cursor_after_sync 9 cur_get -> NOT_FOUND_ERROR
+tkh cursor_after_sync 10 cur_next -> SUCCESS
+tkh cursor_after_sync 11 cur_get -> SUCCESS hex:61 hex:31
+tkh cursor_after_sync 12 sync -> SUCCESS
+tkh cursor_after_sync 13 cur_first -> SUCCESS
+tkh cursor_after_sync 14 cur_step -> SUCCESS hex:61 hex:31
+tkh cursor_after_sync 15 cur_step -> SUCCESS hex:63 hex:33
+tkh cursor_after_sync 16 cur_step -> NOT_FOUND_ERROR
+tkh cursor_after_sync 17 cur_last -> NOT_IMPLEMENTED_ERROR
+tkh cursor_after_sync 18 cur_get -> NOT_FOUND_ERROR
+tkh cursor_after_sync 19 cur_prev -> NOT_IMPLEMENTED_ERROR
+tkh cursor_after_sync 20 cur_get -> NOT_FOUND_ERROR
+tkh cursor_after_sync 21 cur_jump_lower -> NOT_IMPLEMENTED_ERROR
+tkh cursor_after_sync 22 cur_get -> NOT_FOUND_ERROR
+tkh cursor_after_sync 23 cur_jump_upper -> NOT_IMPLEMENTED_ERROR
+tkh cursor_after_sync 24 cur_get -> NOT_FOUND_ERROR
+tkh cursor_after_sync 25 cur_set -> NOT_FOUND_ERROR
+tkh cursor_after_sync 26 cur_get -> NOT_FOUND_ERROR
+tkh cursor_after_sync 27 cur_remove -> NOT_FOUND_ERROR
+tkh cursor_after_sync 28 cur_get -> NOT_FOUND_ERROR
+tkh cursor_after_sync 29 sync -> SUCCESS
+tkh cursor_after_sync 30 count -> SUCCESS 2
+tkh cursor_after_sync 31 pop_first -> SUCCESS hex:61 hex:31
+tkh cursor_after_sync 32 count -> SUCCESS 1
 tkt empty_db_reads 0 get -> NOT_FOUND_ERROR
 tkt empty_db_reads 1 remove -> NOT_FOUND_ERROR
 tkt empty_db_reads 2 remove_get -> NOT_FOUND_ERROR
@@ -691,6 +724,39 @@ tkt iteration_after_removals 14 cur_step -> SUCCESS hex:6b3036 hex:36
 tkt iteration_after_removals 15 cur_step -> NOT_FOUND_ERROR
 tkt iteration_after_removals 16 cur_last -> SUCCESS
 tkt iteration_after_removals 17 cur_get -> SUCCESS hex:6b3036 hex:36
+tkt cursor_after_sync 0 set -> SUCCESS
+tkt cursor_after_sync 1 set -> SUCCESS
+tkt cursor_after_sync 2 set -> SUCCESS
+tkt cursor_after_sync 3 sync -> SUCCESS
+tkt cursor_after_sync 4 cur_first -> SUCCESS
+tkt cursor_after_sync 5 cur_step -> SUCCESS hex:61 hex:31
+tkt cursor_after_sync 6 cur_jump -> SUCCESS
+tkt cursor_after_sync 7 cur_get -> SUCCESS hex:62 hex:32
+tkt cursor_after_sync 8 remove -> SUCCESS
+tkt cursor_after_sync 9 cur_get -> SUCCESS hex:63 hex:33
+tkt cursor_after_sync 10 cur_next -> SUCCESS
+tkt cursor_after_sync 11 cur_get -> NOT_FOUND_ERROR
+tkt cursor_after_sync 12 sync -> SUCCESS
+tkt cursor_after_sync 13 cur_first -> SUCCESS
+tkt cursor_after_sync 14 cur_step -> SUCCESS hex:61 hex:31
+tkt cursor_after_sync 15 cur_step -> SUCCESS hex:63 hex:33
+tkt cursor_after_sync 16 cur_step -> NOT_FOUND_ERROR
+tkt cursor_after_sync 17 cur_last -> SUCCESS
+tkt cursor_after_sync 18 cur_get -> SUCCESS hex:63 hex:33
+tkt cursor_after_sync 19 cur_prev -> SUCCESS
+tkt cursor_after_sync 20 cur_get -> SUCCESS hex:61 hex:31
+tkt cursor_after_sync 21 cur_jump_lower -> SUCCESS
+tkt cursor_after_sync 22 cur_get -> SUCCESS hex:61 hex:31
+tkt cursor_after_sync 23 cur_jump_upper -> SUCCESS
+tkt cursor_after_sync 24 cur_get -> SUCCESS hex:63 hex:33
+tkt cursor_after_sync 25 cur_set -> SUCCESS
+tkt cursor_after_sync 26 cur_get -> SUCCESS hex:63 hex:41
+tkt cursor_after_sync 27 cur_remove -> SUCCESS
+tkt cursor_after_sync 28 cur_get -> NOT_FOUND_ERROR
+tkt cursor_after_sync 29 sync -> SUCCESS
+tkt cursor_after_sync 30 count -> SUCCESS 1
+tkt cursor_after_sync 31 pop_first -> SUCCESS hex:61 hex:31
+tkt cursor_after_sync 32 count -> SUCCESS 0
 tks empty_db_reads 0 get -> NOT_FOUND_ERROR
 tks empty_db_reads 1 remove -> SUCCESS
 tks empty_db_reads 2 remove_get -> NOT_FOUND_ERROR
@@ -1037,6 +1103,39 @@ tks iteration_after_removals 14 cur_step -> NOT_FOUND_ERROR
 tks iteration_after_removals 15 cur_step -> NOT_FOUND_ERROR
 tks iteration_after_removals 16 cur_last -> SUCCESS
 tks iteration_after_removals 17 cur_get -> NOT_FOUND_ERROR
+tks cursor_after_sync 0 set -> SUCCESS
+tks cursor_after_sync 1 set -> SUCCESS
+tks cursor_after_sync 2 set -> SUCCESS
+tks cursor_after_sync 3 sync -> SUCCESS
+tks cursor_after_sync 4 cur_first -> SUCCESS
+tks cursor_after_sync 5 cur_step -> SUCCESS hex:61 hex:31
+tks cursor_after_sync 6 cur_jump -> SUCCESS
+tks cursor_after_sync 7 cur_get -> SUCCESS hex:62 hex:32
+tks cursor_after_sync 8 remove -> SUCCESS
+tks cursor_after_sync 9 cur_get -> SUCCESS hex:62 hex:32
+tks cursor_after_sync 10 cur_next -> SUCCESS
+tks cursor_after_sync 11 cur_get -> SUCCESS hex:63 hex:33
+tks cursor_after_sync 12 sync -> SUCCESS
+tks cursor_after_sync 13 cur_first -> SUCCESS
+tks cursor_after_sync 14 cur_step -> SUCCESS hex:61 hex:31
+tks cursor_after_sync 15 cur_step -> SUCCESS hex:63 hex:33
+tks cursor_after_sync 16 cur_step -> NOT_FOUND_ERROR
+tks cursor_after_sync 17 cur_last -> SUCCESS
+tks cursor_after_sync 18 cur_get -> SUCCESS hex:63 hex:33
+tks cursor_after_sync 19 cur_prev -> SUCCESS
+tks cursor_after_sync 20 cur_get -> SUCCESS hex:61 hex:31
+tks cursor_after_sync 21 cur_jump_lower -> SUCCESS
+tks cursor_after_sync 22 cur_get -> SUCCESS hex:61 hex:31
+tks cursor_after_sync 23 cur_jump_upper -> SUCCESS
+tks cursor_after_sync 24 cur_get -> SUCCESS hex:63 hex:33
+tks cursor_after_sync 25 cur_set -> SUCCESS
+tks cursor_after_sync 26 cur_get -> SUCCESS hex:63 hex:33
+tks cursor_after_sync 27 cur_remove -> SUCCESS
+tks cursor_after_sync 28 cur_get -> NOT_FOUND_ERROR
+tks cursor_after_sync 29 sync -> SUCCESS
+tks cursor_after_sync 30 count -> SUCCESS 1
+tks cursor_after_sync 31 pop_first -> SUCCESS hex:61 hex:31
+tks cursor_after_sync 32 count -> SUCCESS 1
 tkmt empty_db_reads 0 get -> NOT_FOUND_ERROR
 tkmt empty_db_reads 1 remove -> NOT_FOUND_ERROR
 tkmt empty_db_reads 2 remove_get -> NOT_FOUND_ERROR
@@ -1383,6 +1482,39 @@ tkmt iteration_after_removals 14 cur_step -> SUCCESS hex:6b3033 hex:33
 tkmt iteration_after_removals 15 cur_step -> NOT_FOUND_ERROR
 tkmt iteration_after_removals 16 cur_last -> NOT_IMPLEMENTED_ERROR
 tkmt iteration_after_removals 17 cur_get -> NOT_FOUND_ERROR
+tkmt cursor_after_sync 0 set -> SUCCESS
+tkmt cursor_after_sync 1 set -> SUCCESS
+tkmt cursor_after_sync 2 set -> SUCCESS
+tkmt cursor_after_sync 3 sync -> SUCCESS
+tkmt cursor_after_sync 4 cur_first -> SUCCESS
+tkmt cursor_after_sync 5 cur_step -> SUCCESS hex:62 hex:32
+tkmt cursor_after_sync 6 cur_jump -> SUCCESS
+tkmt cursor_after_sync 7 cur_get -> SUCCESS hex:62 hex:32
+tkmt cursor_after_sync 8 remove -> SUCCESS
+tkmt cursor_after_sync 9 cur_get -> NOT_FOUND_ERROR
+tkmt cursor_after_sync 10 cur_next -> SUCCESS
+tkmt cursor_after_sync 11 cur_get -> SUCCESS hex:61 hex:31
+tkmt cursor_after_sync 12 sync -> SUCCESS
+tkmt cursor_after_sync 13 cur_first -> SUCCESS
+tkmt cursor_after_sync 14 cur_step -> SUCCESS hex:61 hex:31
+tkmt cursor_after_sync 15 cur_step -> SUCCESS hex:63 hex:33
+tkmt cursor_after_sync 16 cur_step -> NOT_FOUND_ERROR
+tkmt cursor_after_sync 17 cur_last -> NOT_IMPLEMENTED_ERROR
+tkmt cursor_after_sync 18 cur_get -> NOT_FOUND_ERROR
+tkmt cursor_after_sync 19 cur_prev -> NOT_IMPLEMENTED_ERROR
+tkmt cursor_after_sync 20 cur_get -> NOT_FOUND_ERROR
+tkmt cursor_after_sync 21 cur_jump_lower -> NOT_IMPLEMENTED_ERROR
+tkmt cursor_after_sync 22 cur_get -> NOT_FOUND_ERROR
+tkmt cursor_after_sync 23 cur_jump_upper -> NOT_IMPLEMENTED_ERROR
+tkmt cursor_after_sync 24 cur_get -> NOT_FOUND_ERROR
+tkmt cursor_after_sync 25 cur_set -> NOT_FOUND_ERROR
+tkmt cursor_after_sync 26 cur_get -> NOT_FOUND_ERROR
+tkmt cursor_after_sync 27 cur_remove -> NOT_FOUND_ERROR
+tkmt cursor_after_sync 28 cur_get -> NOT_FOUND_ERROR
+tkmt cursor_after_sync 29 sync -> SUCCESS
+tkmt cursor_after_sync 30 count -> SUCCESS 2
+tkmt cursor_after_sync 31 pop_first -> SUCCESS hex:61 hex:31
+tkmt cursor_after_sync 32 count -> SUCCESS 1
 tkmb empty_db_reads 0 get -> NOT_FOUND_ERROR
 tkmb empty_db_reads 1 remove -> NOT_FOUND_ERROR
 tkmb empty_db_reads 2 remove_get -> NOT_FOUND_ERROR
@@ -1729,6 +1861,39 @@ tkmb iteration_after_removals 14 cur_step -> SUCCESS hex:6b3036 hex:36
 tkmb iteration_after_removals 15 cur_step -> NOT_FOUND_ERROR
 tkmb iteration_after_removals 16 cur_last -> SUCCESS
 tkmb iteration_after_removals 17 cur_get -> SUCCESS hex:6b3036 hex:36
+tkmb cursor_after_sync 0 set -> SUCCESS
+tkmb cursor_after_sync 1 set -> SUCCESS
+tkmb cursor_after_sync 2 set -> SUCCESS
+tkmb cursor_after_sync 3 sync -> SUCCESS
+tkmb cursor_after_sync 4 cur_first -> SUCCESS
+tkmb cursor_after_sync 5 cur_step -> SUCCESS hex:61 hex:31
+tkmb cursor_after_sync 6 cur_jump -> SUCCESS
+tkmb cursor_after_sync 7 cur_get -> SUCCESS hex:62 hex:32
+tkmb cursor_after_sync 8 remove -> SUCCESS
+tkmb cursor_after_sync 9 cur_get -> SUCCESS hex:63 hex:33
+tkmb cursor_after_sync 10 cur_next -> SUCCESS
+tkmb cursor_after_sync 11 cur_get -> NOT_FOUND_ERROR
+tkmb cursor_after_sync 12 sync -> SUCCESS
+tkmb cursor_after_sync 13 cur_first -> SUCCESS
+tkmb cursor_after_sync 14 cur_step -> SUCCESS hex:61 hex:31
+tkmb cursor_after_sync 15 cur_step -> SUCCESS hex:63 hex:33
+tkmb cursor_after_sync 16 cur_step -> NOT_FOUND_ERROR
+tkmb cursor_after_sync 17 cur_last -> SUCCESS
+tkmb cursor_after_sync 18 cur_get -> SUCCESS hex:63 hex:33
+tkmb cursor_after_sync 19 cur_prev -> SUCCESS
+tkmb cursor_after_sync 20 cur_get -> SUCCESS hex:61 hex:31
+tkmb cursor_after_sync 21 cur_jump_lower -> SUCCESS
+tkmb cursor_after_sync 22 cur_get -> SUCCESS hex:61 hex:31
+tkmb cursor_after_sync 23 cur_jump_upper -> SUCCESS
+tkmb cursor_after_sync 24 cur_get -> SUCCESS hex:63 hex:33
+tkmb cursor_after_sync 25 cur_set -> SUCCESS
+tkmb cursor_after_sync 26 cur_get -> SUCCESS hex:63 hex:41
+tkmb cursor_after_sync 27 cur_remove -> SUCCESS
+tkmb cursor_after_sync 28 cur_get -> NOT_FOUND_ERROR
+tkmb cursor_after_sync 29 sync -> SUCCESS
+tkmb cursor_after_sync 30 count -> SUCCESS 1
+tkmb cursor_after_sync 31 pop_first -> SUCCESS hex:61 hex:31
+tkmb cursor_after_sync 32 count -> SUCCESS 0
 tkmc empty_db_reads 0 get -> NOT_FOUND_ERROR
 tkmc empty_db_reads 1 remove -> NOT_FOUND_ERROR
 tkmc empty_db_reads 2 remove_get -> NOT_FOUND_ERROR
@@ -2075,3 +2240,36 @@ tkmc iteration_after_removals 14 cur_step -> SUCCESS hex:6b3033 hex:33
 tkmc iteration_after_removals 15 cur_step -> NOT_FOUND_ERROR
 tkmc iteration_after_removals 16 cur_last -> NOT_IMPLEMENTED_ERROR
 tkmc iteration_after_removals 17 cur_get -> NOT_FOUND_ERROR
+tkmc cursor_after_sync 0 set -> SUCCESS
+tkmc cursor_after_sync 1 set -> SUCCESS
+tkmc cursor_after_sync 2 set -> SUCCESS
+tkmc cursor_after_sync 3 sync -> SUCCESS
+tkmc cursor_after_sync 4 cur_first -> SUCCESS
+tkmc cursor_after_sync 5 cur_step -> SUCCESS hex:63 hex:33
+tkmc cursor_after_sync 6 cur_jump -> SUCCESS
+tkmc cursor_after_sync 7 cur_get -> SUCCESS hex:62 hex:32
+tkmc cursor_after_sync 8 remove -> SUCCESS
+tkmc cursor_after_sync 9 cur_get -> NOT_FOUND_ERROR
+tkmc cursor_after_sync 10 cur_next -> SUCCESS
+tkmc cursor_after_sync 11 cur_get -> SUCCESS hex:61 hex:31
+tkmc cursor_after_sync 12 sync -> SUCCESS
+tkmc cursor_after_sync 13 cur_first -> SUCCESS
+tkmc cursor_after_sync 14 cur_step -> SUCCESS hex:63 hex:33
+tkmc cursor_after_sync 15 cur_step -> SUCCESS hex:61 hex:31
+tkmc cursor_after_sync 16 cur_step -> NOT_FOUND_ERROR
+tkmc cursor_after_sync 17 cur_last -> NOT_IMPLEMENTED_ERROR
+tkmc cursor_after_sync 18 cur_get -> NOT_FOUND_ERROR
+tkmc cursor_after_sync 19 cur_prev -> NOT_IMPLEMENTED_ERROR
+tkmc cursor_after_sync 20 cur_get -> NOT_FOUND_ERROR
+tkmc cursor_after_sync 21 cur_jump_lower -> NOT_IMPLEMENTED_ERROR
+tkmc cursor_after_sync 22 cur_get -> NOT_FOUND_ERROR
+tkmc cursor_after_sync 23 cur_jump_upper -> NOT_IMPLEMENTED_ERROR
+tkmc cursor_after_sync 24 cur_get -> NOT_FOUND_ERROR
+tkmc cursor_after_sync 25 cur_set -> NOT_FOUND_ERROR
+tkmc cursor_after_sync 26 cur_get -> NOT_FOUND_ERROR
+tkmc cursor_after_sync 27 cur_remove -> NOT_FOUND_ERROR
+tkmc cursor_after_sync 28 cur_get -> NOT_FOUND_ERROR
+tkmc cursor_after_sync 29 sync -> SUCCESS
+tkmc cursor_after_sync 30 count -> SUCCESS 2
+tkmc cursor_after_sync 31 pop_first -> SUCCESS hex:63 hex:33
+tkmc cursor_after_sync 32 count -> SUCCESS 1

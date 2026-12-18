@@ -424,3 +424,40 @@ cur_step
 cur_step
 cur_last
 cur_get
+
+# SkipDBM cursors only see synchronized records; sync first so the cursor
+# verbs run over real records on every backend.
+scenario cursor_after_sync
+set "a" "1" true
+set "b" "2" true
+set "c" "3" true
+sync
+cur_first
+cur_step
+cur_jump "b"
+cur_get
+remove "b"
+cur_get
+cur_next
+cur_get
+sync
+cur_first
+cur_step
+cur_step
+cur_step
+cur_last
+cur_get
+cur_prev
+cur_get
+cur_jump_lower "c" false
+cur_get
+cur_jump_upper "a" false
+cur_get
+cur_set "A"
+cur_get
+cur_remove
+cur_get
+sync
+count
+pop_first
+count
