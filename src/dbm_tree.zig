@@ -399,6 +399,12 @@ const TreeDBMIteratorImpl = struct {
     }
 
     fn setPosition(self: *TreeDBMIteratorImpl, leaf_id: i64, key: []const u8) !void {
+        // Allocate first so a failure leaves the old position intact.
+        if (key.len > ITER_BUFFER_SIZE and (self.key_heap == null or self.key_heap.?.len < key.len)) {
+            const buf = try self.allocator.alloc(u8, key.len);
+            if (self.key_heap) |h| self.allocator.free(h);
+            self.key_heap = buf;
+        }
         self.leaf_id = leaf_id;
         self.key_size = key.len;
         if (key.len <= ITER_BUFFER_SIZE) {
@@ -408,10 +414,6 @@ const TreeDBMIteratorImpl = struct {
             }
             @memcpy(self.key_buf[0..key.len], key);
         } else {
-            if (self.key_heap == null or self.key_heap.?.len < key.len) {
-                if (self.key_heap) |h| self.allocator.free(h);
-                self.key_heap = try self.allocator.alloc(u8, key.len);
-            }
             @memcpy(self.key_heap.?[0..key.len], key);
         }
     }
@@ -2677,47 +2679,80 @@ fn iterJumpUpper(io: std.Io, it: *TreeDBMIteratorImpl, key: []const u8, inclusiv
     return Status.init(.NOT_FOUND_ERROR);
 }
 
+/// C++ Iterator::Get: Process(read-only) with a processor copying the record.
 fn iterGetCurrent(io: std.Io, it: *TreeDBMIteratorImpl, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8), policy: thread_util.LockPolicy) Status {
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
-    const cur_key = it.keySlice() orelse return Status.init(.NOT_FOUND_ERROR);
-    const leaf = impl.loadLeafNode(io, it.leaf_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
-    defer impl.releaseLeafNode(io, it.leaf_id);
-    thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
-        return thread_util.lockErrorToStatus(err);
-    defer leaf.mutex.unlockShared(io);
-    const idx = impl.lowerBoundRecords(leaf.records.items, cur_key);
-    if (idx >= leaf.records.items.len or
-        impl.key_comparator(leaf.records.items[idx].key, cur_key) != .eq)
-    {
-        return Status.init(.NOT_FOUND_ERROR);
-    }
-    const rec = leaf.records.items[idx];
-    const alloc = impl.allocator;
-    if (key_out) |k| {
-        k.clearRetainingCapacity();
-        k.appendSlice(alloc, rec.key) catch return Status.init(.SYSTEM_ERROR);
-    }
-    if (value_out) |v| {
-        v.clearRetainingCapacity();
-        v.appendSlice(alloc, rec.value) catch return Status.init(.SYSTEM_ERROR);
-    }
-    return Status.init(.SUCCESS);
+    const GetProc = struct {
+        key_out: ?*std.ArrayList(u8),
+        value_out: ?*std.ArrayList(u8),
+        allocator: Allocator,
+        status: Status = Status.init(.SUCCESS),
+        pub fn processFull(p: *@This(), key: []const u8, val: []const u8) RecordAction {
+            if (p.key_out) |k| {
+                k.clearRetainingCapacity();
+                k.appendSlice(p.allocator, key) catch { p.status = Status.init(.SYSTEM_ERROR); return .noop; };
+            }
+            if (p.value_out) |v| {
+                v.clearRetainingCapacity();
+                v.appendSlice(p.allocator, val) catch { p.status = Status.init(.SYSTEM_ERROR); return .noop; };
+            }
+            return .noop;
+        }
+        pub fn processEmpty(_: *@This(), _: []const u8) RecordAction {
+            return .noop;
+        }
+    };
+    var proc = GetProc{ .key_out = key_out, .value_out = value_out, .allocator = impl.allocator };
+    const st = iterProcess(io, it, &proc, false, policy);
+    if (!st.isOk()) return st;
+    return proc.status;
 }
 
+/// As C++ TreeDBMIteratorImpl::ProcessImpl: the record processed is the first
+/// one at or after the cursor's key — the cursor's own record if it still
+/// exists, else the next one, in this leaf or a following leaf — and the
+/// cursor moves to it. Only when no record remains is the position cleared and
+/// NOT_FOUND returned. So `first(); while (remove().isOk()) {}` empties the
+/// database, and a scan survives removal of the record under the cursor.
 fn iterProcess(io: std.Io, it: *TreeDBMIteratorImpl, proc: anytype, writable: bool, policy: thread_util.LockPolicy) Status {
     const impl = it.dbm_impl orelse return Status.initMsg(.PRECONDITION_ERROR, "orphaned iterator");
     const cur_key = it.keySlice() orelse return Status.init(.NOT_FOUND_ERROR);
-    const leaf = impl.loadLeafNode(io, it.leaf_id, true) catch |err| return TreeDBMImpl.pageLoadErrorToStatus(err);
-    defer impl.releaseLeafNode(io, it.leaf_id);
-    if (writable) {
-        thread_util.acquireRwLock(&leaf.mutex, io, policy) catch |err|
-            return thread_util.lockErrorToStatus(err);
-    } else {
-        thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
-            return thread_util.lockErrorToStatus(err);
+    var node_id = it.leaf_id;
+    var first_leaf = true;
+    while (node_id != 0) {
+        const cur_id = node_id;
+        const leaf = impl.loadLeafNode(io, cur_id, true) catch |err| {
+            // As C++: only a failure to load the cursor's own leaf clears it.
+            if (first_leaf) it.clearPosition();
+            return TreeDBMImpl.pageLoadErrorToStatus(err);
+        };
+        defer impl.releaseLeafNode(io, cur_id);
+        {
+            if (writable) {
+                thread_util.acquireRwLock(&leaf.mutex, io, policy) catch |err|
+                    return thread_util.lockErrorToStatus(err);
+            } else {
+                thread_util.acquireRwLockShared(&leaf.mutex, io, policy) catch |err|
+                    return thread_util.lockErrorToStatus(err);
+            }
+            defer if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
+            beforeLeafRead(leaf);
+            // cur_key is read only here, before setPosition overwrites it.
+            const idx = if (first_leaf) impl.lowerBoundRecords(leaf.records.items, cur_key) else 0;
+            if (idx < leaf.records.items.len) {
+                it.setPosition(cur_id, leaf.records.items[idx].key) catch return Status.init(.SYSTEM_ERROR);
+                // The key handed on is the cursor's own copy, as C++ passes
+                // key_ptr_: a removal frees the record's key.
+                return impl.processLeaf(leaf, it.keySlice().?, proc, writable);
+            }
+        }
+        node_id = leaf.next_id;
+        first_leaf = false;
+        const adjust_st = impl.adjustCaches(io);
+        if (!adjust_st.isOk()) return adjust_st;
     }
-    defer if (writable) leaf.mutex.unlock(io) else leaf.mutex.unlockShared(io);
-    return impl.processLeaf(leaf, cur_key, proc, writable);
+    it.clearPosition();
+    return Status.init(.NOT_FOUND_ERROR);
 }
 
 // ---------------------------------------------------------------------------
@@ -6104,4 +6139,115 @@ test "TreeDBM: a cursor outliving its never-opened or closed database is orphane
         try testing.expectEqual(Code.PRECONDITION_ERROR, cur.get(io, null, null).code);
         cur.deinit(io);
     }
+}
+
+test "TreeDBM: cursor remove loop from first() removes every record across leaves (C++ ProcessImpl)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "rmloop.tkt");
+    var db = try openTestDB(path, .{ .max_page_size = 64 });
+    defer db.deinit(io);
+    const n = 200;
+    var kb: [16]u8 = undefined;
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>4}", .{i});
+        try testing.expect(db.set(io, k, "vvvvvvvvvv", true, null).isOk());
+    }
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+    try testing.expect(cur.first(io).isOk());
+    var removed: usize = 0;
+    var old_key: std.ArrayList(u8) = .empty;
+    defer old_key.deinit(testing.allocator);
+    while (true) {
+        const st = cur.remove(io, &old_key, null);
+        if (!st.isOk()) {
+            try testing.expectEqual(Code.NOT_FOUND_ERROR, st.code);
+            break;
+        }
+        const want = try std.fmt.bufPrint(&kb, "k{d:0>4}", .{removed});
+        try testing.expectEqualStrings(want, old_key.items);
+        removed += 1;
+    }
+    try testing.expectEqual(@as(usize, n), removed);
+    try testing.expectEqual(@as(i64, 0), db.countSimple());
+    try testing.expect(db.close(io).isOk());
+}
+
+test "TreeDBM: cursor get/set/remove move to the next record when the current one is gone" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "gone.tkt");
+    var db = try openTestDB(path, .{ .max_page_size = 64 });
+    defer db.deinit(io);
+    var kb: [16]u8 = undefined;
+    for (0..200) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>4}", .{i});
+        try testing.expect(db.set(io, k, "vvvvvvvvvv", true, null).isOk());
+    }
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(testing.allocator);
+    var val: std.ArrayList(u8) = .empty;
+    defer val.deinit(testing.allocator);
+    var cur = try db.makeCursor(io);
+    defer cur.deinit(io);
+
+    // get: the record under the cursor and the rest of its leaf (and more)
+    // vanish; get moves on to the next remaining record in a later leaf.
+    try testing.expect(cur.jump(io, "k0050").isOk());
+    for (50..80) |i| {
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>4}", .{i});
+        try testing.expect(db.remove(io, k).isOk());
+    }
+    try testing.expect(cur.get(io, &key, &val).isOk());
+    try testing.expectEqualStrings("k0080", key.items);
+
+    // set: operates on the next record, as C++ Iterator::Set.
+    try testing.expect(db.remove(io, "k0080").isOk());
+    try testing.expect(cur.set(io, "new", &key, null).isOk());
+    try testing.expectEqualStrings("k0081", key.items);
+    try testing.expect(db.get(io, "k0081", &val).isOk());
+    try testing.expectEqualStrings("new", val.items);
+
+    // remove: removes the next record.
+    try testing.expect(db.remove(io, "k0081").isOk());
+    try testing.expect(cur.remove(io, &key, null).isOk());
+    try testing.expectEqualStrings("k0082", key.items);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "k0082", null).code);
+
+    // Past the end: NOT_FOUND and the position is cleared.
+    try testing.expect(cur.jump(io, "k0199").isOk());
+    try testing.expect(db.remove(io, "k0199").isOk());
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.get(io, &key, null).code);
+    try testing.expectEqual(Code.NOT_FOUND_ERROR, cur.next(io).code);
+    try testing.expect(db.close(io).isOk());
+}
+
+test "TreeDBM: iterate() continues past a record removed under the cursor" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpDbPath(&tmp, &pb, "itrm.tkt");
+    var db = try openTestDB(path, .{});
+    defer db.deinit(io);
+    try testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try testing.expect(db.set(io, "b", "2", true, null).isOk());
+    try testing.expect(db.set(io, "c", "3", true, null).isOk());
+    var it = try db.iterate(testing.allocator, io);
+    defer it.deinit(io);
+    var seen: [4]u8 = undefined;
+    var n: usize = 0;
+    while (try it.next(io)) |e| {
+        seen[n] = e.key[0];
+        n += 1;
+        // The cursor now points at "b"; removing it must not end the scan.
+        if (e.key[0] == 'a') try testing.expect(db.remove(io, "b").isOk());
+    }
+    try testing.expectEqualStrings("ac", seen[0..n]);
+    try testing.expect(db.close(io).isOk());
 }
