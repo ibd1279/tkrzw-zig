@@ -2849,7 +2849,7 @@ pub const SkipDBM = struct {
         value_buf: std.ArrayList(u8),
         done: bool,
 
-        pub const Error = error{ Infeasible, PreconditionError, BrokenData, SystemError };
+        pub const Error = dbm_mod.IteratorError;
 
         /// Advance and return the current entry, or null when exhausted.
         ///
@@ -2916,16 +2916,12 @@ pub const SkipDBM = struct {
         }
     };
 
-    /// Maps a non-OK, non-NOT_FOUND cursor status to the iterator error set:
-    /// INFEASIBLE -> Infeasible, PRECONDITION -> PreconditionError,
-    /// BROKEN_DATA -> BrokenData, anything else -> SystemError.
+    /// Maps a non-OK, non-NOT_FOUND cursor status to the iterator error set
+    /// shared by every backend (dbm_mod.iteratorStep).
     fn iterStatusToError(code: Code) Iterator.Error {
-        return switch (code) {
-            .INFEASIBLE_ERROR => error.Infeasible,
-            .PRECONDITION_ERROR => error.PreconditionError,
-            .BROKEN_DATA_ERROR => error.BrokenData,
-            else => error.SystemError,
-        };
+        std.debug.assert(code != .SUCCESS and code != .NOT_FOUND_ERROR);
+        _ = dbm_mod.iteratorStep(Status.init(code)) catch |err| return err;
+        unreachable;
     }
 
     pub fn init(file: File, allocator: std.mem.Allocator, params: TuningParameters) std.mem.Allocator.Error!SkipDBM {
