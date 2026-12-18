@@ -1,0 +1,426 @@
+# Operation scenarios replayed against upstream tkrzw (record_ops.py) and the
+# port (src/golden_ops_test.zig). See README.md in this directory.
+#
+# Format: one token list per line, whitespace-separated, '#' starts a comment
+# line. `scenario <name>` starts a scenario on a fresh, truncated database with
+# a fresh cursor. Arguments:
+#   "text"      literal bytes (no spaces, quotes or '#' inside)
+#   hex:<hex>   raw bytes ("hex:" alone is the empty string)
+#   any / absent / remove   compare-exchange sentinels
+#   true / false            booleans
+#   <int>       decimal i64 (INT64MIN is written as -9223372036854775808)
+#
+# close_reopen closes and reopens the same path. If the reopen fails (upstream
+# in-memory DBMs cannot reload a flat-record file holding an empty value:
+# BROKEN_DATA_ERROR "odd number of records"), every later step of that
+# scenario is recorded as ABORTED.
+
+scenario empty_db_reads
+get "a"
+remove "a"
+remove_get "a"
+pop_first
+count
+increment "n" -9223372036854775808 7
+count
+
+scenario empty_cursor
+cur_first
+cur_get
+cur_step
+cur_next
+cur_prev
+cur_last
+cur_get
+cur_jump "a"
+cur_get
+cur_set "x"
+cur_remove
+count
+
+scenario empty_cursor_lower_upper
+cur_jump_lower "a" true
+cur_get
+cur_jump_upper "a" true
+cur_get
+cur_jump_lower hex: false
+cur_get
+cur_jump_upper hex: true
+cur_get
+
+scenario unpositioned_cursor
+set "a" "1" true
+cur_get
+cur_step
+cur_next
+cur_prev
+cur_set "x"
+cur_remove
+get "a"
+
+scenario set_get_basic
+set "a" "1" true
+set "a" "2" false
+get "a"
+set "a" "3" true
+get "a"
+set "b" "4" false
+count
+
+scenario overwrite_false_after_remove
+set "a" "1" false
+remove "a"
+set "a" "2" false
+get "a"
+remove "a"
+remove "a"
+count
+
+scenario empty_value_sync
+set "e" hex: true
+sync
+get "e"
+count
+close_reopen
+get "e"
+count
+
+scenario empty_key
+set hex: "v" true
+get hex:
+cur_first
+cur_get
+count
+remove hex:
+get hex:
+count
+
+scenario binary_keys
+set hex:00ff hex:0001 true
+set hex:00 hex: true
+set hex:ff hex:00 true
+get hex:00ff
+get hex:00
+cur_first
+cur_step
+cur_step
+cur_step
+cur_step
+
+scenario jump_past_end
+set "a" "1" true
+set "b" "2" true
+cur_jump "zzz"
+cur_get
+cur_next
+cur_get
+cur_jump "b"
+cur_get
+cur_next
+cur_get
+cur_prev
+cur_last
+cur_get
+cur_next
+cur_get
+
+scenario jump_lower_upper
+set "a" "1" true
+set "c" "3" true
+set "e" "5" true
+cur_jump_lower "c" false
+cur_get
+cur_jump_lower "c" true
+cur_get
+cur_jump_lower "a" false
+cur_get
+cur_jump_upper "c" false
+cur_get
+cur_jump_upper "c" true
+cur_get
+cur_jump_upper "e" false
+cur_get
+cur_jump_lower "zzz" false
+cur_get
+cur_jump_upper hex: true
+cur_get
+cur_jump "d"
+cur_get
+
+scenario cursor_after_db_remove
+set "a" "1" true
+set "b" "2" true
+set "c" "3" true
+cur_jump "b"
+cur_get
+remove "b"
+cur_get
+cur_set "x"
+cur_remove
+cur_next
+cur_get
+count
+
+scenario cursor_after_db_remove_last
+set "a" "1" true
+set "b" "2" true
+cur_jump "b"
+remove "b"
+cur_get
+cur_next
+cur_get
+cur_prev
+cur_get
+
+scenario cursor_remove_after_db_remove
+set "a" "1" true
+set "b" "2" true
+set "c" "3" true
+cur_jump "b"
+remove "b"
+cur_remove
+cur_get
+count
+get "c"
+
+scenario cursor_remove_loop
+set "a" "1" true
+set "b" "2" true
+set "c" "3" true
+set "d" "4" true
+set "e" "5" true
+cur_first
+cur_remove
+cur_remove
+cur_remove
+cur_remove
+cur_remove
+cur_remove
+cur_get
+count
+
+scenario cursor_remove_then_moves
+set "a" "1" true
+set "b" "2" true
+set "c" "3" true
+set "d" "4" true
+cur_first
+cur_get
+cur_remove
+cur_get
+cur_next
+cur_get
+cur_set "B"
+get "c"
+cur_prev
+cur_get
+count
+
+scenario cursor_step_full
+set "a" "1" true
+set "b" "2" true
+set "c" "3" true
+cur_first
+cur_step
+cur_step
+cur_step
+cur_step
+cur_get
+
+scenario cursor_reverse_walk
+set "a" "1" true
+set "b" "2" true
+set "c" "3" true
+cur_last
+cur_get
+cur_prev
+cur_get
+cur_prev
+cur_get
+cur_prev
+cur_get
+
+scenario cursor_set_values
+set "a" "1" true
+set "b" "2" true
+cur_jump "a"
+cur_set hex:
+get "a"
+cur_get
+cur_set "longer-value-than-before"
+get "a"
+cur_get
+count
+
+scenario cursor_ops_past_end
+set "a" "1" true
+cur_first
+cur_next
+cur_get
+cur_set "x"
+cur_remove
+cur_step
+get "a"
+
+scenario cursor_sees_new_records
+set "a" "1" true
+set "c" "3" true
+cur_jump "c"
+set "b" "2" true
+cur_get
+cur_prev
+cur_get
+set "c" "33" true
+cur_next
+cur_get
+
+scenario remove_get
+set "a" "1" true
+remove_get "a"
+remove_get "a"
+get "a"
+set "b" hex: true
+remove_get "b"
+count
+
+scenario cas_variants
+cas "k" absent "v1"
+cas "k" absent "v2"
+cas "k" hex: "v3"
+cas "k" "v1" hex:
+get "k"
+cas "k" absent "x"
+cas "k" hex: "v4"
+get "k"
+cas "k" any remove
+get "k"
+cas "k" any "z"
+cas "k" hex: "w"
+cas "k" absent remove
+get "k"
+count
+
+scenario increment
+increment "n" 5 100
+increment "n" -5 0
+increment "m" -9223372036854775808 7
+get "m"
+increment "n" -9223372036854775808 7
+get "n"
+set "s" hex:0000000000000001 true
+increment "s" 1 0
+get "s"
+count
+
+scenario append
+append "a" "x" ","
+append "a" "y" ","
+append "a" "z" hex:
+get "a"
+append "b" hex: ","
+get "b"
+append "b" "q" ","
+get "b"
+count
+
+scenario pop_first
+pop_first
+set "b" "2" true
+set "a" "1" true
+set "c" "3" true
+pop_first
+count
+pop_first
+pop_first
+pop_first
+count
+
+scenario close_reopen_persist
+set "a" "1" true
+set "b" "2" true
+set "c" "3" true
+remove "a"
+close_reopen
+get "a"
+get "b"
+get "c"
+count
+cur_first
+cur_step
+cur_step
+cur_step
+
+scenario close_reopen_after_clear
+set "a" "1" true
+clear
+close_reopen
+count
+get "a"
+set "z" "26" true
+close_reopen
+get "z"
+count
+
+scenario rebuild_reads
+set "k1" "v1" true
+set "k2" "v2" true
+set "k3" "v3" true
+set "k4" "v4" true
+set "k5" "v5" true
+remove "k2"
+remove "k4"
+set "k1" "v1-updated" true
+rebuild
+get "k1"
+get "k2"
+get "k3"
+count
+cur_first
+cur_step
+cur_step
+cur_step
+cur_step
+close_reopen
+get "k5"
+count
+
+scenario rebuild_empty
+rebuild
+count
+cur_first
+cur_get
+set "a" "1" true
+rebuild
+get "a"
+
+scenario clear_then_use
+set "a" "1" true
+set "b" "2" true
+cur_first
+clear
+cur_get
+cur_next
+count
+set "c" "3" true
+cur_first
+cur_get
+
+scenario iteration_after_removals
+set "k01" "1" true
+set "k02" "2" true
+set "k03" "3" true
+set "k04" "4" true
+set "k05" "5" true
+set "k06" "6" true
+set "k07" "7" true
+remove "k02"
+remove "k05"
+remove "k07"
+cur_first
+cur_step
+cur_step
+cur_step
+cur_step
+cur_step
+cur_last
+cur_get
