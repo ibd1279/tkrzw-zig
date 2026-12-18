@@ -3489,16 +3489,20 @@ pub const SkipDBM = struct {
         return Status.init(.SUCCESS);
     }
 
+    /// Discards the updates since the last synchronize. As C++ SkipDBMImpl::Revert
+    /// (DiscardStorage() | PrepareStorage()), storage is prepared again so later
+    /// writes are buffered in the new sorter and merged in order.
     pub fn revert(self: *SkipDBM, io: std.Io) Status {
-        if (!self.impl.writable) {
-            return Status.initMsg(.PRECONDITION_ERROR, "not writable");
-        }
         thread_util.acquireRwLock(&self.impl.mutex, io, self.impl.lockPolicy(io)) catch |err|
             return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
 
+        if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
+        if (!self.impl.writable) return Status.initMsg(.PRECONDITION_ERROR, "not writable");
+        if (!self.impl.healthy) return Status.initMsg(.PRECONDITION_ERROR, "not healthy");
+
         discardStorageImpl(self.impl, io);
-        return Status.init(.SUCCESS);
+        return prepareStorageImpl(self.impl, io);
     }
 
     pub fn getByIndex(self: *SkipDBM, io: std.Io, index: i64, key_out: ?*std.ArrayList(u8), value_out: ?*std.ArrayList(u8)) Status {
@@ -6975,5 +6979,66 @@ test "SkipDBM: LockPolicy returns INFEASIBLE_ERROR on contended DB lock (#13, #4
     try std.testing.expect(db.isHealthy());
     try std.testing.expect(db.get(io, "k1", &val).isOk());
     try std.testing.expectEqualStrings("v1", val.items);
+    try std.testing.expect(db.close(io).isOk());
+}
+
+fn skipTestPath(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []const u8) ![]u8 {
+    const dir_path = try std.Io.Dir.realPathFileAlloc(tmp.dir, std.testing.io, ".", alloc);
+    defer alloc.free(dir_path);
+    return std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir_path, name });
+}
+
+test "SkipDBM: revert discards pending updates and later writes stay ordered" {
+    // C++ SkipDBMImpl::Revert is DiscardStorage() | PrepareStorage(): the
+    // sorter is replaced, so writes after a revert are buffered and merged
+    // in order at the next synchronize.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p = try skipTestPath(alloc, &tmp, "revert.tks");
+    defer alloc.free(p);
+    var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, p, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.set(io, "m", "1", true, null).isOk());
+    try std.testing.expect(db.set(io, "z", "1", true, null).isOk());
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    try std.testing.expect(db.set(io, "q", "1", true, null).isOk());
+    try std.testing.expect(db.revert(io).isOk());
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.synchronize(io, false).isOk());
+
+    var v: std.ArrayList(u8) = .empty;
+    defer v.deinit(alloc);
+    try std.testing.expectEqual(Code.SUCCESS, db.get(io, "a", &v).code);
+    try std.testing.expectEqual(Code.SUCCESS, db.get(io, "m", &v).code);
+    try std.testing.expectEqual(Code.SUCCESS, db.get(io, "z", &v).code);
+    try std.testing.expectEqual(Code.NOT_FOUND_ERROR, db.get(io, "q", &v).code);
+    var n: i64 = 0;
+    try std.testing.expect(db.count(&n).isOk());
+    try std.testing.expectEqual(@as(i64, 3), n);
+    try std.testing.expect(db.validateRecords(io).isOk());
+}
+
+test "SkipDBM: revert requires an open, writable database" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p = try skipTestPath(alloc, &tmp, "revert_pre.tks");
+    defer alloc.free(p);
+    {
+        var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+        defer db.deinit(io);
+        try std.testing.expectEqual(Code.PRECONDITION_ERROR, db.revert(io).code);
+        try std.testing.expect(db.open(io, p, true, .{ .truncate = true }).isOk());
+        try std.testing.expect(db.close(io).isOk());
+        try std.testing.expectEqual(Code.PRECONDITION_ERROR, db.revert(io).code);
+    }
+    var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer db.deinit(io);
+    try std.testing.expect(db.open(io, p, false, .{}).isOk());
+    try std.testing.expectEqual(Code.PRECONDITION_ERROR, db.revert(io).code);
     try std.testing.expect(db.close(io).isOk());
 }
