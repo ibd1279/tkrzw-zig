@@ -3535,6 +3535,9 @@ pub const SkipDBM = struct {
             return thread_util.lockErrorToStatus(err);
         defer self.impl.mutex.unlock(io);
 
+        // As C++ SkipDBMImpl::GetByIndex, checked under the lock.
+        if (!self.impl.open) return Status.initMsg(.PRECONDITION_ERROR, "not opened");
+
         if (index < 0 or index >= self.impl.num_records) {
             return Status.init(.NOT_FOUND_ERROR);
         }
@@ -7362,4 +7365,25 @@ test "SkipDBM: mergeSkipDatabase reports a missing or invalid source" {
     var n: i64 = 0;
     try std.testing.expect(d.count(&n).isOk());
     try std.testing.expectEqual(@as(i64, 0), n);
+}
+
+test "SkipDBM: getByIndex on a closed database is a precondition error" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p = try skipTestPath(alloc, &tmp, "index_closed.tks");
+    defer alloc.free(p);
+    var db = try SkipDBM.init((try StdFile.create(alloc)).asFile(), alloc, .{});
+    defer db.deinit(io);
+    var k: std.ArrayList(u8) = .empty;
+    defer k.deinit(alloc);
+    try std.testing.expectEqual(Code.PRECONDITION_ERROR, db.getByIndex(io, 0, &k, null).code);
+    try std.testing.expect(db.open(io, p, true, .{ .truncate = true }).isOk());
+    try std.testing.expect(db.set(io, "a", "1", true, null).isOk());
+    try std.testing.expect(db.synchronize(io, false).isOk());
+    try std.testing.expect(db.getByIndex(io, 0, &k, null).isOk());
+    try std.testing.expectEqualStrings("a", k.items);
+    try std.testing.expect(db.close(io).isOk());
+    try std.testing.expectEqual(Code.PRECONDITION_ERROR, db.getByIndex(io, 0, &k, null).code);
 }
